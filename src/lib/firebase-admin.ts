@@ -6,6 +6,9 @@ import { firebaseConfig } from '@/firebase/config';
 import { existsSync, readFileSync } from 'fs';
 
 function initDatabaseUrl(): string {
+  if (process.env.FIREBASE_DATABASE_EMULATOR_HOST) {
+    return `http://${process.env.FIREBASE_DATABASE_EMULATOR_HOST}/?ns=${EMULATOR_PROJECT_ID}-default-rtdb`;
+  }
   return process.env.FIREBASE_DATABASE_URL || firebaseConfig.databaseURL;
 }
 
@@ -33,7 +36,10 @@ function initAdmin() {
   if (getApps().length) return getApp();
 
   if (isEmulatorMode()) {
-    return initializeApp({ projectId: EMULATOR_PROJECT_ID });
+    return initializeApp({
+      projectId: EMULATOR_PROJECT_ID,
+      databaseURL: initDatabaseUrl(),
+    });
   }
 
   const raw = loadServiceAccountKey();

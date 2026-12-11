@@ -5,7 +5,7 @@
         ".read": "auth != null",
         "$uid": {
           ".write": "auth != null && $uid === auth.uid",
-          ".validate": "newData.hasChildren(['role', 'online']) && (newData.child('role').val() === 'commander' || newData.child('role').val() === 'gladiator') && newData.child('online').isBoolean()"
+          ".validate": "newData.hasChildren(['role', 'online']) && (newData.child('role').val() === 'commander' || newData.child('role').val() === 'gladiator') && newData.child('online').isBoolean() && (!newData.hasChild('updatedAt') || newData.child('updatedAt').isNumber()) && (!newData.hasChild('questionId') || newData.child('questionId').isString()) && (!newData.hasChild('name') || newData.child('name').isString())"
         }
       }
     }

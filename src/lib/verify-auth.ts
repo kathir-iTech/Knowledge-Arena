@@ -1,9 +1,12 @@
 import { getAdminAuth, getAdminDb } from '@/lib/firebase-admin';
-import type { DocumentSnapshot } from 'firebase-admin/firestore';
+import type { DecodedIdToken } from 'firebase-admin/auth';
+import type { DocumentData } from 'firebase-admin/firestore';
 import { logAuthFailure } from '@/lib/security-log';
 import { hasPermission as hasCapPermission, type CapabilityName } from '@/lib/permissions';
+import { getClientIp } from '@/lib/rate-limiter';
+import { SESSION_COOKIE_NAME, verifySessionCookie } from '@/lib/session-cookie';
+import { ROLE_COMMANDER, ROLE_EXECUTIVE, ROLE_GLADIATOR, type Role } from '@/lib/constants';
 
-// R2-33 additive capability gate (second gate after role checks; never replaces them).
 export function hasPermission(
   roleOrMask: string | number | null | undefined,
   cap: CapabilityName,
@@ -11,12 +14,13 @@ export function hasPermission(
   return hasCapPermission(roleOrMask, cap);
 }
 
-// R2-38 read-only revocation checker (alongside Bearer, never replacing it).
-// Reads revoked_tokens/{uid} {revokedAt} via Admin SDK with in-memory TTL;
-// missing doc or read failure => not revoked (fail-open for availability,
-// revocation enforcement happens on next cache refresh + signOut write path).
 const revokedCache = new Map<string, { revokedAt: number; at: number }>();
-const REVOKED_CACHE_TTL_MS = 5 * 60 * 1000;
+const REVOKED_CACHE_TTL_MS = 30 * 1000;
+
+export function markUidRevokedInCache(uid: string, revokedAt = Date.now()): void {
+  if (!uid) return;
+  revokedCache.set(uid, { revokedAt, at: Date.now() });
+}
 
 export async function isRevoked(uid: string, issuedAtMs?: number): Promise<boolean> {
   if (!uid) return false;
@@ -40,10 +44,14 @@ export async function isRevoked(uid: string, issuedAtMs?: number): Promise<boole
   return true;
 }
 
-interface AuthResult {
+export interface AuthResult {
   uid: string;
   email: string | null;
   role?: string | null;
+}
+
+export interface VerifyAuthOptions {
+  allowMustChangePassword?: boolean;
 }
 
 function isRequest(value: unknown): value is Request {
@@ -52,157 +60,168 @@ function isRequest(value: unknown): value is Request {
 
 function failureKey(tokenOrRequest: string | Request): string {
   if (isRequest(tokenOrRequest)) {
-    const forwarded = tokenOrRequest.headers.get('x-forwarded-for');
-    return forwarded ? forwarded : 'unknown-ip';
+    return getClientIp(tokenOrRequest);
   }
   return 'raw-token';
 }
 
-export async function verifyFirebaseToken(token: string): Promise<AuthResult | null>;
-export async function verifyFirebaseToken(request: Request): Promise<AuthResult | null>;
-export async function verifyFirebaseToken(tokenOrRequest: string | Request): Promise<AuthResult | null> {
+function extractCookieValue(cookieHeader: string | null, name: string): string | null {
+  if (!cookieHeader) return null;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      const val = part.slice(idx + 1).trim();
+      return val ? decodeURIComponent(val) : null;
+    }
+  }
+  return null;
+}
+
+export function normalizeRoleValue(raw: unknown): Role | null {
+  if (raw === 'teacher' || raw === ROLE_COMMANDER) return ROLE_COMMANDER;
+  if (raw === 'student' || raw === ROLE_GLADIATOR) return ROLE_GLADIATOR;
+  if (raw === ROLE_EXECUTIVE) return ROLE_EXECUTIVE;
+  return null;
+}
+
+async function decodeTokenOrSession(
+  tokenOrRequest: string | Request,
+): Promise<{ decoded: DecodedIdToken } | null> {
   let idToken: string | null = null;
+  let sessionCookie: string | null = null;
 
   if (typeof tokenOrRequest === 'string') {
     idToken = tokenOrRequest;
   } else {
     const authHeader = tokenOrRequest.headers.get('Authorization');
-    if (!authHeader?.startsWith('Bearer ')) {
-      logAuthFailure(`auth:${failureKey(tokenOrRequest)}`, 'missing_bearer_header');
-      return null;
+    if (authHeader?.startsWith('Bearer ')) {
+      idToken = authHeader.slice(7).trim();
+    } else {
+      sessionCookie = extractCookieValue(tokenOrRequest.headers.get('cookie'), SESSION_COOKIE_NAME);
     }
-    idToken = authHeader.slice(7);
   }
 
-  if (!idToken) return null;
-
-  try {
-    const decoded = await getAdminAuth().verifyIdToken(idToken);
-    return { uid: decoded.uid, email: decoded.email ?? null };
-  } catch {
+  if (!idToken && !sessionCookie) {
     if (typeof tokenOrRequest !== 'string') {
-      logAuthFailure(`auth:${failureKey(tokenOrRequest)}`, 'invalid_token');
+      logAuthFailure(`auth:${failureKey(tokenOrRequest)}`, 'missing_credentials');
     }
     return null;
   }
+
+  try {
+    const decoded = idToken
+      ? await getAdminAuth().verifyIdToken(idToken, true)
+      : await verifySessionCookie(sessionCookie!, true);
+
+    const issuedAtMs = typeof decoded.iat === 'number' ? decoded.iat * 1000 : undefined;
+    if (await isRevoked(decoded.uid, issuedAtMs)) {
+      if (typeof tokenOrRequest !== 'string') {
+        logAuthFailure(`auth:${decoded.uid}`, 'token_revoked', 'invalid_token', decoded.uid);
+      }
+      return null;
+    }
+
+    return { decoded };
+  } catch {
+    if (typeof tokenOrRequest !== 'string') {
+      logAuthFailure(`auth:${failureKey(tokenOrRequest)}`, 'invalid_or_revoked_token');
+    }
+    return null;
+  }
+}
+
+async function loadActiveUserDoc(
+  uid: string,
+  tokenOrRequest: string | Request,
+  options?: VerifyAuthOptions,
+): Promise<{ data: DocumentData; role: Role | null } | null> {
+  try {
+    const userDoc = await getAdminDb().collection('users').doc(uid).get();
+    if (!userDoc.exists) return null;
+    const data = userDoc.data() ?? {};
+
+    if (data.disabled === true || data.deleted === true) {
+      if (typeof tokenOrRequest !== 'string') {
+        logAuthFailure(`auth:${uid}`, 'account_disabled_or_deleted', 'unauthorized_access', uid);
+      }
+      return null;
+    }
+
+    if (!options?.allowMustChangePassword && data.mustChangePassword === true) {
+      if (typeof tokenOrRequest !== 'string') {
+        logAuthFailure(`auth:${uid}`, 'must_change_password', 'unauthorized_access', uid);
+      }
+      return null;
+    }
+
+    const role = normalizeRoleValue(data.role);
+    return { data, role };
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyFirebaseToken(token: string, options?: VerifyAuthOptions): Promise<AuthResult | null>;
+export async function verifyFirebaseToken(request: Request, options?: VerifyAuthOptions): Promise<AuthResult | null>;
+export async function verifyFirebaseToken(
+  tokenOrRequest: string | Request,
+  options?: VerifyAuthOptions,
+): Promise<AuthResult | null> {
+  const verified = await decodeTokenOrSession(tokenOrRequest);
+  if (!verified) return null;
+  const { decoded } = verified;
+
+  const user = await loadActiveUserDoc(decoded.uid, tokenOrRequest, options);
+  if (!user) return null;
+
+  const tokenRole = normalizeRoleValue((decoded as DecodedIdToken & { role?: unknown }).role);
+  return {
+    uid: decoded.uid,
+    email: decoded.email ?? null,
+    role: user.role ?? tokenRole,
+  };
 }
 
 export async function verifyFirebaseTokenWithRole(
   tokenOrRequest: string | Request,
   requiredRole: 'executive' | 'commander' | 'gladiator',
+  options?: VerifyAuthOptions,
 ): Promise<AuthResult | null> {
-  let idToken: string | null = null;
-
-  if (typeof tokenOrRequest === 'string') {
-    idToken = tokenOrRequest;
-  } else {
-    const authHeader = tokenOrRequest.headers.get('Authorization');
-    if (!authHeader?.startsWith('Bearer ')) {
-      logAuthFailure(`auth:${failureKey(tokenOrRequest)}`, 'missing_bearer_header');
-      return null;
-    }
-    idToken = authHeader.slice(7);
-  }
-
-  if (!idToken) return null;
-
-  let decoded;
-  try {
-    decoded = await getAdminAuth().verifyIdToken(idToken);
-  } catch {
-    if (typeof tokenOrRequest !== 'string') {
-      logAuthFailure(`auth:${failureKey(tokenOrRequest)}`, 'invalid_token');
-    }
-    return null;
-  }
-
-  // Determine the user's role: check token customClaims first, then Firestore.
-  // Single Firestore read reused for both role and mustChangePassword (TOCTOU fix).
-  try {
-    let role: string | undefined;
-    let cachedUserDoc: DocumentSnapshot | null = null;
-    if (typeof decoded.customClaims !== 'undefined' && decoded.customClaims?.role) {
-      role = decoded.customClaims.role as string;
-    } else {
-      const userDoc = await getAdminDb().collection('users').doc(decoded.uid).get();
-      if (!userDoc.exists) return null;
-      role = userDoc.data()?.role;
-      cachedUserDoc = userDoc;
-    }
-    if (role !== requiredRole) {
-      if (typeof tokenOrRequest !== 'string') {
-        logAuthFailure(`role:${decoded.uid}`, `role_mismatch:expected_${requiredRole}`);
-      }
-      return null;
-    }
-    // Users under a forced password change may not use the platform until
-    // they set a new password through /api/auth/change-password.
-    // If role came from customClaims we still need to check mustChangePassword via Firestore.
-    if (!cachedUserDoc) {
-      cachedUserDoc = await getAdminDb().collection('users').doc(decoded.uid).get();
-    }
-    if (cachedUserDoc.exists && cachedUserDoc.data()?.mustChangePassword === true) {
-      if (typeof tokenOrRequest !== 'string') {
-        logAuthFailure(`auth:${decoded.uid}`, 'must_change_password');
-      }
-      return null;
-    }
-
-    return { uid: decoded.uid, email: decoded.email ?? null, role };
-  } catch {
-    return null;
-  }
+  return verifyFirebaseTokenWithAnyRole(tokenOrRequest, [requiredRole], options);
 }
 
 export async function verifyFirebaseTokenWithAnyRole(
   tokenOrRequest: string | Request,
   roles: readonly ('executive' | 'commander' | 'gladiator')[],
+  options?: VerifyAuthOptions,
 ): Promise<(AuthResult & { role: string }) | null> {
-  let idToken: string | null = null;
+  const verified = await decodeTokenOrSession(tokenOrRequest);
+  if (!verified) return null;
+  const { decoded } = verified;
 
-  if (typeof tokenOrRequest === 'string') {
-    idToken = tokenOrRequest;
-  } else {
-    const authHeader = tokenOrRequest.headers.get('Authorization');
-    if (!authHeader?.startsWith('Bearer ')) {
-      logAuthFailure(`auth:${failureKey(tokenOrRequest)}`, 'missing_bearer_header');
-      return null;
-    }
-    idToken = authHeader.slice(7);
-  }
+  const user = await loadActiveUserDoc(decoded.uid, tokenOrRequest, options);
+  if (!user) return null;
 
-  if (!idToken) return null;
+  // Authoritative role is stored in Firestore users/{uid}; top-level token claim
+  // (`decoded.role`) serves only as fallback if Firestore role is absent.
+  const tokenRole = normalizeRoleValue((decoded as DecodedIdToken & { role?: unknown }).role);
+  const role = user.role ?? tokenRole;
 
-  let decoded;
-  try {
-    decoded = await getAdminAuth().verifyIdToken(idToken);
-  } catch {
+  if (!role || !(roles as readonly string[]).includes(role)) {
     if (typeof tokenOrRequest !== 'string') {
-      logAuthFailure(`auth:${failureKey(tokenOrRequest)}`, 'invalid_token');
+      logAuthFailure(
+        `role:${decoded.uid}`,
+        `role_mismatch:allowed_${roles.join('|')}`,
+        'unauthorized_access',
+        decoded.uid,
+        role ?? undefined,
+      );
     }
     return null;
   }
 
-  try {
-    const userDoc = await getAdminDb().collection('users').doc(decoded.uid).get();
-    if (!userDoc.exists) return null;
-    const role = userDoc.data()?.role as string;
-    if (!(roles as readonly string[]).includes(role)) {
-      if (typeof tokenOrRequest !== 'string') {
-        logAuthFailure(`role:${decoded.uid}`, `role_mismatch:allowed_${roles.join('|')}`);
-      }
-      return null;
-    }
-    // Users under a forced password change may not use the platform until
-    // they set a new password through /api/auth/change-password.
-    if (userDoc.data()?.mustChangePassword === true) {
-      if (typeof tokenOrRequest !== 'string') {
-        logAuthFailure(`auth:${decoded.uid}`, 'must_change_password');
-      }
-      return null;
-    }
-    return { uid: decoded.uid, email: decoded.email ?? null, role };
-  } catch {
-    return null;
-  }
+  return { uid: decoded.uid, email: decoded.email ?? null, role };
 }

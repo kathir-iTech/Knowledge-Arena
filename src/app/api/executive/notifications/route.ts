@@ -11,6 +11,8 @@ export async function GET(req: NextRequest) {
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = await enforceRateLimit(`notifications:exec-read:${auth.uid}`, Limits.READ_PER_USER);
+    if (rl) return rl;
 
     const { searchParams } = new URL(req.url);
     const unreadOnly = searchParams.get('unreadOnly') === 'true';

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { COLLECTIONS } from '@/lib/constants';
@@ -41,12 +42,58 @@ const defaultSettings = {
   },
 };
 
+function isSafeLogoUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith('data:image/')) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+const PlatformSettingsPatchSchema = z.object({
+  institutionName: z.string().max(160).optional(),
+  institutionLogo: z.string().max(2048).refine(isSafeLogoUrl, 'Invalid institution logo URL').optional(),
+  theme: z.enum(['system', 'light', 'dark']).optional(),
+  workspaceName: z.string().min(1).max(80).optional(),
+  auth: z.object({
+    allowCommanderSelfRegistration: z.boolean().optional(),
+    allowGladiatorRegistration: z.boolean().optional(),
+  }).optional(),
+  battle: z.object({
+    questionTimerDefault: z.number().int().min(5).max(300).optional(),
+    maxQuestions: z.number().int().min(1).max(200).optional(),
+    defaultDifficulty: z.enum(['easy', 'medium', 'moderate', 'hard']).optional(),
+    autoEndBattle: z.boolean().optional(),
+  }).optional(),
+  ai: z.object({
+    enabled: z.boolean().optional(),
+    defaultModel: z.string().min(1).max(120).optional(),
+    maxPdfSize: z.number().int().min(1).max(50).optional(),
+  }).optional(),
+  messaging: z.object({
+    enableAnnouncements: z.boolean().optional(),
+    enableChat: z.boolean().optional(),
+  }).optional(),
+  exportPreferences: z.object({
+    includeStudentNames: z.boolean().optional(),
+    includeScores: z.boolean().optional(),
+    includeTimestamps: z.boolean().optional(),
+  }).optional(),
+}).strict();
+
 export async function GET(req: NextRequest) {
   try {
     const auth = await verifyFirebaseTokenWithRole(req, 'executive');
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = await enforceRateLimit(`settings:read:${auth.uid}`, Limits.READ_PER_USER);
+    if (rl) return rl;
+
     const docRef = getAdminDb().collection(COLLECTIONS.PLATFORM_SETTINGS).doc(SETTINGS_DOC_ID);
     const docSnap = await docRef.get();
 
@@ -69,7 +116,10 @@ export async function GET(req: NextRequest) {
       exportPreferences: { ...defaultSettings.exportPreferences, ...(data.exportPreferences || {}) },
     };
 
-    return NextResponse.json({ settings: merged }, { headers: { 'Cache-Control': 'private, max-age=10, stale-while-revalidate=60' } });
+    return NextResponse.json(
+      { settings: merged },
+      { headers: { 'Cache-Control': 'private, max-age=10, stale-while-revalidate=60' } }
+    );
   } catch (err) {
     const e = err as { message?: string; name?: string };
     console.error('[Settings GET] Error:', e?.name, e?.message);
@@ -83,21 +133,35 @@ export async function PUT(req: NextRequest) {
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
-    const rateLimitResponse = await enforceRateLimit(`write:${auth.uid}`, Limits.WRITE_PER_USER);
+    const rateLimitResponse = await enforceRateLimit(
+      `write:${auth.uid}`,
+      Limits.WRITE_PER_USER,
+      { actor: auth.uid, actorRole: 'executive', target: 'settings' }
+    );
     if (rateLimitResponse) return rateLimitResponse;
-    const { settings } = await req.json();
-    if (!settings) {
+
+    const body = await req.json().catch(() => null);
+    if (!body?.settings || typeof body.settings !== 'object') {
       return NextResponse.json({ error: 'settings are required' }, { status: 400 });
     }
 
-    if (settings.ai?.defaultModel) {
-      settings.ai.defaultModel = resolveModel(settings.ai.defaultModel);
+    const parsed = PlatformSettingsPatchSchema.safeParse(body.settings);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: parsed.error.issues[0]?.message || 'Invalid settings payload' },
+        { status: 400 }
+      );
+    }
+
+    const sanitized = parsed.data;
+    if (sanitized.ai?.defaultModel) {
+      sanitized.ai.defaultModel = resolveModel(sanitized.ai.defaultModel);
     }
 
     await getAdminDb()
       .collection(COLLECTIONS.PLATFORM_SETTINGS)
       .doc(SETTINGS_DOC_ID)
-      .set(settings, { merge: true });
+      .set(sanitized, { merge: true });
 
     await auditService.record({
       timestamp: Date.now(),
@@ -105,10 +169,10 @@ export async function PUT(req: NextRequest) {
       actorRole: 'executive',
       action: 'settings_changed',
       target: 'global',
-      metadata: { updatedKeys: Object.keys(settings) },
+      metadata: { updatedKeys: Object.keys(sanitized) },
     });
 
-    return NextResponse.json({ success: true });
+    return NextResponse.json({ success: true, settings: sanitized });
   } catch (err) {
     const e = err as { message?: string; name?: string };
     console.error('[Settings PUT] Error:', e?.name, e?.message);

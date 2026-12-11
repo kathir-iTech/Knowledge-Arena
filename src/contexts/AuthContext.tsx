@@ -9,6 +9,7 @@ import {
   signInWithPopup,
   GoogleAuthProvider,
   signOut,
+  onIdTokenChanged,
 } from 'firebase/auth';
 import { useFirebase, useUser as useFirebaseUserHook } from '@/firebase';
 import { errorEmitter } from '@/firebase/error-emitter';
@@ -39,8 +40,8 @@ export const AuthContext = createContext<AuthContextType | undefined>(undefined)
 // The old global ALLOWED_GLADIATOR_DOMAIN env var is no longer used for
 // signup enforcement; it remains only for reference / legacy.
 
-const PROFILE_TIMEOUT_MS = 10000;
-const AUTH_OP_TIMEOUT_MS = 10000;
+const PROFILE_TIMEOUT_MS = 15000;
+const AUTH_OP_TIMEOUT_MS = 15000;
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -93,6 +94,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const fetchInProgress = useRef(false);
   const fetchInProgressUid = useRef<string | null>(null);
   const migrationDone = useRef(false);
+  const sessionSyncPromiseRef = useRef<Promise<boolean> | null>(null);
+  const lastSyncedTokenRef = useRef<string | null>(null);
 
   const getRandomAvatar = useCallback(() => {
     return EMOJIS[Math.floor(Math.random() * EMOJIS.length)];
@@ -250,6 +253,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [isLoading, firebaseUser, auth, toast]);
 
+  const syncSessionCookie = useCallback(async (forceRefresh = false): Promise<boolean> => {
+    try {
+      const currentUser = auth?.currentUser;
+      if (!currentUser) return false;
+      const idToken = await currentUser.getIdToken(forceRefresh);
+      if (!forceRefresh && lastSyncedTokenRef.current === idToken) {
+        return true;
+      }
+      if (sessionSyncPromiseRef.current) {
+        return sessionSyncPromiseRef.current;
+      }
+      const p = (async () => {
+        try {
+          const res = await fetch('/api/auth/session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ idToken }),
+          });
+          if (res.ok) {
+            lastSyncedTokenRef.current = idToken;
+          }
+          return res.ok;
+        } catch {
+          return false;
+        } finally {
+          sessionSyncPromiseRef.current = null;
+        }
+      })();
+      sessionSyncPromiseRef.current = p;
+      return p;
+    } catch {
+      return false;
+    }
+  }, [auth]);
+
   const fetchUserDocument = useCallback(async (uid: string) => {
     if (!firestore) { setIsLoading(false); return; }
     if (lastFetchedUid.current === uid && user) { return; }
@@ -274,6 +313,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (!profile.role || !['executive', 'commander', 'gladiator'].includes(profile.role)) {
           throw new Error('Account not recognized — contact your Executive');
         }
+        // Wait for the server HTTP-only __session cookie before exposing `user` so
+        // ClientLayout's portal redirect never hits Next middleware before the cookie commits.
+        await syncSessionCookie(false);
         setUser(profile);
         setAuthError(null);
     } catch (err) {
@@ -306,40 +348,39 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           authTimeoutRef.current = null;
         }
     }
-  }, [firestore, auth, user, ensureGladiatorProfile]);
+  }, [firestore, auth, user, ensureGladiatorProfile, syncSessionCookie]);
 
-  // Migrate existing ID token to session cookie on load (existing users with no session cookie).
-  const migrateSession = useCallback(async () => {
-    if (migrationDone.current) return;
-    migrationDone.current = true;
-    try {
-      const user = auth?.currentUser;
-      if (!user) return;
-      const idToken = await user.getIdToken();
-      await fetch('/api/auth/session', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken }),
-      });
-    } catch {
-      // migration is best-effort; user can re-authenticate if needed
-    }
-  }, [auth]);
+  useEffect(() => {
+    if (!auth) return;
+    const unsub = onIdTokenChanged(auth, (fbUser) => {
+      if (fbUser) {
+        void syncSessionCookie(false);
+      } else {
+        migrationDone.current = false;
+        lastSyncedTokenRef.current = null;
+      }
+    });
+    return () => unsub();
+  }, [auth, syncSessionCookie]);
 
   useEffect(() => {
     if (isUserLoading) { setIsLoading(true); return; }
     if (firebaseUser) {
       if (signupInProgress.current && signupUserId.current === firebaseUser.uid) { return; }
       fetchUserDocument(firebaseUser.uid);
-      void migrateSession();
+      if (!migrationDone.current) {
+        migrationDone.current = true;
+        void syncSessionCookie(false);
+      }
     } else {
       migrationDone.current = false;
+      lastSyncedTokenRef.current = null;
       setUser(null);
       fetchInProgress.current = false;
       fetchInProgressUid.current = null;
       setIsLoading(false);
     }
-  }, [firebaseUser, isUserLoading, fetchUserDocument, migrateSession, firestore, auth, toast]);
+  }, [firebaseUser, isUserLoading, fetchUserDocument, syncSessionCookie, firestore, auth, toast]);
 
   const checkRateLimit = async (type: 'login' | 'signup', identifier?: string) => {
     try {
@@ -434,7 +475,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           throw new Error("Staff login is not available for this account.");
         }
       }
+      await syncSessionCookie(false);
     } catch (error: unknown) {
+      const errCode = (error as { code?: string })?.code || '';
+      if (errCode === 'auth/wrong-password' || errCode === 'auth/invalid-credential' || errCode === 'auth/user-not-found') {
+        void fetch('/api/rate-limit/check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'login_failed', identifier: mapStaffIdToEmail(credentials.email) }),
+        }).catch(() => {});
+      }
       if (error instanceof Error && (error.message.includes('Too many') || error.message.includes('Please wait'))) {
         toast({ variant: "destructive", title: "Too Many Attempts", description: "Too many attempts. Please wait a moment and try again." });
         // Ensure loading is not stuck
@@ -532,7 +582,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       authTimeoutRef.current = null;
     }
     try {
-      await fetch('/api/auth/logout', { method: 'POST', headers: { Authorization: `Bearer ${await auth.currentUser?.getIdToken()}` } });
+      const token = await auth.currentUser?.getIdToken().catch(() => null);
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
+      });
     } catch {
       // server-side logout best-effort
     }

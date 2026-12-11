@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
+import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
 import { auditService } from '@/services/audit.service';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 
@@ -31,18 +31,21 @@ const ALLOWED_ACTIONS = new Set([
 ]);
 
 const MAX_METADATA_KEYS = 20;
+const MAX_TARGET_LENGTH = 256;
+const MAX_METADATA_JSON_CHARS = 8192;
 
 export async function POST(req: NextRequest) {
   try {
-    const executiveAuth = await verifyFirebaseTokenWithRole(req, 'executive');
-    const commanderAuth = await verifyFirebaseTokenWithRole(req, 'commander');
-    if (!executiveAuth && !commanderAuth) {
+    const auth = await verifyFirebaseTokenWithAnyRole(req, ['executive', 'commander']);
+    if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
-    const auth = executiveAuth || commanderAuth!;
-    const role = executiveAuth ? 'executive' : 'commander';
 
-    const rateLimitResponse = await enforceRateLimit(`audit:${auth.uid}`, Limits.AUDIT_WRITE_PER_USER);
+    const rateLimitResponse = await enforceRateLimit(`audit:${auth.uid}`, Limits.AUDIT_WRITE_PER_USER, {
+      actor: auth.uid,
+      actorRole: auth.role,
+      target: 'audit/log',
+    });
     if (rateLimitResponse) return rateLimitResponse;
 
     let action: unknown;
@@ -63,8 +66,10 @@ export async function POST(req: NextRequest) {
     if (!ALLOWED_ACTIONS.has(action)) {
       return NextResponse.json({ error: 'Invalid action' }, { status: 400 });
     }
-    if (target !== undefined && target !== null && typeof target !== 'string') {
-      return NextResponse.json({ error: 'target must be a string' }, { status: 400 });
+    if (target !== undefined && target !== null) {
+      if (typeof target !== 'string' || target.length > MAX_TARGET_LENGTH) {
+        return NextResponse.json({ error: `target must be a string <= ${MAX_TARGET_LENGTH} chars` }, { status: 400 });
+      }
     }
     if (metadata !== undefined && metadata !== null) {
       if (typeof metadata !== 'object' || Array.isArray(metadata)) {
@@ -74,12 +79,15 @@ export async function POST(req: NextRequest) {
       if (keys.length > MAX_METADATA_KEYS) {
         return NextResponse.json({ error: 'metadata has too many keys' }, { status: 400 });
       }
+      if (JSON.stringify(metadata).length > MAX_METADATA_JSON_CHARS) {
+        return NextResponse.json({ error: 'metadata payload too large' }, { status: 400 });
+      }
     }
 
     await auditService.record({
       timestamp: Date.now(),
       actor: auth.uid,
-      actorRole: role,
+      actorRole: auth.role,
       action,
       target: typeof target === 'string' ? target : '',
       metadata: metadata && typeof metadata === 'object' ? (metadata as Record<string, unknown>) : {},

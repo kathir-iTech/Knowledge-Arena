@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAdminDb } from '@/lib/firebase-admin';
-import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
+import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { auditService } from '@/services/audit.service';
 import { notificationService } from '@/services/notification.service';
@@ -8,55 +8,56 @@ import { validateAttachments } from '@/lib/file-security';
 
 export const runtime = 'nodejs';
 
-// Use the app-standard verifier instead of a hand-rolled duplicate. The old
-// verifyParticipant read `role` ONLY from the Firestore `users` doc and required
-// that doc to exist, so any commander/executive whose role is carried via
-// customClaims (or whose users doc is missing/out of sync) was 401'd — which
-// broke every message GET/POST even though the rest of the app authenticated
-// fine via verifyFirebaseTokenWithRole (Phase 106, Workstream B). This now also
-// enforces the mustChangePassword gate consistent with other routes.
+const MAX_MESSAGE_TEXT_LENGTH = 4000;
+const SAFE_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
 async function verifyParticipant(req: NextRequest, convId: string) {
-  const executiveAuth = await verifyFirebaseTokenWithRole(req, 'executive');
-  const commanderAuth = await verifyFirebaseTokenWithRole(req, 'commander');
-  const auth = executiveAuth || commanderAuth;
+  if (!convId || !SAFE_DOC_ID_RE.test(convId)) return null;
+  const auth = await verifyFirebaseTokenWithAnyRole(req, ['executive', 'commander']);
   if (!auth) return null;
-  const role = executiveAuth ? 'executive' : 'commander';
 
   try {
     const convRef = getAdminDb().collection('conversations').doc(convId);
     const convSnap = await convRef.get();
     if (!convSnap.exists) return null;
     const convData = convSnap.data()!;
-    if (!convData.participants?.includes(auth.uid)) return null;
+    if (!Array.isArray(convData.participants) || !convData.participants.includes(auth.uid)) {
+      return null;
+    }
 
-    return { auth, role, convRef };
+    return { auth, role: auth.role, convRef };
   } catch {
     return null;
   }
 }
 
-export async function GET(req: NextRequest) {
+export async function GET(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
   try {
-    const url = new URL(req.url);
-    const segments = url.pathname.split('/');
-    const convId = segments[segments.length - 2];
-
+    const { id: convId } = await context.params;
     const verified = await verifyParticipant(req, convId);
     if (!verified) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
-    const rateLimitResponse = await enforceRateLimit(`messages:${verified.auth.uid}`, Limits.MESSAGE_POST_PER_USER);
+    const rateLimitResponse = await enforceRateLimit(
+      `messaging:read:${verified.auth.uid}`,
+      Limits.READ_PER_USER,
+      { actor: verified.auth.uid, actorRole: verified.role, target: convId }
+    );
     if (rateLimitResponse) return rateLimitResponse;
 
-    const { searchParams } = url;
+    const { searchParams } = new URL(req.url);
     const cursor = searchParams.get('cursor');
-    const limit = Math.min(parseInt(searchParams.get('limit') || '100', 10), 200);
+    const parsedLimit = parseInt(searchParams.get('limit') || '100', 10);
+    const limit = Math.min(Math.max(Number.isFinite(parsedLimit) ? parsedLimit : 100, 1), 200);
 
     let query = verified.convRef.collection('messages')
       .orderBy('timestamp', 'asc')
       .limit(limit);
 
-    if (cursor) {
+    if (cursor && SAFE_DOC_ID_RE.test(cursor)) {
       const cursorDoc = await verified.convRef.collection('messages').doc(cursor).get();
       if (cursorDoc.exists) {
         query = query.startAfter(cursorDoc);
@@ -64,7 +65,6 @@ export async function GET(req: NextRequest) {
     }
 
     const snapshot = await query.get();
-
     const messages = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
     return NextResponse.json({
       messages,
@@ -77,27 +77,53 @@ export async function GET(req: NextRequest) {
   }
 }
 
-export async function POST(req: NextRequest) {
+export async function POST(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
   try {
-    const url = new URL(req.url);
-    const segments = url.pathname.split('/');
-    const convId = segments[segments.length - 2];
-
+    const { id: convId } = await context.params;
     const verified = await verifyParticipant(req, convId);
     if (!verified) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const rateLimitResponse = await enforceRateLimit(`messaging:${verified.auth.uid}`, Limits.MESSAGE_POST_PER_USER);
+    const rateLimitResponse = await enforceRateLimit(
+      `messaging:write:${verified.auth.uid}`,
+      Limits.MESSAGE_POST_PER_USER,
+      { actor: verified.auth.uid, actorRole: verified.role, target: convId }
+    );
     if (rateLimitResponse) return rateLimitResponse;
 
-    const { text, attachments, idempotencyKey } = await req.json();
-    if (!text?.trim() && (!attachments || attachments.length === 0)) {
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== 'object') {
+      return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
+    }
+    const { text, attachments, idempotencyKey } = body as {
+      text?: unknown;
+      attachments?: unknown;
+      idempotencyKey?: unknown;
+    };
+
+    const cleanText = typeof text === 'string' ? text.trim() : '';
+    const attachList = Array.isArray(attachments) ? attachments : [];
+    if (!cleanText && attachList.length === 0) {
       return NextResponse.json({ error: 'Message text or attachment is required' }, { status: 400 });
     }
+    if (cleanText.length > MAX_MESSAGE_TEXT_LENGTH) {
+      return NextResponse.json({ error: `Message exceeds ${MAX_MESSAGE_TEXT_LENGTH} characters` }, { status: 400 });
+    }
 
-    if (attachments) {
-      const validation = validateAttachments(attachments);
+    let safeIdempotencyKey: string | null = null;
+    if (typeof idempotencyKey === 'string' && idempotencyKey.trim().length > 0) {
+      if (!SAFE_DOC_ID_RE.test(idempotencyKey.trim())) {
+        return NextResponse.json({ error: 'Invalid idempotencyKey' }, { status: 400 });
+      }
+      safeIdempotencyKey = idempotencyKey.trim();
+    }
+
+    if (attachList.length > 0) {
+      const validation = validateAttachments(attachList);
       if (!validation.valid) {
         return NextResponse.json({ error: validation.error }, { status: 400 });
       }
@@ -105,7 +131,6 @@ export async function POST(req: NextRequest) {
 
     const now = Date.now();
 
-    // Use transaction to atomically add message + update conversation
     const result = await getAdminDb().runTransaction(async (transaction) => {
       const convSnap = await transaction.get(verified.convRef);
       if (!convSnap.exists) {
@@ -114,31 +139,42 @@ export async function POST(req: NextRequest) {
       const convData = convSnap.data()!;
       const otherParticipant = (convData.participants || []).find((p: string) => p !== verified.auth.uid);
 
-      // Idempotency: if idempotencyKey is provided, use it as the doc ID and skip if exists
-      if (idempotencyKey) {
-        const existingMsgRef = verified.convRef.collection('messages').doc(idempotencyKey);
+      if (safeIdempotencyKey) {
+        const existingMsgRef = verified.convRef.collection('messages').doc(safeIdempotencyKey);
         const existingSnap = await transaction.get(existingMsgRef);
         if (existingSnap.exists) {
           return { id: existingSnap.id, ...existingSnap.data() };
         }
       }
-      const msgRef = idempotencyKey
-        ? verified.convRef.collection('messages').doc(idempotencyKey)
+
+      const msgRef = safeIdempotencyKey
+        ? verified.convRef.collection('messages').doc(safeIdempotencyKey)
         : verified.convRef.collection('messages').doc();
       const msgData: Record<string, unknown> = {
-        text: text?.trim() || '',
+        text: cleanText,
         senderId: verified.auth.uid,
         senderRole: verified.role,
         timestamp: now,
       };
-      if (attachments && Array.isArray(attachments) && attachments.length > 0) {
-        msgData.attachments = attachments;
+      if (attachList.length > 0) {
+        msgData.attachments = attachList;
       }
       transaction.set(msgRef, msgData);
 
-      const displayText = text?.trim() || (attachments?.length ? `📎 ${attachments[0].name}${attachments.length > 1 ? ` +${attachments.length - 1} more` : ''}` : '');
+      const firstAttachName = (attachList[0] as { name?: string } | undefined)?.name || 'Attachment';
+      const displayText =
+        cleanText ||
+        (attachList.length
+          ? `📎 ${firstAttachName}${attachList.length > 1 ? ` +${attachList.length - 1} more` : ''}`
+          : '');
       const updateData: Record<string, unknown> = {
-        lastMessage: { text: displayText, senderId: verified.auth.uid, senderRole: verified.role, timestamp: now, hasAttachments: !!(attachments?.length) },
+        lastMessage: {
+          text: displayText,
+          senderId: verified.auth.uid,
+          senderRole: verified.role,
+          timestamp: now,
+          hasAttachments: attachList.length > 0,
+        },
         lastActivity: now,
       };
       if (otherParticipant) {
@@ -157,10 +193,12 @@ export async function POST(req: NextRequest) {
       actorRole: verified.role,
       action: 'message_sent',
       target: convId,
-      metadata: { textLength: text?.trim()?.length || 0, attachmentsCount: attachments?.length || 0 },
+      metadata: { textLength: cleanText.length, attachmentsCount: attachList.length },
     });
-    const msgText = text?.trim() || '';
-    const notifDesc = msgText ? `${msgText.slice(0, 80)}${msgText.length > 80 ? '...' : ''}` : '📎 File attachment';
+
+    const notifDesc = cleanText
+      ? `${cleanText.slice(0, 80)}${cleanText.length > 80 ? '...' : ''}`
+      : '📎 File attachment';
     const receiverInfo = await getAdminDb().runTransaction(async (tx) => {
       const convSnap = await tx.get(verified.convRef);
       if (!convSnap.exists) return null;
@@ -171,6 +209,7 @@ export async function POST(req: NextRequest) {
       const role = (convData.participantRoles as Record<string, string>)?.[receiverId] || 'commander';
       return { receiverId, role };
     });
+
     if (receiverInfo) {
       const link = receiverInfo.role === 'executive' ? '/executive/messages' : '/commander/messages';
       await notificationService.create({

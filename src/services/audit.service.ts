@@ -18,8 +18,9 @@ export const auditService = {
         ...entry,
         createdAt: Timestamp.fromMillis(entry.timestamp),
       });
-    } catch {
-      /* audit failures should never break the app */
+    } catch (err) {
+      /* audit failures should never break the app, but must surface in server logs */
+      console.error('[AuditService] Failed to write audit log:', err);
     }
   },
 

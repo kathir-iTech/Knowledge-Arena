@@ -3,7 +3,14 @@
 import { firebaseConfig } from '@/firebase/config';
 import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
 import { getAuth, Auth, connectAuthEmulator } from 'firebase/auth';
-import { getFirestore, Firestore, connectFirestoreEmulator } from 'firebase/firestore'
+import {
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  Firestore,
+  connectFirestoreEmulator,
+} from 'firebase/firestore';
 import { getDatabase, Database, connectDatabaseEmulator } from 'firebase/database'
 
 const EMULATOR_PROJECT_ID = 'demo-quorena';
@@ -17,7 +24,11 @@ let emulatorsConnected = false;
 function getClientConfig() {
   const isEmulator = process.env.NEXT_PUBLIC_FIREBASE_EMULATOR === 'true';
   return isEmulator
-    ? { projectId: EMULATOR_PROJECT_ID, apiKey: 'demo-key' }
+    ? {
+        projectId: EMULATOR_PROJECT_ID,
+        apiKey: 'demo-key',
+        databaseURL: `https://${EMULATOR_PROJECT_ID}-default-rtdb.firebaseio.com`,
+      }
     : firebaseConfig;
 }
 
@@ -40,9 +51,23 @@ export function initializeFirebase() {
   return getSdks(firebaseApp);
 }
 
+function getOrInitFirestore(firebaseApp: FirebaseApp): Firestore {
+  const isEmulator = process.env.NEXT_PUBLIC_FIREBASE_EMULATOR === 'true';
+  if (isEmulator || typeof window === 'undefined') {
+    return getFirestore(firebaseApp);
+  }
+  try {
+    return initializeFirestore(firebaseApp, {
+      localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+    });
+  } catch {
+    return getFirestore(firebaseApp);
+  }
+}
+
 function getSdks(firebaseApp: FirebaseApp) {
   const auth = getAuth(firebaseApp);
-  const firestore = getFirestore(firebaseApp);
+  const firestore = getOrInitFirestore(firebaseApp);
   const rtdb = getDatabase(firebaseApp);
   connectEmulators(auth, firestore, rtdb);
   return {

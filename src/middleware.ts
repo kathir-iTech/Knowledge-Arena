@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
-import { getAdminAuth } from '@/lib/firebase-admin';
+import { getAdminAuth, getAdminDb } from '@/lib/firebase-admin';
 import { SESSION_COOKIE_NAME } from '@/lib/session-cookie';
 import { ROLE_HOME } from '@/lib/auth-redirect';
 
@@ -17,17 +17,9 @@ const PORTAL_ROUTES: Record<string, string> = {
   '/gladiator': 'gladiator',
 };
 
-// Strict, nonce-based CSP (audit Phase 1 — serverless execution sandbox).
-// The nonce is generated per-request so only the exact scripts/Next hydration
-// payloads rendered for this response may execute; anything injected by an XSS
-// or prototype-pollution payload gets blocked. connect-src is locked to the
-// Firebase/Supabase surface so a rogue script cannot exfiltrate to a random
-// origin. In dev, the Firebase emulator origins + React devtools eval are
-// permitted; in production they are dropped. This is intentionally computed for
-// every HTML response (the middleware record in the Next docs pattern) and must
-// be matched by per-request dynamic rendering (see app/layout.tsx).
 function buildCspHeader(nonce: string): string {
   const isDev = process.env.NODE_ENV === 'development';
+  const isEmulator = process.env.NEXT_PUBLIC_FIREBASE_EMULATOR === 'true';
 
   const connectSources = [
     "'self'",
@@ -38,7 +30,7 @@ function buildCspHeader(nonce: string): string {
     'https://securetoken.googleapis.com',
     'wss://*.firebaseio.com',
   ];
-  if (isDev) {
+  if (isDev || isEmulator) {
     connectSources.push(
       'http://localhost:*',
       'http://127.0.0.1:*',
@@ -55,12 +47,22 @@ function buildCspHeader(nonce: string): string {
     'https://lh3.googleusercontent.com',
   ];
 
+  const frameSources = [
+    "'self'",
+    'https://*.firebaseapp.com',
+    'https://*.firebaseio.com',
+  ];
+  if (isDev || isEmulator) {
+    frameSources.push('http://localhost:*', 'http://127.0.0.1:*');
+  }
+
   const directives = [
     `default-src 'self'`,
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${isDev ? " 'unsafe-eval'" : ''}`,
     `style-src 'self' 'unsafe-inline'`,
     `img-src ${imgSources.join(' ')}`,
     `connect-src ${connectSources.join(' ')}`,
+    `frame-src ${frameSources.join(' ')}`,
     `font-src 'self' data:`,
     `object-src 'none'`,
     `base-uri 'self'`,
@@ -69,7 +71,7 @@ function buildCspHeader(nonce: string): string {
     `worker-src 'self' blob:`,
     `manifest-src 'self'`,
   ];
-  if (!isDev) directives.push('upgrade-insecure-requests');
+  if (!isDev && !isEmulator) directives.push('upgrade-insecure-requests');
 
   return directives.join('; ');
 }
@@ -120,7 +122,6 @@ export async function middleware(request: NextRequest) {
     return NextResponse.redirect(new URL('/', request.url));
   }
 
-  // Verify session cookie via Admin SDK (Node.js runtime)
   const cookie = request.cookies.get(SESSION_COOKIE_NAME)?.value;
   if (!cookie) {
     return NextResponse.redirect(new URL('/login', request.url));
@@ -128,11 +129,33 @@ export async function middleware(request: NextRequest) {
 
   try {
     const decoded = await getAdminAuth().verifySessionCookie(cookie, true);
+    const tokenRole = (decoded as typeof decoded & { role?: unknown }).role;
+    let userRole = typeof tokenRole === 'string' ? tokenRole : undefined;
+    let disabled = false;
+    let deleted = false;
+    let mustChangePassword = false;
 
-    // Wrong-role users go to their OWN dashboard (roleless users to /login).
-    // Redirecting to the requested portal would loop back onto itself, and
-    // the bare /<role> prefix has no page — ROLE_HOME is the real landing.
-    const userRole = decoded.customClaims?.role;
+    const userSnap = await getAdminDb().collection('users').doc(decoded.uid).get().catch(() => null);
+    if (userSnap?.exists) {
+      const data = userSnap.data() ?? {};
+      disabled = data.disabled === true;
+      deleted = data.deleted === true;
+      mustChangePassword = data.mustChangePassword === true;
+      if (typeof data.role === 'string') {
+        userRole = data.role === 'teacher' ? 'commander' : data.role === 'student' ? 'gladiator' : data.role;
+      }
+    }
+
+    if (disabled || deleted) {
+      const res = NextResponse.redirect(new URL('/login', request.url));
+      res.cookies.set(SESSION_COOKIE_NAME, '', { maxAge: 0, path: '/' });
+      return res;
+    }
+
+    if (mustChangePassword) {
+      return NextResponse.redirect(new URL('/force-password-change', request.url));
+    }
+
     if (requiredRole && userRole !== requiredRole) {
       return NextResponse.redirect(new URL((userRole && ROLE_HOME[userRole]) || '/login', request.url));
     }

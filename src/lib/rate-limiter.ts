@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { COLLECTIONS } from '@/lib/constants';
+import { logSecurityEventThrottled } from '@/lib/security-log';
 
 export interface RateLimitConfig {
   maxRequests: number;
@@ -14,32 +16,22 @@ export interface RateLimitResult {
   resetAt: number;
 }
 
-// Firestore-backed fixed-window counters (Phase 115A).
-//
-// The previous implementation kept a per-instance in-memory Map of timestamps,
-// which reset whenever a cold function instance spun up (or scaled down),
-// weakening the limits exactly under load. This implementation persists one
-// document per rate-limit key (`rate_limits/{key}`) and updates it with an
-// atomic `runTransaction`, so every instance shares a single, distributed
-// counter regardless of how many cold starts happen.
-//
-// Each doc stores: { windowStart, count, expiresAt }. The window is aligned to
-// fixed wall-clock boundaries (floor(now / windowMs)), and `expiresAt` is set
-// to the end of the current window so a Firestore TTL policy (field: `expiresAt`)
-// can auto-prune stale counters and keep the collection from growing unbounded.
-//
-// For a trimmed-down list of reasons why the in-memory sliding-window semantics
-// are NOT reproduced here:
-//   - Sliding windows require storing an array of timestamps per key, which is
-//     awkward and unbounded in a single Firestore doc; the standard distributed
-//     primitive is a fixed-window (or token-bucket) count, which the spec asks for.
-//   - Clients observe the resetAt/remaining headers; fixed-window still exposes
-//     a meaningful `resetAt` (end of the current window).
-//
-// FAIL-OPEN: if Firestore is unreachable, we log a warning and allow the request
-// (under-enforcing is preferable to blocking all traffic, which would be worse
-// than the previous single-instance behavior). Production callers that need
-// stricter protection can layer their own guards.
+/**
+ * Normalizes a rate-limit key into a valid single-segment Firestore document ID.
+ * Rejects path traversal (`/`, `..`) and oversized keys that would otherwise throw
+ * on `.doc(key)` and silently fail-open.
+ */
+export function sanitizeRateLimitKey(rawKey: string): string {
+  const trimmed = String(rawKey || 'anonymous').trim();
+  const safe = trimmed.replace(/[^a-zA-Z0-9:._@-]/g, '_').replace(/\.{2,}/g, '_');
+  if (safe.length > 0 && safe.length <= 160 && safe !== '.' && safe !== '..') {
+    return safe;
+  }
+  const digest = createHash('sha256').update(trimmed).digest('hex').slice(0, 32);
+  const prefix = safe.slice(0, 80) || 'key';
+  return `${prefix}_${digest}`;
+}
+
 class FirestoreRateLimiter {
   async check(
     key: string,
@@ -48,8 +40,9 @@ class FirestoreRateLimiter {
     const now = Date.now();
     const windowStart = Math.floor(now / config.windowMs) * config.windowMs;
     const windowEnd = windowStart + config.windowMs;
+    const docId = sanitizeRateLimitKey(key);
     const db = getAdminDb();
-    const ref = db.collection(COLLECTIONS.RATE_LIMITS).doc(key);
+    const ref = db.collection(COLLECTIONS.RATE_LIMITS).doc(docId);
 
     try {
       const result = await db.runTransaction(async (tx) => {
@@ -58,7 +51,6 @@ class FirestoreRateLimiter {
         const stale = !data || typeof data.windowStart !== 'number' || now >= data.windowStart + config.windowMs;
 
         if (stale) {
-          // Fresh window: either the doc is new, or a previous window expired.
           tx.set(ref, {
             windowStart,
             count: 1,
@@ -93,17 +85,17 @@ class FirestoreRateLimiter {
 
       return result;
     } catch (err) {
-      console.warn(`[RateLimiter] Firestore unavailable; failing open for key "${key}":`, err);
-      // Fail-open: allow the request, but report no meaningful limit to the client.
+      console.warn(`[RateLimiter] Firestore unavailable; failing open for key "${docId}":`, err);
       return { allowed: true, remaining: Infinity, resetAt: 0 };
     }
   }
 
   async clear(key: string): Promise<void> {
+    const docId = sanitizeRateLimitKey(key);
     try {
-      await getAdminDb().collection(COLLECTIONS.RATE_LIMITS).doc(key).delete();
+      await getAdminDb().collection(COLLECTIONS.RATE_LIMITS).doc(docId).delete();
     } catch (err) {
-      console.warn(`[RateLimiter] clear failed for key "${key}":`, err);
+      console.warn(`[RateLimiter] clear failed for key "${docId}":`, err);
     }
   }
 }
@@ -132,16 +124,20 @@ export const Limits = {
 export function getClientIp(req: Request): string {
   const vercel = req.headers.get('x-vercel-forwarded-for');
   if (vercel) return vercel.split(',')[0].trim();
+  const cf = req.headers.get('cf-connecting-ip');
+  if (cf) return cf.trim();
+  const realIp = req.headers.get('x-real-ip');
+  if (realIp) return realIp.trim();
   const forwarded = req.headers.get('x-forwarded-for');
   if (forwarded) {
     const parts = forwarded
       .split(',')
       .map(s => s.trim())
       .filter(Boolean);
-    if (parts.length > 0) return parts[0]; // leftmost trusted IP
+    // Rightmost address added by the outermost trusted reverse proxy resists
+    // client-prepended X-Forwarded-For spoofing.
+    if (parts.length > 0) return parts[parts.length - 1];
   }
-  const cf = req.headers.get('cf-connecting-ip');
-  if (cf) return cf.trim();
   return '127.0.0.1';
 }
 
@@ -154,9 +150,21 @@ export function buildRateLimitHeaders(result: { remaining: number; resetAt: numb
   };
 }
 
-export async function enforceRateLimit(key: string, config: RateLimitConfig): Promise<NextResponse | null> {
+export async function enforceRateLimit(
+  key: string,
+  config: RateLimitConfig,
+  meta?: { actor?: string; actorRole?: string; target?: string }
+): Promise<NextResponse | null> {
   const result = await rateLimiter.check(key, config);
   if (result.allowed) return null;
+  logSecurityEventThrottled(`rate_limited:${key}`, {
+    event: 'rate_limited',
+    actor: meta?.actor ?? key,
+    actorRole: meta?.actorRole,
+    target: meta?.target ?? key,
+    detail: config.message ?? 'Rate limit exceeded.',
+    metadata: { key, maxRequests: config.maxRequests, windowMs: config.windowMs },
+  });
   const headers = buildRateLimitHeaders(result);
   return NextResponse.json(
     {

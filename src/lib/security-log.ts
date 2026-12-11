@@ -13,7 +13,23 @@ export type SecurityEventType =
   | 'suspicious_reconnect'
   | 'battle_join_denied'
   | 'rate_limited'
+  | 'behavioral_anomaly'
   | 'security_violation';
+
+const DIRECT_SECURITY_EVENT_SET = new Set<string>([
+  'login_success',
+  'login_failed',
+  'logout',
+  'invalid_token',
+  'unauthorized_access',
+  'session_replaced',
+  'duplicate_session',
+  'suspicious_reconnect',
+  'battle_join_denied',
+  'rate_limited',
+  'behavioral_anomaly',
+  'security_violation',
+]);
 
 export interface SecurityEventEntry {
   event: SecurityEventType;
@@ -24,41 +40,15 @@ export interface SecurityEventEntry {
   metadata?: Record<string, unknown>;
 }
 
-const failureThrottle = new Map<string, number>();
+const eventThrottle = new Map<string, number>();
 const THROTTLE_WINDOW_MS = 60_000;
 
-export async function recordSecurityEvent(entry: SecurityEventEntry): Promise<void> {
-  try {
-    await getAdminDb().collection(COLLECTIONS.SECURITY_LOGS).add({
-      event: entry.event,
-      actor: entry.actor || 'anonymous',
-      actorRole: entry.actorRole ?? null,
-      target: entry.target ?? null,
-      detail: entry.detail ?? null,
-      metadata: entry.metadata ?? null,
-      timestamp: Date.now(),
-      createdAt: Timestamp.now(),
-    });
-  } catch (err) {
-    console.error('[SecurityLog] write failed:', err);
+function pruneThrottleMap(map: Map<string, number>, now: number): void {
+  if (map.size <= 5000) return;
+  for (const [k, t] of map) {
+    if (now - t > THROTTLE_WINDOW_MS) map.delete(k);
   }
 }
-
-export function logAuthFailure(key: string, detail: string): void {
-  const now = Date.now();
-  const last = failureThrottle.get(key);
-  if (last && now - last < THROTTLE_WINDOW_MS) return;
-  failureThrottle.set(key, now);
-  if (failureThrottle.size > 5000) {
-    for (const [k, t] of failureThrottle) {
-      if (now - t > THROTTLE_WINDOW_MS) failureThrottle.delete(k);
-    }
-  }
-  void recordSecurityEvent({ event: 'invalid_token', actor: 'anonymous', detail });
-}
-
-const violationThrottle = new Map<string, number>();
-const VIOLATION_WINDOW_MS = 60_000;
 
 export function dispatchSIEM(event: {
   type: string;
@@ -81,26 +71,68 @@ export function dispatchSIEM(event: {
     .catch(() => {});
 }
 
+export async function recordSecurityEvent(entry: SecurityEventEntry): Promise<void> {
+  const actor = entry.actor || 'anonymous';
+  dispatchSIEM({
+    type: entry.event,
+    actor,
+    detail: entry.detail ?? null,
+    metadata: entry.metadata ?? null,
+  });
+
+  try {
+    await getAdminDb().collection(COLLECTIONS.SECURITY_LOGS).add({
+      event: entry.event,
+      actor,
+      actorRole: entry.actorRole ?? null,
+      target: entry.target ?? null,
+      detail: entry.detail ?? null,
+      metadata: entry.metadata ?? null,
+      timestamp: Date.now(),
+      createdAt: Timestamp.now(),
+    });
+  } catch (err) {
+    console.error('[SecurityLog] write failed:', err);
+  }
+}
+
+export function logSecurityEventThrottled(key: string, entry: SecurityEventEntry): void {
+  const now = Date.now();
+  const last = eventThrottle.get(key);
+  if (last && now - last < THROTTLE_WINDOW_MS) return;
+  eventThrottle.set(key, now);
+  pruneThrottleMap(eventThrottle, now);
+  void recordSecurityEvent(entry);
+}
+
+export function logAuthFailure(
+  key: string,
+  detail: string,
+  event: SecurityEventType = 'invalid_token',
+  actor = 'anonymous',
+  actorRole?: string,
+): void {
+  logSecurityEventThrottled(`${event}:${key}`, {
+    event,
+    actor,
+    actorRole,
+    detail,
+  });
+}
+
 export function logSecurityViolation(
   actor: string,
   kind: string,
   detail: string,
-  metadata?: Record<string, unknown>
+  metadata?: Record<string, unknown>,
 ): void {
-  const now = Date.now();
-  const key = `${actor}:${kind}`;
-  const last = violationThrottle.get(key);
-  if (last && now - last < VIOLATION_WINDOW_MS) return;
-  violationThrottle.set(key, now);
-  if (violationThrottle.size > 5000) {
-    for (const [k, t] of violationThrottle) {
-      if (now - t > VIOLATION_WINDOW_MS) violationThrottle.delete(k);
-    }
-  }
-  void recordSecurityEvent({
-    event: 'security_violation',
+  const mappedEvent: SecurityEventType = DIRECT_SECURITY_EVENT_SET.has(kind)
+    ? (kind as SecurityEventType)
+    : 'security_violation';
+  logSecurityEventThrottled(`${mappedEvent}:${actor}:${kind}`, {
+    event: mappedEvent,
     actor: actor || 'anonymous',
-    detail: `${kind}: ${detail}`,
+    detail: mappedEvent === 'security_violation' ? `${kind}: ${detail}` : detail,
     metadata,
   });
 }

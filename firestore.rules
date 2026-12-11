@@ -133,7 +133,7 @@ service cloud.firestore {
       return (from == 'draft' && to == 'waiting') ||
         (from == 'waiting' && (to == 'ready' || to == 'starting')) ||
         (from == 'ready' && (to == 'waiting' || to == 'starting')) ||
-        (from == 'starting' && (to == 'live' || to == 'waiting')) ||
+        (from == 'starting' && (to == 'live' || to == 'waiting' || to == 'abandoned')) ||
         (from == 'live' && (to == 'paused' || to == 'finished' || to == 'abandoned')) ||
         (from == 'paused' && (to == 'live' || to == 'finished' || to == 'abandoned')) ||
         (from == 'finished' && to == 'archived') ||
@@ -147,11 +147,11 @@ service cloud.firestore {
     // pre-join readers of the parent doc never see scoring or internal state.
     function isLegalQuizUpdate(quizId) {
       return isQuizCreator(quizId) &&
-        request.resource.data.diff(resource.data).affectedKeys().        hasOnly([
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'title', 'archived', 'status', 'current_question_index', 'question_start_at',
-          'commanderLastSeen', 'battle_mode', 'start_config',
+          'commanderLastSeen', 'battle_mode', 'start_config', 'question_count',
           'paused_at', 'paused_ms', 'started_at', 'ended_at', 'abandoned_at',
-          'owner_transferred_at',
+          'owner_transferred_at', 'questions_updated_at', 'questions_updated_by',
         ]) &&
         isLegalStatusTransition(resource.data.status, request.resource.data.status) &&
         request.resource.data.status in ['waiting', 'ready', 'starting', 'live', 'paused', 'finished', 'archived', 'abandoned'];
@@ -211,6 +211,12 @@ service cloud.firestore {
       // mustChangePassword, disabled and all other fields are server-only.
       allow update: if isOwner(userId)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'avatar', 'onboarding_complete']);
+
+      // Server-awarded achievement badges (first_blood, arena_champion, etc.)
+      match /achievements/{achievementId} {
+        allow read: if isOwner(userId) || isExecutive();
+        allow write: if false;
+      }
     }
 
     match /quizzes/{quizId} {
@@ -246,7 +252,8 @@ service cloud.firestore {
             && request.resource.data.created_by == request.auth.uid
             && request.auth.token.role in ['commander', 'executive']
           );
-        allow update, delete: if canEditQuiz(quizId);
+        allow update, delete: if canEditQuiz(quizId)
+          && !(get(/databases/$(database)/documents/quizzes/$(quizId)).data.status in ['live', 'paused', 'finished', 'archived', 'abandoned']);
 
         match /submissions/{userId} {
           allow read: if isExecutive() || isQuizCreator(quizId) || isOwner(userId);
@@ -282,7 +289,8 @@ service cloud.firestore {
             && request.resource.data.created_by == request.auth.uid
             && request.auth.token.role in ['commander', 'executive']
           );
-        allow update, delete: if canEditQuiz(quizId);
+        allow update, delete: if canEditQuiz(quizId)
+          && !(get(/databases/$(database)/documents/quizzes/$(quizId)).data.status in ['live', 'paused', 'finished', 'archived', 'abandoned']);
       }
 
       match /participants/{userId} {
@@ -301,6 +309,10 @@ service cloud.firestore {
         allow create: if isOwner(userId)
           && isNotBlocked(quizId, userId)
           && request.resource.data.user_id == userId
+          && request.resource.data.score == 0
+          && request.resource.data.status == 'playing'
+          && request.resource.data.violations_count == 0
+          && request.resource.data.ready == false
           && request.resource.data.lastSeen == request.time
           && request.resource.data.keys().hasOnly(['user_id', 'score', 'status', 'violations_count', 'ready', 'lastSeen', 'session_token', 'name'])
           && getAfter(/databases/$(database)/documents/quizzes/$(quizId)).data.status in ['waiting', 'ready']
@@ -314,7 +326,12 @@ service cloud.firestore {
         //  - increment violations (or block/flag themselves) in a single write
         //  - send heartbeat (lastSeen) updates, optionally with their session token
         //  - toggle the ready flag while the arena is waiting/ready
-        allow update: if isQuizCreator(quizId) || (
+        allow update: if (
+          isQuizCreator(quizId) && (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['squad_id', 'squad_name']) ||
+            get(/databases/$(database)/documents/quizzes/$(quizId)).data.status in ['waiting', 'ready']
+          )
+        ) || (
           isOwner(userId) && (
             (
               request.resource.data.violations_count > resource.data.violations_count &&
@@ -339,6 +356,10 @@ service cloud.firestore {
               request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ready']) &&
               request.resource.data.ready is bool &&
               get(/databases/$(database)/documents/quizzes/$(quizId)).data.status in ['waiting', 'ready']
+            ) ||
+            (
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['squad_id', 'squad_name']) &&
+              get(/databases/$(database)/documents/quizzes/$(quizId)).data.status in ['waiting', 'ready']
             )
           )
         );
@@ -347,6 +368,13 @@ service cloud.firestore {
           get(/databases/$(database)/documents/quizzes/$(quizId)).data.status == 'waiting' &&
           resource.data.status != 'blocked'
         );
+      }
+
+      // Squad definitions for pre-battle waiting-room assignment (immutable after battle starts).
+      match /squads/{squadId} {
+        allow read: if isExecutive() || canReadArena(quizId);
+        allow create, update, delete: if isQuizCreator(quizId)
+          && get(/databases/$(database)/documents/quizzes/$(quizId)).data.status in ['waiting', 'ready'];
       }
 
       // Gated arena internals (Phase 94): scoring_config and skip bookkeeping
@@ -392,7 +420,10 @@ service cloud.firestore {
   // --- Executive Requests ---
   match /executive_requests/{requestId} {
     allow read: if isSignedIn() && (getRole() == 'executive' || (getRole() == 'commander' && resource.data.commanderId == request.auth.uid));
-    allow create: if isSignedIn() && getRole() == 'commander';
+    allow create: if isSignedIn()
+      && getRole() == 'commander'
+      && request.resource.data.commanderId == request.auth.uid
+      && request.resource.data.status == 'pending';
     allow update: if isSignedIn() && getRole() == 'executive';
     allow delete: if false;
   }
@@ -459,6 +490,8 @@ service cloud.firestore {
     allow create: if isSignedIn() &&
       request.resource.data.keys().hasOnly(['quizId', 'event', 'actor', 'actorRole', 'timestamp', 'metadata', 'createdAt']) &&
       request.resource.data.actor == request.auth.uid &&
+      request.resource.data.actorRole in ['commander', 'gladiator'] &&
+      (!request.resource.data.keys().hasAll(['metadata']) || request.resource.data.metadata == null || request.resource.data.metadata is map) &&
       request.resource.data.event in ['gladiator_joined', 'gladiator_left', 'gladiator_ready', 'gladiator_blocked', 'gladiator_unblocked'] &&
       (isQuizCreator(request.resource.data.quizId) ||
         isQuizParticipant(request.resource.data.quizId, request.auth.uid));
@@ -523,9 +556,12 @@ service cloud.firestore {
     allow create: if isExecutive();
   }
 
-  // Collection group queries for student history
+  // Collection group queries for student history and active-arena detection.
+  // `list` uses resource.data.user_id because collectionGroup queries filter
+  // on `where('user_id', '==', uid)` where `{userId}` path wildcard is unbound.
   match /{path=**}/participants/{userId} {
-    allow read: if request.auth != null && request.auth.uid == userId;
+    allow get: if request.auth != null && (request.auth.uid == userId || resource.data.user_id == request.auth.uid);
+    allow list: if request.auth != null && resource.data.user_id == request.auth.uid;
   }
   }
 }

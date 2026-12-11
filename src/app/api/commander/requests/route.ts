@@ -82,6 +82,8 @@ export async function GET(req: NextRequest) {
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = await enforceRateLimit(`commander:requests:read:${auth.uid}`, Limits.READ_PER_USER);
+    if (rl) return rl;
     const snapshot = await getAdminDb()
       .collection('executive_requests')
       .where('commanderId', '==', auth.uid)

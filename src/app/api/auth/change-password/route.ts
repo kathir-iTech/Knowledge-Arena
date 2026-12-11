@@ -4,6 +4,8 @@ import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { validatePasswordStrength } from '@/lib/password-policy';
 import { logAuthFailure } from '@/lib/security-log';
 import { auditService } from '@/services/audit.service';
+import { revokeUserTokens } from '@/lib/session-cookie';
+import { markUidRevokedInCache } from '@/lib/verify-auth';
 
 export const runtime = 'nodejs';
 
@@ -22,7 +24,7 @@ export async function POST(req: NextRequest) {
 
     let decoded;
     try {
-      decoded = await getAdminAuth().verifyIdToken(authHeader.slice(7));
+      decoded = await getAdminAuth().verifyIdToken(authHeader.slice(7), true);
     } catch {
       logAuthFailure('auth:change-password', 'invalid_token');
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -62,7 +64,8 @@ export async function POST(req: NextRequest) {
     }
 
     await getAdminAuth().updateUser(decoded.uid, { password: newPassword });
-    await getAdminAuth().revokeRefreshTokens(decoded.uid);
+    await revokeUserTokens(decoded.uid);
+    markUidRevokedInCache(decoded.uid);
 
     const update: Record<string, unknown> = { mustChangePassword: false };
     await getAdminDb().collection('users').doc(decoded.uid).update(update);

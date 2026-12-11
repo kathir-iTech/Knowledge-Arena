@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import type { WriteResult } from 'firebase-admin/firestore';
-import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
+import { verifyFirebaseTokenWithRole, markUidRevokedInCache } from '@/lib/verify-auth';
 import { getAdminAuth, getAdminDb } from '@/lib/firebase-admin';
-import { rateLimiter, getClientIp, buildRateLimitHeaders, Limits } from '@/lib/rate-limiter';
+import { rateLimiter, getClientIp, buildRateLimitHeaders, Limits, enforceRateLimit } from '@/lib/rate-limiter';
 import { auditService } from '@/services/audit.service';
 import { notificationService } from '@/services/notification.service';
 import { validatePasswordStrength } from '@/lib/password-policy';
+import { revokeUserTokens } from '@/lib/session-cookie';
 
 export const runtime = 'nodejs';
 
@@ -61,6 +62,7 @@ export async function POST(req: NextRequest) {
       password,
       displayName: displayName || email.split('@')[0],
     });
+    await getAdminAuth().setCustomUserClaims(userRecord.uid, { role: 'commander' });
 
     try {
       await getAdminDb().collection('users').doc(userRecord.uid).set({
@@ -124,6 +126,12 @@ export async function GET(req: NextRequest) {
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = await enforceRateLimit(`admin:read:${auth.uid}`, Limits.READ_PER_USER, {
+      actor: auth.uid,
+      actorRole: 'executive',
+      target: 'admin/users',
+    });
+    if (rl) return rl;
 
     const { searchParams } = new URL(req.url);
     const role = searchParams.get('role') || 'commander';
@@ -273,6 +281,12 @@ export async function PATCH(req: NextRequest) {
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = await enforceRateLimit(`admin:patch:${auth.uid}`, Limits.ADMIN_WRITE_PER_IP, {
+      actor: auth.uid,
+      actorRole: 'executive',
+      target: 'admin/users',
+    });
+    if (rl) return rl;
 
     const { uid, disabled, password, resetPassword, displayName, role, institution_domain, institutionDomain } = await req.json();
 
@@ -295,7 +309,8 @@ export async function PATCH(req: NextRequest) {
     if (typeof disabled === 'boolean') {
       await getAdminDb().collection('users').doc(uid).set({ disabled }, { merge: true });
       await getAdminAuth().updateUser(uid, { disabled });
-      await getAdminAuth().revokeRefreshTokens(uid);
+      await revokeUserTokens(uid);
+      markUidRevokedInCache(uid);
       await auditService.record({
         timestamp: Date.now(),
         actor: auth.uid,
@@ -327,7 +342,8 @@ await getAdminAuth().updateUser(uid, { password });
         { mustChangePassword: true },
         { merge: true }
       );
-      await getAdminAuth().revokeRefreshTokens(uid);
+      await revokeUserTokens(uid);
+      markUidRevokedInCache(uid);
       await auditService.record({
           timestamp: Date.now(),
           actor: auth.uid,
@@ -377,17 +393,14 @@ await getAdminAuth().updateUser(uid, { password });
     }
 
     if (typeof role === 'string' && ['executive', 'commander', 'gladiator'].includes(role)) {
-      const targetDoc = await getAdminDb().collection('users').doc(uid).get();
-      if (!targetDoc.exists) {
-        return NextResponse.json({ error: 'User not found' }, { status: 404 });
-      }
       const targetRole = targetDoc.data()?.role;
       if (targetRole === 'executive') {
         return NextResponse.json({ error: 'Cannot change executive accounts' }, { status: 403 });
       }
       await getAdminAuth().setCustomUserClaims(uid, { role });
       await getAdminDb().collection('users').doc(uid).set({ role }, { merge: true });
-      await getAdminAuth().revokeRefreshTokens(uid);
+      await revokeUserTokens(uid);
+      markUidRevokedInCache(uid);
       await auditService.record({
         timestamp: Date.now(),
         actor: auth.uid,
@@ -439,6 +452,12 @@ export async function DELETE(req: NextRequest) {
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = await enforceRateLimit(`admin:delete:${auth.uid}`, Limits.ADMIN_WRITE_PER_IP, {
+      actor: auth.uid,
+      actorRole: 'executive',
+      target: 'admin/users',
+    });
+    if (rl) return rl;
 
     const { searchParams } = new URL(req.url);
     let uid = searchParams.get('uid');
