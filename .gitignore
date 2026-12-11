@@ -68,6 +68,7 @@ test-results/
 
 # local Firebase emulator state (never share)
 /firebase-emulator-data/
+/.firebase-emulator-data/
 firestore-debug.log
 firestore-export-*.log
 emulators-*.json

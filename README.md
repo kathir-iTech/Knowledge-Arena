@@ -1,33 +1,19 @@
 # Quorena ⚔️
 
-> **The ultimate AI-powered quiz battleground. Create, compete, and conquer.**
+> **Institutional Exam & Live Assessment Arena — BYOK Firebase + Gemini, zero per-seat tax.**
 
-Quorena is a real-time multiplayer quiz platform where educators generate AI-powered quizzes from PDFs and students compete in live battles. Built with Next.js, Firebase, and Google Gemini AI.
+Quorena (`Knowledge-Arena`) is an institutional-grade real-time assessment platform built with Next.js 15, Firebase, and Google Gemini AI. Universities, coaching institutes, and departments self-host on their own Firebase project and Gemini keys with domain-gated rooms, cryptographic submission integrity, adaptive item testing, squad competitions, and full exam telemetry.
 -----
 
 ## Features ✨
 
-- **AI PDF Forge** — Generate intelligent multiple-choice quizzes from any PDF using Google Gemini AI. Select difficulty and question count; the AI extracts key concepts and crafts questions automatically.
-- **Real-Time Battles** — Compete live with opponents. Questions appear simultaneously on all screens; scores update in real-time via Firestore listeners.
-- **Role-Based Access** — Three tiers: **Executive** (admin/analytics), **Commander** (quiz creator/host), **Gladiator** (participant). Tailored dashboards and permissions for each role.
-- **Battle Room System** — Each quiz generates a unique 6-character room code with a shareable QR code. Gladiators join by entering the code.
-- **Live Scoring** — Correct answers score between a per-arena max and min (defaults 1000/100) with linear time decay for speed, plus streak bonuses and wrong/skip penalties. Scoring rules live in each arena's gated `quizzes/{id}/config/settings` document; see `computeCorrectScore` in `src/lib/battle-machine.ts`. Leaderboard updates live.
-- **Tab-Visibility Enforcement** — Gladiators who switch browser tabs during a battle are detected and can be blocked (anti-cheating).
-- **Smart Analytics** — Track performance with detailed per-quiz, per-student, and per-question insights. Export to CSV or HTML.
-- **Executive Workspace** — Central dashboard with system health monitoring, user management, audit logs, backup/restore, and platform settings.
-- **Commander Dashboard** — Create quizzes, manage battles, view participant stats, and send requests to Executive.
-- **Gladiator Profile** — View battle history, scores, accuracy stats, and join new battles via room code.
-- **Messaging System** — Direct conversations between Executives and Commanders with real-time updates, file attachments, and unread counts.
-- **Announcements** — Executives can broadcast announcements to all Commanders or target specific individuals.
-- **Notifications** — System-wide notification service for battle completion, new messages, requests, and system warnings.
-- **Audit Logging** — Every action is logged with actor, role, action type, target, and metadata. Filterable and paginated.
-- **Backup & Restore** — Full platform backup (users, quizzes, conversations, settings) with import/restore capability.
-- **Data Export** — Export users, questions, battles, and audit logs in CSV or JSON format.
-- **Rate Limiting** — Firestore-backed fixed-window rate limiter for login, signup, and AI API endpoints.
-- **File Attachments** — Secure file upload validation with MIME type, extension, and size checks.
-- **Password Management** — Force password change on first login; Executive can reset passwords.
-- **Cheating Detection** — Tab-switch violations tracked per participant; automated or manual blocking.
-- **Dark-Themed UI** — Deep-maroon theme (`theme-color: #8B1E2A`, `--primary: 15 68%`), smooth animations, and responsive layout.
+- **Leased AI PDF Forge & LaTeX Math** — Browser-side PDF/DOCX extraction feeds leased background Gemini jobs (`forge-worker`) with version snapshots, diffs, and native TeX `<MathFormula>` rendering.
+- **Synchronized, Independent & Adaptive CAT Battles** — Run synchronous class battles, shuffled independent pacing, or opt-in Computerized Adaptive Testing (`cat-engine.ts` EAP ability + 2PL Fisher information above `IRT_MIN_N = 30`).
+- **Derived Squad Competitions** — Optional waiting-room squads with derived post-commit scoring (`squadScore`, `+10%` per active member) and Firestore rule locks blocking mid-battle reassignment.
+- **Cryptographic Answer Integrity & Anomaly Telemetry** — Submissions use timing-safe `HMAC-SHA256` signatures (`POST /api/battle/submit`), transactional idempotency, nonce CSP, focus/fullscreen locks, and non-blocking behavioral anomaly telemetry (`scoreAnomaly` -> `security_logs`).
+- **Co-Commander Authoring Presence & LWW Guard** — Live RTDB presence badges on shared question editors plus `updatedAt` Last-Write-Wins conflict resolution (`co-edit.ts`), while `config/settings` stays locked.
+- **Three-Tier Role-Based Access** — **Executive** (command center, backup, SIEM/security/audit logs, 2PL analytics), **Commander** (arena authoring, proctoring, CSV/replay post-battle analysis), and **Gladiator** (battles, mind maps, real-time notifications, achievements shelf).
+- **Spark-Tier BYOK Compatible** — Zero runtime dependencies on Firebase Storage (`firebase/storage` is unused in `src/`); deploys cleanly on Firebase Spark (Auth + Firestore + RTDB) without requiring Blaze Cloud Storage.
 
 ---
 
@@ -40,7 +26,8 @@ Quorena is a real-time multiplayer quiz platform where educators generate AI-pow
 | Styling | [Tailwind CSS](https://tailwindcss.com/) v3 + `tailwind-merge` + `class-variance-authority` |
 | UI Components | [Radix UI](https://www.radix-ui.com/) primitives + [Lucide React](https://lucide.dev/) icons + [Recharts](https://recharts.org/) |
 | Forms | [React Hook Form](https://react-hook-form.com/) + [Zod](https://zod.dev/) validation |
-| Backend / Auth | [Firebase](https://firebase.google.com/) (Auth, Firestore, Storage) |
+| Backend / Auth | [Firebase](https://firebase.google.com/) (Auth, Firestore, Realtime Database — Spark-tier BYOK compatible; Storage optional & unused at runtime) |
+| Testing | [Node Test Runner](https://nodejs.org/api/test.html) (`npm run test:unit`) + [Playwright](https://playwright.dev/) (E2E) |
 | Admin SDK | [firebase-admin](https://firebase.google.com/docs/admin/setup) (server-side) |
 | AI / Genkit | [Genkit](https://firebase.google.com/docs/genkit) + Gemini via `@genkit-ai/googleai` (model catalog in `src/config/gemini-models.ts`, default `gemini-2.5-flash-lite`; Forge generation chain `gemini-3.6-flash` → `gemini-3.5-flash`, overridable via platform settings) |
 | PDF Parsing | [pdfjs-dist](https://www.npmjs.com/package/pdfjs-dist) (browser-side text extraction in `src/lib/prepare-documents.ts`, with server-side fallback in `generate-quiz-pdf-flow.ts`) |
@@ -65,7 +52,7 @@ All quiz-scoped data is organized under `quizzes/{quizId}` subcollections (quest
 
 - **Node.js** v20+ (LTS recommended)
 - **npm** v10+
-- **Firebase project** with Auth (Email/Password + Google), Firestore, and (optionally) Storage enabled
+- **Firebase project** with Auth (Email/Password + Google), Firestore, and Realtime Database enabled (works on **Firebase Spark** free tier — Firebase Storage is optional and unused at runtime)
 - **Google AI API key** from [Google AI Studio](https://aistudio.google.com/app/apikey)
 
 ### Installation
@@ -106,6 +93,7 @@ Open [http://localhost:3000](http://localhost:3000) in your browser.
 | `npm run lint` | Run ESLint |
 | `npm run typecheck` | Run TypeScript type checking |
 | `npm run genkit:dev` | Start Genkit flow development UI |
+| `npm run test:unit` | Run fast TypeScript unit test suite |
 | `npm test` | Run Playwright E2E tests |
 
 ---

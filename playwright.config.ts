@@ -8,7 +8,7 @@ export default defineConfig({
     baseURL: 'http://localhost:3456',
     headless: true,
     screenshot: 'only-on-failure',
-    video: 'retain-on-failure',
+    video: 'off',
   },
   projects: [
     {

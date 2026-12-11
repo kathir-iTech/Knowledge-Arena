@@ -152,8 +152,24 @@ await waitForServer(SERVER_BASE);
 // while all 50 timestamps age past the 5s freshness window — a test artifact,
 // not production behavior (prod runs precompiled `next start`, warm).
 try {
-  await fetch(ROUTE, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
-  console.log('route warmed (cold-compile cost absorbed before minting)');
+  const warmTime = Date.now();
+  const warmSig = await hmacHex(
+    submissionKey(`sess-${uids[0]}`, uids[0], 'warmup-quiz'),
+    canonical({ quizId: 'warmup-quiz', questionId: QUESTION_ID, selectedOption: 0, nonce: `warm-${warmTime}`, clientTime: warmTime })
+  );
+  await fetch(ROUTE, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', Authorization: `Bearer ${idTokens[uids[0]]}` },
+    body: JSON.stringify({
+      quizId: 'warmup-quiz',
+      questionId: QUESTION_ID,
+      selectedOption: 0,
+      nonce: `warm-${warmTime}`,
+      clientTime: warmTime,
+      signature: warmSig,
+    }),
+  });
+  console.log('route + Firebase Admin SDK warmed (auth/rate-limit/Firestore channel ready before minting)');
 } catch { /* warmup best-effort; the surge is the real test */ }
 
 // ---- 4. concurrent surge ---------------------------------------------------

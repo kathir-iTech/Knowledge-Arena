@@ -17,6 +17,7 @@
     "emulators:start": "firebase emulators:start --import=./.firebase-emulator-data --export-on-exit=./.firebase-emulator-data",
     "emulators:debug": "firebase emulators:start",
     "stress:submissions": "cross-env FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:9099 node scripts/stress-test-submissions.mjs",
+    "test:unit": "node --no-warnings --import ./tests/unit/register-alias.mjs --test tests/unit/*.test.ts",
     "test": "playwright test",
     "demo:seed": "cross-env FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:9099 FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 FIREBASE_DATABASE_EMULATOR_HOST=127.0.0.1:9000 tsx scripts/seed-demo.ts",
     "demo": "npm run demo:seed && cross-env NEXT_PUBLIC_FIREBASE_EMULATOR=true FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:9099 FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 FIREBASE_DATABASE_EMULATOR_HOST=127.0.0.1:9000 npm run dev"

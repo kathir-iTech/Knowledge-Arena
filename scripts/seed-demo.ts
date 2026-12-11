@@ -1,9 +1,15 @@
 import { initializeApp, getApps } from 'firebase-admin/app';
 import { getFirestore, Timestamp, FieldValue } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
+import { getDatabase } from 'firebase-admin/database';
 import { DEMO_ACCOUNTS, DEMO_PASSWORD } from '../src/lib/demo-accounts';
 
-const PROJECT_ID = 'studio-4092189688-c74a7';
+const IS_EMULATOR = Boolean(
+  process.env.FIRESTORE_EMULATOR_HOST ||
+  process.env.FIREBASE_AUTH_EMULATOR_HOST ||
+  process.env.FIREBASE_DATABASE_EMULATOR_HOST
+);
+const PROJECT_ID = IS_EMULATOR ? 'demo-quorena' : 'studio-4092189688-c74a7';
 const NOW = Date.now();
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
@@ -11,7 +17,12 @@ const DAY = 24 * HOUR;
 
 async function main() {
   if (!getApps().length) {
-    initializeApp({ projectId: PROJECT_ID });
+    initializeApp({
+      projectId: PROJECT_ID,
+      ...(IS_EMULATOR
+        ? { databaseURL: `http://127.0.0.1:9000/?ns=${PROJECT_ID}-default-rtdb` }
+        : {}),
+    });
   }
   const db = getFirestore();
   const auth = getAuth();
@@ -23,11 +34,14 @@ async function main() {
     } catch {
       uid = (await auth.createUser({ email, password: DEMO_PASSWORD, displayName: name })).uid;
     }
+    await auth.setCustomUserClaims(uid, { role });
     await db.collection('users').doc(uid).set({
+      email,
       name: name ?? 'User',
       avatar: avatar ?? '⚔️',
       role: role ?? 'gladiator',
       disabled: false,
+      mustChangePassword: false,
       createdAt: NOW - 20 * DAY,
     }, { merge: true });
     return uid;
@@ -89,6 +103,10 @@ async function main() {
       timer: 30,
       sort_index: i,
     });
+    await db.collection('quizzes').doc(liveId).collection('answerKeys').doc(q).set({
+      correct_option_index: i % 4,
+      created_by: commanderUid,
+    });
   }
 
   // Phase 94: arena internals live in the gated config/settings doc, never on
@@ -135,9 +153,45 @@ async function main() {
     created_at: NOW - 2 * MIN,
   }, { merge: true });
   for (let i = 0; i < 4; i++) {
-    await db.collection('quizzes').doc(waitId).collection('questions').doc(`Q${i}`).set({
+    const qid = `Q${i}`;
+    await db.collection('quizzes').doc(waitId).collection('questions').doc(qid).set({
       text: `Warmup ${i + 1}`, options: ['One', 'Two', 'Three', 'Four'], answer: i % 4, timer: 20, sort_index: i,
+      created_by: commanderUid,
     });
+    await db.collection('quizzes').doc(waitId).collection('answerKeys').doc(qid).set({
+      correct_option_index: i % 4,
+      created_by: commanderUid,
+    });
+  }
+  await db.collection('quizzes').doc(waitId).collection('config').doc('settings').set({
+    scoring_config: { score_max: 1000, score_min: 100, time_decay: true },
+    governance_config: {
+      reveal_timing: 'after_timer',
+      show_live_leaderboard: true,
+      allow_late_join: true,
+      negative_marking: false,
+      anti_cheat_strictness: 'warn_only',
+    },
+    skipped_question_ids: [],
+    created_by: commanderUid,
+  }, { merge: true });
+
+  if (IS_EMULATOR) {
+    try {
+      const rtdb = getDatabase();
+      await rtdb.ref(`presence/${liveId}`).set({
+        [commanderUid]: { role: 'commander', online: true },
+        [uidByName.get('Ruby')!]: { role: 'gladiator', online: true },
+        [uidByName.get('Atlas')!]: { role: 'gladiator', online: true },
+      });
+      await rtdb.ref(`presence/${waitId}`).set({
+        [commanderUid]: { role: 'commander', online: true },
+        [uidByName.get('Milo')!]: { role: 'gladiator', online: true },
+        [uidByName.get('Ruby')!]: { role: 'gladiator', online: true },
+      });
+    } catch (rtdbErr) {
+      console.warn('Skipping RTDB presence seed:', rtdbErr);
+    }
   }
   for (const name of ['Milo', 'Ruby']) {
     const uid = uidByName.get(name)!;

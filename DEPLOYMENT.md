@@ -1,177 +1,100 @@
-# Quorena — Production Deployment Guide
+# Quorena — BYOK Institutional Deployment & Pilot Guide
 
-**Applies to:** commit `ff1aec7`+ · Next.js 15 (App Router) · Firebase (Auth, Firestore, Storage) · Genkit/Gemini
+**Applies to:** `main` · Next.js 15 (App Router) · Firebase **Spark or Blaze** (Auth, Firestore, Realtime Database — **zero Cloud Storage required**) · Genkit/Gemini
 
-This guide covers everything needed to run Quorena in production: environment configuration, Firebase setup, hosting, and the operational checklists (production, security, monitoring, backup, disaster recovery, rollback).
+Quorena (`Knowledge-Arena`) is engineered for **Bring-Your-Own-Key (BYOK)** institutional deployments so universities, departments, and coaching institutes host the platform on their own Firebase project and Gemini API keys with **zero per-seat licensing fees**.
 
 ---
 
 ## 1. Required Environment Variables
 
-Copy `.env.example` → `.env` (deployment platform) or `.env.local` (local dev). **Never commit the real values.**
+Copy `.env.example` → `.env` (production host) or `.env.local` (local dev/QA). **Never commit `.env*` or service account JSON files.**
 
 | Variable | Scope | Required | Purpose |
 |---|---|---|---|
-| `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN` | client | Yes | Firebase Auth domain; must match the project's auth domain (custom domain supported) |
-| `NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET` | client | Yes* | Storage bucket for attachments (set to `<project>.appspot.com`; only needed if attachments used) |
-| `FIREBASE_SERVICE_ACCOUNT_KEY` | server | One of 3 | Service account JSON as a single-line string |
-| `SERVICE_ACCOUNT_PATH` | server | One of 3 | Filesystem path to a service account JSON |
-| *(none — fallback)* | server | — | `service-account.json` in the project root, or Application Default Credentials |
-| `GEMINI_API_KEYS` | server | Yes (recommended) | Comma-separated Gemini API keys — read centrally by `src/ai/key-resolver.ts` (rotation + quota cooldowns); the workspace health check reads them via `getKeyHealth()`, never directly |
-| `GOOGLE_GENERATIVE_AI_API_KEY` | server | Yes (fallback) | Single Gemini API key, used when `GEMINI_API_KEYS` is unset |
-| `CRON_SECRET` | server | Yes | Bearer secret for `/api/cron/*`; must match the GitHub `CRON_SECRET` secret |
+| `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN` | client | Yes | Firebase Auth domain (`<project>.firebaseapp.com` or custom auth domain) |
+| `NEXT_PUBLIC_FIREBASE_DATABASE_URL` | client | Yes | Firebase Realtime Database URL (`https://<project>-default-rtdb.firebaseio.com` or regional equivalent) for live presence & co-editor tracking |
+| `NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET` | client | **Optional (Unused)** | Leave blank on Firebase Spark; Quorena has zero `firebase/storage` runtime dependencies |
+| `FIREBASE_SERVICE_ACCOUNT_KEY` | server | One of 3 | Minified Firebase Admin service account JSON |
+| `SERVICE_ACCOUNT_PATH` | server | One of 3 | Path to local service account JSON |
+| *(none — fallback)* | server | — | `service-account.json` at repo root or Application Default Credentials |
+| `GEMINI_API_KEYS` | server | Yes (recommended) | Comma-separated Google AI / Gemini API keys rotated by [`src/ai/key-resolver.ts`](src/ai/key-resolver.ts) with 429 cooldown failover |
+| `GOOGLE_GENERATIVE_AI_API_KEY` | server | Yes (fallback) | Single Gemini API key when `GEMINI_API_KEYS` is unset |
+| `CRON_SECRET` | server | Yes | Bearer secret authorizing `/api/cron/forge-worker` and `/api/cron/sweep-battles` |
+| `SIEM_WEBHOOK_URL` | server | Optional | External SIEM webhook for `security_logs` forwarding |
 
-The Firebase **client config** (project id, API key, app id, sender id) is embedded in `src/firebase/config.ts`; the API key is public by design (Firebase client keys are not secrets).
+Update [`src/firebase/config.ts`](src/firebase/config.ts) with your own Firebase web app config (`projectId`, `appId`, `apiKey`, `messagingSenderId`) so client and Admin SDK point to the same BYOK project.
 
 ---
 
-## 2. Firebase Configuration
+## 2. Firebase BYOK Setup (Spark Free Tier Compatible)
 
-### 2.1 Project setup (one-time)
+Quorena runs cleanly on **Firebase Spark (no-cost tier)**: all PDF parsing happens client-side via `pdfjs-dist` + `fflate`, attachments/drafts stay within Firestore/RTDB limits, and Storage buckets are never required.
 
-1. Create/enable the Firebase project. Current config references `studio-4092189688-c74a7`; for a fresh project, update `src/firebase/config.ts` (projectId, appId, apiKey, messagingSenderId).
-2. **Authentication**: enable Email/Password and Google sign-in. Set the auth domain (custom domains supported via `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN`).
-3. **Firestore**: deploy rules and indexes:
+### 2.1 One-Time Project Initialization
+
+1. **Create a Firebase project** and update [`src/firebase/config.ts`](src/firebase/config.ts).
+2. **Authentication**: Enable **Email/Password** (Executive/Commander accounts) and **Google** (Gladiator cohort self-registration).
+3. **Cloud Firestore**: Generate rules from the single source template and deploy rules + indexes:
    ```bash
-   firebase deploy --only firestore:rules
-   firebase deploy --only firestore:indexes
+   npm run rules:generate
+   firebase deploy --only firestore:rules,firestore:indexes
    ```
-   Rules are generated from `firestore.rules.template` via `npm run rules:generate` (predeploy hook — never hand-edit `firestore.rules`). They enforce the validated transition map, role-based access, and server-only writes for all log collections. Indexes live in `firestore.indexes.json` (19 composite indexes + participants `user_id` collection-group override). Check index status in the console and wait for "Enabled" before release — queries fail until indexes build.
-4. **Storage**: deploy `storage.rules` (`firebase deploy --only storage`).
-5. **Service account**: create one in *Project Settings → Service Accounts* (Firebase Admin SDK), download the JSON, and provide it via one of the three mechanisms above. Grant it the minimum roles (Firestore, Auth Admin, Storage as needed).
+   Wait for all composite indexes (and the `participants` collection-group index) to show **Enabled** in Firebase Console.
+4. **Realtime Database (RTDB)**: Enable Realtime Database in Firebase Console (`NEXT_PUBLIC_FIREBASE_DATABASE_URL`) and deploy presence + co-editor validation rules:
+   ```bash
+   firebase deploy --only database
+   ```
+   *(Do **not** run `firebase deploy --only storage` on Spark; Cloud Storage requires Blaze billing and is unused.)*
+5. **Service Account**: In *Project Settings → Service Accounts*, generate an Admin SDK private key and load it into `FIREBASE_SERVICE_ACCOUNT_KEY` (or `SERVICE_ACCOUNT_PATH`).
 
-### 2.2 Accounts bootstrap
+### 2.2 Institutional Accounts & Domain Gating
 
-There is **no self-signup for staff**: 
-- **Gladiators** self-register via Google sign-in (profile auto-created with `role: 'gladiator'`).
-- **Commanders** are created via the executive's admin panel (`/executive` → Admin → `/api/admin/users`, server-side Admin SDK `createUser`).
-- **Executives** are created with the bootstrap script:
+- **Executives (Admins):** Bootstrap the initial admin account once:
   ```bash
   npx tsx scripts/bootstrap-executive.ts
   ```
-- All staff accounts are subject to the force-password-change gate on first login. Emails ending in `@knowledgearena.app` are treated as staff (`STAFF_EMAIL_DOMAIN`).
+- **Commanders (Faculty / Instructors):** Provisioned from `/executive` (`/api/admin/users`) so no unauthorized user can self-register as staff. Assign an optional `institution_domain` (e.g., `yourcollege.edu`).
+- **Gladiators (Students / Candidates):** Self-register via Google sign-in. Each arena snapshots its Commander's `allowed_gladiator_domain` at creation time and enforces the email domain inside both `/api/battle/join` and `firestore.rules`. Leave `institution_domain` blank for open public cohorts.
 
 ---
 
-## 3. Hosting Recommendations
+## 3. Hosting Options (Vercel Recommended for Zero-Ops BYOK)
 
-The app is a **Node.js server** (API routes + server actions + Genkit flows). `next.config.ts` emits `output: 'standalone'`, so it runs as a plain Node process.
+The app compiles as a Next.js 15 Node runtime with `output: 'standalone'` and cron job definitions in `vercel.json`.
 
-> ⚠️ **Do not use Firebase Hosting static hosting.** There is no static export, and API routes require a server. Note: `firebase.json` currently contains no `hosting` block at all (only `firestore`, `database`, `emulators`, `storage`) — if one reappears as a Studio export artifact, do not use it as the hosting path. Use a CDN edge in front of Cloud Run if desired.
+### Option A — Vercel + GitHub
+1. Import the repository (no static export — uses App Router API routes and per-request nonce CSP).
+2. Add all variables from Section 1 (`NEXT_PUBLIC_*` + `FIREBASE_SERVICE_ACCOUNT_KEY` + `GEMINI_API_KEYS` + `CRON_SECRET`).
+3. Confirm Vercel Cron triggers `/api/cron/forge-worker` and `/api/cron/sweep-battles` using `CRON_SECRET`.
 
-### Option A — Google Cloud Run (recommended)
+### Option B — Google Cloud Run / Docker
+1. Build with `npm ci && npm run build`.
+2. Deploy `.next/standalone` + `.next/static` + `public` on `node:22-slim` with `PORT=8080`.
+3. Schedule authenticated HTTP POST/GET cron calls with `Authorization: Bearer $CRON_SECRET` to `/api/cron/forge-worker` and `/api/cron/sweep-battles`.
 
-1. `npm ci && npm run build` (produces `.next/standalone`).
-2. Containerize with a minimal image (example):
-   ```dockerfile
-   FROM node:22-slim AS runner
-   WORKDIR /app
-   ENV NODE_ENV=production PORT=8080
-   COPY --from=build /app/.next/standalone ./
-   COPY --from=build /app/.next/static ./.next/static
-   COPY --from=build /app/public ./public
-   EXPOSE 8080
-   CMD ["node", "server.js"]
-   ```
-   (Turbopack dev-only; production uses the standalone server. If PDF parsing needs native binaries, build on the platform or use `--platform=linux/amd64`.)
-3. Deploy:
-   ```bash
-   gcloud builds submit --tag gcr.io/<project>/knowledge-arena
-   gcloud run deploy knowledge-arena --image gcr.io/<project>/knowledge-arena \
-     --region <region> --allow-unauthenticated \
-     --cpu 1 --memory 1Gi --min-instances 0 --max-instances 10 \
-     --set-env-vars "GOOGLE_GENERATIVE_AI_API_KEY=...,FIREBASE_SERVICE_ACCOUNT_KEY=..."
-   ```
-4. Set `NEXT_PUBLIC_*` variables via the platform (server values are read at runtime; the client bundle embeds public ones at build time — rebuild on change).
-
-### Option B — Vercel
-
-1. Import the repo; add all variables from §1 (public and private).
-2. Framework preset: Next.js. `output: 'standalone'` is ignored on Vercel (their runtime handles it).
-3. `getClientIp` prefers `x-vercel-forwarded-for` automatically.
-
-### Option C — Traditional VM / Node host
-
-Standalone build + a process manager (systemd/pm2) + a reverse proxy (nginx/Caddy). Recommended proxy hardening:
-- Terminate TLS, forward `X-Forwarded-For`/`X-Forwarded-Proto`.
-- **Strip inbound `X-Forwarded-For` at the edge** so clients cannot spoof the last hop used by the rate limiter (`getClientIp`).
-- Set `server_tokens off` / hide framework headers.
+> ⚠️ **Never deploy with static Firebase Hosting.** Server-side HMAC submission signing verification (`/api/battle/submit`), AI Forge workers, session cookies, and nonce CSP require a Node runtime.
 
 ---
 
-## 4. Production Checklist
+## 4. Campus Cohort Pilot Checklist
 
-- [ ] All env vars set (`GEMINI_API_KEYS` or fallback key verified with a test generation; `CRON_SECRET` set in both Vercel and GitHub secrets)
-- [ ] `firebase deploy --only firestore:rules,firestore:indexes,storage` succeeded and indexes show **Enabled**
-- [ ] At least one executive bootstrapped (`scripts/bootstrap-executive.ts`) and one commander created
-- [ ] `npm ci && npm run build` passes on a clean machine with network access
-- [ ] Smoke test: login (staff + gladiator Google), create arena, join, start→activate→evaluate→end→archive
-- [ ] Attachment upload + PDF import (< 10 MB) works against real Storage/Firestore
-- [ ] Custom auth domain resolves (`NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN` + `firebase.json` hosting rewrites for `/__/*` if using Firebase Auth on a custom domain)
-- [ ] Health check: `/api/executive/workspace` reports Gemini key + storage bucket present
-- [ ] CDN caching rules as intended (static assets immutable, HTML revalidated)
-- [ ] Rollback plan known (see §9)
+Follow this checklist when onboarding a new department or pilot cohort:
 
----
-
-## 5. Security Checklist
-
-- [ ] **Secrets**: service account + API key never committed; rotate quarterly; restrict IAM on the service account
-- [ ] **Rules audit**: `firestore.rules` deployed and reviewed — client writes only where allowed (participants, submissions, messages, battle logs self-authored); all log collections are server-write-only
-- [ ] **Rate limits active**: Firestore-backed fixed-window limits enforced per route (battle 30/min, messages 20/min, writes 15/min, admin 10/IP, exports 5/min, search 20/min, copilot 10/min, mind map 5/min, explanations 30/min — full catalog in `Limits`, `src/lib/rate-limiter.ts:113-130`)
-- [ ] **Auth**: every API route verifies the Bearer ID token + role (`verifyFirebaseTokenWithRole`); Firestore rules enforce roles per request; password change forced for staff accounts
-- [ ] **Headers**: `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy`, HSTS, `Permissions-Policy` served by `next.config.ts`
-- [ ] **Monitoring alerts** on `security_logs` growth and 401/429 spikes (see §7)
-- [ ] Session timeout (30 min) and force-password-change enabled (client gates — documented limitation, see report)
-- [ ] Storage rules restrict uploads to expected types/sizes and ownership
+- [ ] **BYOK Preflight:** Verify `/api/executive/workspace` reports Firebase Admin Auth/Firestore reachable, RTDB live, and Gemini key pool active (`GEMINI_API_KEYS`).
+- [ ] **Domain Gate Smoke Test:** Sign in with an Executive -> create one faculty Commander scoped to `@yourcampus.edu` -> confirm non-campus test accounts receive `403` from `/api/battle/join`.
+- [ ] **AI PDF Forge & Co-Edit Check:** Upload a sample course syllabus PDF in `/create-quiz` -> verify leased Forge worker completes, inspect version diff & TeX rendering, and open the arena in two tabs on `/commander/edit-arena/[quizId]` to verify Co-Commander presence and Last-Write-Wins conflict alerts.
+- [ ] **Battle Integrity & Feature Verification:**
+  - [ ] **Squads:** Toggle Squad mode in Waiting Room, create squads / click Balance, verify `firestore.rules` locks squad switches once the battle goes `live`.
+  - [ ] **Live Integrity:** Submit answers as a Gladiator, confirm `/api/battle/submit` writes 1 doc per participant/question (`200 OK`), double-tap returns `alreadySubmitted: true`, and tab-switch / rush behavior logs `behavioral_anomaly` to `/executive/security`.
+  - [ ] **Post-Battle Suite:** Verify podium, derived Squad Standings, Mind Map (`POST /api/quiz/mindmap`), Battle Replay slider, CSV export, and Gladiator `/gladiator/profile` achievements badge shelf.
+- [ ] **Adaptive CAT Calibration Milestone (`IRT_MIN_N = 30`):** Collect **30+ submissions per item** across your pilot cohort so 2PL discrimination & difficulty parameters calibrate cleanly, unlocking full Fisher-information adaptive question selection in independent mode (`cat-engine.ts`).
 
 ---
 
-## 6. Monitoring Checklist
+## 5. Security, Monitoring & Rollback Checklist
 
-- [ ] **Logs**: Next.js/Cloud Run logs stream `console` output; API routes log domain errors via `battleErrorResponse`, audit events via `/api/audit/log`, security events via `security_logs`, AI runs via `ai_logs`, battle events via `battle_logs`
-- [ ] **Dashboards**: executive pages — Security Logs (`/executive/security`), AI Logs (`/executive/ai-logs`), Audit Logs, System Insights (30-day AI + security metrics)
-- [ ] **Metrics to watch**: request error rate (5xx), 429 rate-limit responses, Firestore reads/writes per minute, egress (PDF imports), Gemini quota errors (`quota_exceeded`), index usage
-- [ ] **Alerting** (recommendations): 5xx > 1% over 5 min; 429 spike (potential abuse); `security_logs` violation rate > threshold; Gemini 429s (quota exhaustion); service account key expiry; Firestore cost > budget
-- [ ] **Optional**: Sentry/ErrorBoundary integration for client/server exception tracking (no APM currently wired — see Roadmap)
-- [ ] Uptime check on the public homepage (e.g., Cloud Monitoring synthetic probe)
-
----
-
-## 7. Backup Recommendations
-
-Firestore's managed backups (console or `firestore backups` CLI) are the primary mechanism:
-
-- Enable **continuous (PITR)** backups for the last 7 days; take **scheduled daily** full backups with 30–365 day retention.
-- Scope: all collections (users, quizzes + subcollections, logs).
-- Export manually before any destructive release (rules/index changes, migrations):
-  ```bash
-  gcloud firestore export gs://<bucket>/backups/YYYY-MM-DD --project <project>
-  ```
-- Store backups in a **different region** than the primary database.
-- Verify restoration **regularly** (test restore into a scratch project).
-- Storage: enable versioning + lifecycle rules; Gemini/Auth data (accounts) live in Firebase — no export needed but document the console export path.
-
----
-
-## 8. Disaster Recovery Recommendations
-
-| Scenario | Response |
-|---|---|
-| Database corruption / bad migration | Restore latest backup into the same project (or a scratch project); point app at restored data via service-account switch or DNS |
-| Regional outage | If multi-region Firestore isn't enabled, use the latest cross-region backup export to re-import into a second project; keep a warm container image |
-| Gemini quota/outage | AI routes degrade gracefully (fallback chain, per-model retries, `quota_exceeded`/`all_models_failed` errors surfaced to UI); battle engine is AI-independent and unaffected |
-| Service account compromise | Revoke/rotate key immediately (`firebase projects` / IAM), re-issue, redeploy; check `security_logs` + audit logs |
-| Abuse/attack | Rate limits (Firestore fixed-window) + `security_logs` provide visibility; scale down max instances; block via CDN rules; revert to previous deploy |
-
-**RTO/RPO targets (recommended):** RPO ≤ 24 h (daily backups) or ≤ 5 min (PITR); RTO ≤ 4 h for single-project restore (backup export → import), ≤ 1 h for redeploy from image.
-
----
-
-## 9. Rollback Strategy
-
-1. **Immutable deploys**: every release is a new image/build artifact (Cloud Run revision, Vercel immutable deploy). Rollback = point traffic at the previous revision/deploy — no code revert needed.
-2. **Pre-flight check before rollback**: run the previous artifact's health check (`/api/executive/workspace`) against production env vars (env vars are shared — keep them backwards compatible, add-only).
-3. **Data compatibility**: the schema is additive in practice (new fields have defaults via `??` reads). If a release introduced schema migrations, rollback the **code first**, then leave data in place (reads tolerate missing fields).
-4. **Firestore rules/indexes**: deploy rules independently from code. If new rules break clients, deploy the previous `firestore.rules` immediately (index rollback is destructive — only roll back indexes if the new index caused a cost incident).
-5. **Full revert**: `git revert <sha>` is only needed for source-level fixes; image/revision rollback is the standard path.
+- **HMAC One-Shot Integrity:** Keep `submissions` locked to `allow create, update: if false;` in `firestore.rules`; all client answers flow exclusively through `/api/battle/submit` with 5s replay freshness and per-session HMAC-SHA256 verification.
+- **Rate Limits:** Fixed-window Firestore limits (`rate_limits/{key}` with TTL cleanup) enforce quotas per UID/IP (`src/lib/rate-limiter.ts`).
+- **Backups:** Schedule Firestore daily exports (`gcloud firestore export` or console PITR when on Blaze); review `/executive/backup` for JSON portability.
+- **Zero-Downtime Rollback:** Roll back Vercel deployments or Cloud Run revisions to the previous immutable build first; deploy `firestore.rules` / `database.rules.json` independently via `npm run rules:generate && firebase deploy --only firestore:rules,database`.

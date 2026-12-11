@@ -2,9 +2,7 @@
 
 ## 1. System Architecture
 
-Quorena is a **monolithic Next.js 15 App Router** deployment serving both the
-client UI (React Server/Client Components) and API routes. Since the
-hardening sprint, the write/read split is explicit:
+Quorena is a **monolithic Next.js 15 App Router** deployment engineered as a **BYOK (Bring Your Own Key) Institutional Exam & Live Assessment Arena** (Firebase Spark/Blaze Auth + Firestore + RTDB + Gemini keys, zero per-seat licensing fees, and zero runtime Firebase Storage dependencies). Since the hardening & V1.2 sprints, the write/read split is explicit:
 
 - **Reads + real-time subscriptions** → Firebase Web SDK (Firestore, Auth)
   directly from client components (rule-gated, low latency during battles).

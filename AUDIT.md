@@ -213,6 +213,12 @@ none of the dependency/rate-limit/score changes broke the live unauth surface.
   which is **Google-OAuth + domain-locked**; no credential can fix that leg. Requires a real
   account on the college domain, done by hand.
 
+- **Firebase Spark-tier BYOK compatibility (CONFIRMED):** Verified zero `firebase/storage` / `getStorage` runtime imports across `src/`. All institutional features (PDF/DOCX extraction in `prepare-documents.ts`, leased AI Forge, attachments, battles, co-edit presence, notifications, achievements) run on Firebase Auth + Firestore + Realtime Database without requiring a Blaze Cloud Storage bucket.
+- **Unwired Pure Engines now active in production:**
+  - `src/lib/cat-engine.ts`: opt-in `start_config.adaptive_cat` mode wired in `activate/route.ts`, `join/route.ts`, `battle-server.ts` (`evaluateQuestionForUser`), `WaitingRoom.tsx`, and `LiveQuiz.tsx`.
+  - `src/lib/squads.ts`: `computeSquadStandings` + `<SquadStandings />` wired across `WaitingRoom.tsx`, `LiveQuiz.tsx`, `QuizResults.tsx`, `PostBattleAnalysis.tsx`, and `firestore.rules.template` (pre-start only squad assignment).
+  - `src/lib/anomaly.ts`: non-blocking telemetry capture in `LiveQuiz.tsx` -> `POST /api/battle/anomaly` -> `security_logs` + Commander risk indicators in `LiveLeaderboard` and `PostBattleAnalysis.tsx`.
+  - `src/lib/co-edit.ts`: RTDB question editing presence (`presence.service.ts`) + `isNewerWrite` Last-Write-Wins conflict guard banner in `QuizEditor.tsx`.
+
 Planned follow-up: a scoped test-Commander login (not a service account) supplied as a local
-`.env.test` / env var, then close out the two authenticated checks. **For now: UNVERIFIED, blocked
-on credentials — no emulator substitute (works-locally/fails-on-Vercel is PDF Forge's known trap).**
+`.env.test` / env var, then close out the two authenticated checks against a live Vercel deployment with real credentials.

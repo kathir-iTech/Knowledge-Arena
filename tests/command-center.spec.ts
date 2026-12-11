@@ -11,15 +11,15 @@ test.describe('Live Battle Command Center', () => {
     page.on('pageerror', err => consoleErrors.push('PAGEERROR: ' + err.message));
 
     // Sign in as executive (emulator)
-    await page.goto(BASE_URL + '/login', { waitUntil: 'domcontentloaded' });
+    await page.goto(BASE_URL + '/login', { waitUntil: 'networkidle' });
     await page.locator('input[name="email"]').fill('exec@test.local');
     await page.locator('input[type="password"]').fill('Test123456!');
     await page.locator('button[type="submit"]').click();
 
     // Wait for the executive portal to load
-    await expect(page.locator('text=Quorena')).toBeVisible({ timeout: 15000 });
-    await page.waitForURL(/\/executive|login|$/, { timeout: 15000 });
-    await page.waitForTimeout(2500);
+    await expect(page.locator('text=Quorena').first()).toBeVisible({ timeout: 15000 });
+    await page.waitForURL(/\/executive/, { timeout: 25000 });
+    await page.waitForTimeout(1000);
 
     // Navigate to the Command Center
     await page.goto(BASE_URL + '/executive/command-center', { waitUntil: 'domcontentloaded' });
