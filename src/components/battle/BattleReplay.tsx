@@ -149,7 +149,13 @@ export function BattleReplay({ questions, participants, timeline = [], engagemen
   const t: number | null = useQuestionSteps ? null : (distinctTimes[tIdx] ?? null);
   const prevT: number | null = useQuestionSteps ? null : (tIdx > 0 ? distinctTimes[tIdx - 1] : null);
 
-  // Snapshot State(t): per-participant selections visible at t.
+  const engagementMap = useMemo(() => {
+    const m = new Map<string, ReplayEngagement>();
+    for (const g of engagement ?? []) m.set(g.gladiatorId, g);
+    return m;
+  }, [engagement]);
+
+  // Snapshot State(t): per-participant selections & score visible at t.
   const snapshot = useMemo(() => {
     const visible = new Map<string, Map<string, { selected: number; correct: boolean; submittedAt: number | null }>>();
     for (const p of participants) visible.set(p.userId, new Map());
@@ -178,6 +184,11 @@ export function BattleReplay({ questions, participants, timeline = [], engagemen
       }
     }
 
+    const totalCorrectByUser = new Map<string, number>();
+    for (const s of flatSubs) {
+      if (s.correct) totalCorrectByUser.set(s.userId, (totalCorrectByUser.get(s.userId) ?? 0) + 1);
+    }
+
     const rows = participants.map(p => {
       const m = visible.get(p.userId)!;
       let answered = 0;
@@ -186,15 +197,28 @@ export function BattleReplay({ questions, participants, timeline = [], engagemen
         answered++;
         if (v.correct) correct++;
       });
-      return { participant: p, answered, correct, selections: m };
+      const eng = engagementMap.get(p.userId);
+      let scoreAtT: number;
+      if (tIdx >= maxIdx && typeof p.score === 'number') {
+        scoreAtT = p.score;
+      } else if (useQuestionSteps && eng) {
+        scoreAtT = tIdx > 0 ? (eng.progression[tIdx - 1] ?? 0) : 0;
+      } else if (eng && answered > 0) {
+        scoreAtT = eng.progression[Math.min(eng.progression.length - 1, answered - 1)] ?? 0;
+      } else {
+        const finalCorrect = totalCorrectByUser.get(p.userId) ?? 0;
+        const finalScore = p.score ?? 0;
+        scoreAtT = tIdx === 0 ? 0 : finalCorrect > 0 ? Math.round((finalScore * correct) / finalCorrect) : 0;
+      }
+      return { participant: p, answered, correct, scoreAtT, selections: m };
     });
     rows.sort((a, b) => {
+      if (b.scoreAtT !== a.scoreAtT) return b.scoreAtT - a.scoreAtT;
       if (b.correct !== a.correct) return b.correct - a.correct;
-      if ((b.participant.score ?? 0) !== (a.participant.score ?? 0)) return (b.participant.score ?? 0) - (a.participant.score ?? 0);
       return (a.participant.name || a.participant.userId).localeCompare(b.participant.name || b.participant.userId);
     });
     return rows;
-  }, [participants, flatSubs, timedSubs, t, tIdx, maxIdx, useQuestionSteps, questions]);
+  }, [participants, flatSubs, timedSubs, t, tIdx, maxIdx, useQuestionSteps, questions, engagementMap]);
 
   // Newly-applied deltas at this tick (diff vs previous tick) for highlighting.
   const newKeys = useMemo(() => {
@@ -387,7 +411,7 @@ export function BattleReplay({ questions, participants, timeline = [], engagemen
                 <span className="w-5 text-center font-bold tabular-nums text-muted-foreground">{idx + 1}</span>
                 <span className="min-w-0 flex-1 truncate font-medium">{row.participant.name || row.participant.userId.slice(0, 8)}</span>
                 <span className="font-mono text-muted-foreground tabular-nums">{row.correct}/{row.answered}</span>
-                <span className="font-bold tabular-nums w-10 text-right">{row.participant.score ?? 0}</span>
+                <span className="font-bold tabular-nums w-12 text-right">{row.scoreAtT}</span>
               </div>
             ))}
             {snapshot.length === 0 && <p className="text-[11px] text-muted-foreground">No participants.</p>}

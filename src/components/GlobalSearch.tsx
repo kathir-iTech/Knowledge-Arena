@@ -34,8 +34,10 @@ export function GlobalSearch() {
   const [results, setResults] = useState<SearchHit[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const debounceRef = useRef<NodeJS.Timeout | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   // Cmd+K / Ctrl+K handler — prevent browser conflict
   useEffect(() => {
@@ -59,8 +61,10 @@ export function GlobalSearch() {
     if (open) {
       setTimeout(() => inputRef.current?.focus(), 50);
     } else {
+      abortRef.current?.abort();
       setQuery('');
       setResults([]);
+      setActiveIndex(0);
       setError(null);
     }
   }, [open]);
@@ -69,10 +73,15 @@ export function GlobalSearch() {
     async (q: string) => {
       if (!user || !auth.currentUser) return;
       if (q.trim().length < 2) {
+        abortRef.current?.abort();
         setResults([]);
+        setActiveIndex(0);
         setLoading(false);
         return;
       }
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
       setLoading(true);
       setError(null);
       try {
@@ -83,20 +92,26 @@ export function GlobalSearch() {
         else if (user.role === 'gladiator') url = `/api/gladiator/search?q=${encodeURIComponent(q)}`;
         else url = `/api/executive/search?q=${encodeURIComponent(q)}`;
 
-        const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+        const res = await fetch(url, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        });
         if (res.status === 429) {
           const body = await res.json().catch(() => ({}));
           throw new Error(body.error || 'Too many searches. Please wait.');
         }
         if (!res.ok) throw new Error('Search failed');
         const data = await res.json();
-        setResults((data.results || []) as SearchHit[]);
+        const hits = (data.results || []) as SearchHit[];
+        setResults(hits);
+        setActiveIndex(0);
       } catch (e: unknown) {
+        if (e instanceof Error && e.name === 'AbortError') return;
         const msg = e instanceof Error ? e.message : 'Search failed';
         setError(msg);
         setResults([]);
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     },
     [user, auth]
@@ -113,6 +128,21 @@ export function GlobalSearch() {
   const handleSelect = (hit: SearchHit) => {
     setOpen(false);
     router.push(hit.href);
+  };
+
+  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (results.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev + 1) % results.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev - 1 + results.length) % results.length);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const hit = results[activeIndex] ?? results[0];
+      if (hit) handleSelect(hit);
+    }
   };
 
   if (!user) return null;
@@ -137,6 +167,11 @@ export function GlobalSearch() {
                 ref={inputRef}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={handleInputKeyDown}
+                role="combobox"
+                aria-expanded={results.length > 0}
+                aria-controls="global-search-results"
+                aria-activedescendant={results[activeIndex] ? `search-hit-${activeIndex}` : undefined}
                 placeholder={
                   user.role === 'commander'
                     ? 'Search your arenas by title...'
@@ -191,14 +226,18 @@ export function GlobalSearch() {
                 <div className="p-8 text-center text-sm text-muted-foreground">No results for &quot;{query}&quot;</div>
               )}
               {results.length > 0 && (
-                <ul className="p-2 space-y-1">
-                  {results.map((hit) => {
+                <ul id="global-search-results" role="listbox" className="p-2 space-y-1">
+                  {results.map((hit, idx) => {
                     const Icon = TYPE_ICON[hit.type] || Swords;
+                    const isSelected = idx === activeIndex;
                     return (
-                      <li key={`${hit.type}:${hit.id}`}>
+                      <li key={`${hit.type}:${hit.id}`} id={`search-hit-${idx}`} role="option" aria-selected={isSelected}>
                         <button
                           onClick={() => handleSelect(hit)}
-                          className="w-full text-left flex items-center gap-3 px-3 py-2.5 rounded-[10px] hover:bg-accent hover:text-accent-foreground transition-colors group"
+                          onMouseEnter={() => setActiveIndex(idx)}
+                          className={`w-full text-left flex items-center gap-3 px-3 py-2.5 rounded-[10px] transition-colors group ${
+                            isSelected ? 'bg-accent text-accent-foreground' : 'hover:bg-accent hover:text-accent-foreground'
+                          }`}
                         >
                           <div className="flex items-center justify-center w-8 h-8 rounded-[8px] bg-muted group-hover:bg-accent-foreground/10 shrink-0">
                             <Icon className="w-4 h-4" />

@@ -32,6 +32,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Badge } from '@/components/ui/badge';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { getAvailableModels, getRecommendedModel, resolveModel } from '@/config/gemini-models';
+import { useTheme, isValidThemeMode } from '@/components/ThemeProvider';
 
 interface PlatformSettings {
   institutionName: string;
@@ -99,6 +100,7 @@ export default function ExecutiveSettingsPage() {
   const { user } = useAuth();
   const { auth } = useFirebase();
   const { toast } = useToast();
+  const { setTheme } = useTheme();
   const [settings, setSettings] = useState<PlatformSettings>(defaultSettings);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -131,13 +133,16 @@ export default function ExecutiveSettingsPage() {
           data.settings.ai.defaultModel = resolveModel(data.settings.ai?.defaultModel);
         }
         setSettings(data.settings);
+        if (isValidThemeMode(data.settings.theme)) {
+          setTheme(data.settings.theme);
+        }
       }
     } catch {
       toast({ variant: 'destructive', title: 'Error', description: 'Failed to load settings.' });
     } finally {
       setLoading(false);
     }
-  }, [toast, getToken]);
+  }, [toast, getToken, setTheme]);
 
   useEffect(() => {
     if (user) fetchSettings();
@@ -153,6 +158,9 @@ export default function ExecutiveSettingsPage() {
         body: JSON.stringify({ settings }),
       });
       if (!res.ok) throw new Error('Failed to save');
+      if (isValidThemeMode(settings.theme)) {
+        setTheme(settings.theme);
+      }
       toast({ title: 'Settings Saved', description: 'Platform settings have been updated.' });
     } catch {
       toast({ variant: 'destructive', title: 'Error', description: 'Failed to save settings.' });
@@ -238,7 +246,7 @@ export default function ExecutiveSettingsPage() {
               </div>
               <div className="space-y-2">
                 <Label htmlFor="theme">Theme</Label>
-                <Select value={settings.theme} onValueChange={v => setSettings({ ...settings, theme: v })}>
+                <Select value={settings.theme} onValueChange={v => { setSettings({ ...settings, theme: v }); if (isValidThemeMode(v)) setTheme(v); }}>
                   <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="system">System</SelectItem>

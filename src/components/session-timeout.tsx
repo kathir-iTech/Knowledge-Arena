@@ -14,35 +14,46 @@ export function SessionTimeout() {
   const [showWarning, setShowWarning] = useState(false);
   const [timeLeft, setTimeLeft] = useState(0);
   const lastActivityRef = useRef(Date.now());
+  const showWarningRef = useRef(false);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const resetTimer = useCallback(() => {
     lastActivityRef.current = Date.now();
+    showWarningRef.current = false;
     setShowWarning(false);
   }, []);
 
   useEffect(() => {
     if (!user) return;
+    lastActivityRef.current = Date.now();
+    showWarningRef.current = false;
+    setShowWarning(false);
 
     const events = ['mousedown', 'keydown', 'touchstart', 'scroll', 'click'];
-    const handleActivity = () => resetTimer();
-    events.forEach(ev => window.addEventListener(ev, handleActivity));
+    const handleActivity = () => {
+      // Do not silently dismiss an open expiry warning when the user moves
+      // around inside the dialog — require an explicit action.
+      if (!showWarningRef.current) {
+        lastActivityRef.current = Date.now();
+      }
+    };
+    events.forEach(ev => window.addEventListener(ev, handleActivity, { passive: true }));
 
     intervalRef.current = setInterval(() => {
       const elapsed = Date.now() - lastActivityRef.current;
       const remaining = SESSION_TIMEOUT_MS - elapsed;
 
       if (remaining <= 0) {
-        logout();
+        void logout();
         return;
       }
 
-      if (remaining <= WARNING_BEFORE_MS && !showWarning) {
-        setShowWarning(true);
-      }
-
-      if (showWarning) {
-        setTimeLeft(Math.ceil(remaining / 1000));
+      if (remaining <= WARNING_BEFORE_MS) {
+        if (!showWarningRef.current) {
+          showWarningRef.current = true;
+          setShowWarning(true);
+        }
+        setTimeLeft(Math.max(0, Math.ceil(remaining / 1000)));
       }
     }, 1000);
 
@@ -50,7 +61,7 @@ export function SessionTimeout() {
       events.forEach(ev => window.removeEventListener(ev, handleActivity));
       if (intervalRef.current) clearInterval(intervalRef.current);
     };
-  }, [user, logout, resetTimer, showWarning]);
+  }, [user, logout]);
 
   if (!user) return null;
 
@@ -78,7 +89,7 @@ export function SessionTimeout() {
           </span>
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={logout}>Log Out</Button>
+          <Button variant="outline" onClick={() => void logout()}>Log Out</Button>
           <Button onClick={resetTimer}>Stay Signed In</Button>
         </DialogFooter>
       </DialogContent>

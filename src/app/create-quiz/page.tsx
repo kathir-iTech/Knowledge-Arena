@@ -18,17 +18,26 @@ import { PencilRuler, Sparkles, ChevronLeft, ArrowLeft } from "lucide-react";
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
 import { useFirebase } from '@/firebase';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '@/hooks/useAuth';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { generateQuizFromPDF, generateQuizFromExtracted } from '@/ai/flows/generate-quiz-pdf-flow';
 import type { PreparedDocument } from '@/lib/prepare-documents';
 import { ROLE_HOME } from '@/lib/auth-redirect';
 
-export default function CreateQuizPage() {
+function CreateQuizContent() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const initialTabParam = searchParams.get('tab');
+  const initialTab = initialTabParam === 'forge' ? 'forge' : 'manual';
   const { user } = useAuth();
-  const [activeTab, setActiveTab] = useState('manual');
+  const [activeTab, setActiveTab] = useState(initialTab);
+
+  useEffect(() => {
+    if (initialTabParam === 'forge' || initialTabParam === 'manual') {
+      setActiveTab(initialTabParam);
+    }
+  }, [initialTabParam]);
   const [generatedQuestions, setGeneratedQuestions] = useState<GeneratedQuestion[] | null>(null);
   const [difficulty, setDifficulty] = useState('');
   const [showForgeWithPreserved, setShowForgeWithPreserved] = useState(false);
@@ -256,7 +265,7 @@ export default function CreateQuizPage() {
   );
 
   if (generatedQuestions && !showForgeWithPreserved) {
-    return (<>
+    return (<main id="main-content" tabIndex={-1} className="page-container safe-top safe-bottom focus:outline-none">
         <header className="page-section flex items-center justify-between">
            <Button variant="ghost" onClick={handleBackClick} className="h-9">
               <ChevronLeft className="mr-2 h-4 w-4" /> Back to Architect
@@ -275,11 +284,11 @@ export default function CreateQuizPage() {
         </Suspense>
 
       {backConfirmDialog}
-    </>);
+    </main>);
   }
 
   return (
-    <div className="page-container safe-top safe-bottom animate-in">
+    <main id="main-content" tabIndex={-1} className="page-container safe-top safe-bottom animate-in focus:outline-none">
         <header className="page-section safe-top flex items-start gap-4">
           <Button variant="ghost" onClick={handleDashboardBack} className="h-9 shrink-0 mt-0.5">
             <ArrowLeft className="mr-2 h-4 w-4" /> Dashboard
@@ -330,6 +339,14 @@ export default function CreateQuizPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-     </div>
+     </main>
+  );
+}
+
+export default function CreateQuizPage() {
+  return (
+    <Suspense fallback={<div className="page-container py-12"><div className="h-96 bg-secondary/10 rounded-xl animate-pulse" /></div>}>
+      <CreateQuizContent />
+    </Suspense>
   );
 }

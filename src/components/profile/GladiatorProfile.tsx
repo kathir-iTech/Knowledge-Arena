@@ -12,6 +12,7 @@ import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar';
 import { Loader2, Save, ArrowLeft, Swords, Trophy, Star, Zap, TrendingUp, History } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { cn } from '@/lib/utils';
+import { AchievementsShelf } from '@/components/profile/AchievementsShelf';
 
 const EMOJIS = [
   '🤖', '👾', '🔮', '🧠', '👻', '🧑‍🚀', '🧛', '🧟', '🧞', '🦹', '🦸',
@@ -147,6 +148,9 @@ export default function GladiatorProfile() {
           )}
         </CardContent>
       </Card>
+
+      {/* Achievements Shelf */}
+      <AchievementsShelf userId={user?.id} />
 
       {/* View History */}
       <Button variant="outline" className="w-full h-12" onClick={() => router.push('/gladiator/history')}>

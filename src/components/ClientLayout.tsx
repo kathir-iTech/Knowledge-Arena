@@ -109,14 +109,14 @@ function ClientLayoutInner({ children }: { children: React.ReactNode }) {
     return <LoadingScreen message="Authenticating..." />;
   }
 
-  const skipNav = <a href="#main-content" className="sr-only focus:not-sr-only focus:absolute focus:top-4 focus:left-4 focus:z-50 focus:bg-background focus:text-foreground focus:px-4 focus:py-2 focus:rounded-md focus:shadow-lg focus:outline-none focus:ring-2 focus:ring-primary" tabIndex={1}>Skip to main content</a>;
+  const skipNav = <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50 focus:bg-background focus:text-foreground focus:px-4 focus:py-2 focus:rounded-md focus:shadow-lg focus:outline-none focus:ring-2 focus:ring-primary">Skip to main content</a>;
 
   const shared = (
     <>
       <OfflineDetector />
       {user && <SessionTimeout />}
       {skipNav}
-      <main id="main-content" key={pathname} className="animate-in-fast">{children}</main>
+      <div key={pathname} className="animate-in-fast">{children}</div>
     </>
   );
 

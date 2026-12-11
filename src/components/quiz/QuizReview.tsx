@@ -9,6 +9,7 @@ import { CheckCircle2, XCircle, HelpCircle } from 'lucide-react';
 import { LoadingScreen } from '@/components/LoadingScreen';
 import { cn } from '@/lib/utils';
 import { WrongAnswerExplanation } from '@/components/quiz-explanation/WrongAnswerExplanation';
+import { MathText } from '@/components/quiz/MathFormula';
 
 interface ReviewQuestion {
   id: string;
@@ -56,10 +57,12 @@ export function QuizReview({ quizId }: QuizReviewProps) {
         const { firestore } = initializeFirebase();
         const { getDoc, doc } = await import('firebase/firestore');
 
+        const subSnaps = await Promise.all(
+          qs.map(q => getDoc(doc(firestore, 'quizzes', quizId, 'questions', q.id, 'submissions', user.id)))
+        );
         const subs: ReviewSubmission[] = [];
-        for (const q of qs) {
-          const subRef = doc(firestore, 'quizzes', quizId, 'questions', q.id, 'submissions', user.id);
-          const subSnap = await getDoc(subRef);
+        qs.forEach((q, idx) => {
+          const subSnap = subSnaps[idx];
           if (subSnap.exists()) {
             const d = subSnap.data();
             subs.push({
@@ -68,7 +71,7 @@ export function QuizReview({ quizId }: QuizReviewProps) {
               submittedAt: d.submittedAt || 0,
             });
           }
-        }
+        });
         setSubmissions(subs);
       } catch {
         setError(true);
@@ -143,7 +146,7 @@ export function QuizReview({ quizId }: QuizReviewProps) {
                   </Badge>
                 </div>
               </div>
-              <CardTitle className="text-lg font-medium pt-2 leading-relaxed">{q.text}</CardTitle>
+              <CardTitle className="text-lg font-medium pt-2 leading-relaxed"><MathText text={q.text} /></CardTitle>
             </CardHeader>
             <CardContent className="space-y-2">
               {q.options.map((opt, optIdx) => {
@@ -162,7 +165,7 @@ export function QuizReview({ quizId }: QuizReviewProps) {
                        <HelpCircle className="w-4 h-4 text-muted-foreground" />}
                     </span>
                     <span className="font-mono text-xs text-muted-foreground w-5 shrink-0">{String.fromCharCode(65 + optIdx)}</span>
-                    <span className="leading-snug">{opt}</span>
+                    <span className="leading-snug"><MathText text={opt} /></span>
                   </div>
                 );
               })}

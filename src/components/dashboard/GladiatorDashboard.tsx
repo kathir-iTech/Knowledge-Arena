@@ -18,6 +18,7 @@ import { QuizRecommendations } from '@/components/dashboard/QuizRecommendations'
 import { WeakAreas } from '@/components/dashboard/WeakAreas';
 import { UpcomingArenas } from '@/components/dashboard/UpcomingArenas';
 import { GladiatorOnboarding } from '@/components/onboarding/GladiatorOnboarding';
+import { AchievementsShelf } from '@/components/profile/AchievementsShelf';
 import { Loader2, Swords, UserCircle, History, Trophy, Star, TrendingUp, Zap, ChevronRight, Sparkles } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -89,7 +90,10 @@ export default function GladiatorDashboard({ initialRoomCode }: { initialRoomCod
     const fetchDashboard = async () => {
       try {
         const token = await auth.currentUser?.getIdToken();
-        if (!token) return;
+        if (!token) {
+          setError(true);
+          return;
+        }
         const res = await fetch('/api/gladiator/dashboard', {
           headers: { Authorization: `Bearer ${token}` },
         });
@@ -222,7 +226,7 @@ export default function GladiatorDashboard({ initialRoomCode }: { initialRoomCod
             <StatCard icon={Swords} label="Battles" value={stats.totalBattles} iconClass="text-primary" iconBgClass="bg-primary/10 group-hover/card:bg-primary/15" />
             <StatCard icon={Trophy} label="Wins" value={stats.wins} iconClass="text-warning" iconBgClass="bg-warning/10 group-hover/card:bg-warning/15" />
             <StatCard icon={Star} label="Avg Score" value={stats.averageScore} iconClass="text-accent" iconBgClass="bg-accent/10 group-hover/card:bg-accent/15" />
-            <StatCard icon={Zap} label="Accuracy" value={`${stats.accuracy}%`} iconClass="text-success" iconBgClass="bg-success/10 group-hover/card:bg-success/15" />
+            <StatCard icon={Zap} label="Accuracy" value={stats.accuracy} suffix="%" iconClass="text-success" iconBgClass="bg-success/10 group-hover/card:bg-success/15" />
           </div>
         </section>
       )}
@@ -399,6 +403,11 @@ export default function GladiatorDashboard({ initialRoomCode }: { initialRoomCod
         </Card>
       </div>
 
+      {/* Achievements Shelf */}
+      <section className="page-section">
+        <AchievementsShelf userId={user?.id} compact />
+      </section>
+
       {/* Full Battle History Link */}
       <section className="page-section">
         <Card className="card-hover border-primary/10 hover:border-primary/20">
@@ -424,7 +433,7 @@ export default function GladiatorDashboard({ initialRoomCode }: { initialRoomCod
   );
 }
 
-const StatCard = React.memo(function StatCard({ icon: Icon, label, value, iconClass, iconBgClass }: { icon: React.ElementType; label: string; value: string | number; iconClass?: string; iconBgClass?: string }) {
+const StatCard = React.memo(function StatCard({ icon: Icon, label, value, suffix = '', iconClass, iconBgClass }: { icon: React.ElementType; label: string; value: string | number; suffix?: string; iconClass?: string; iconBgClass?: string }) {
   return (
     <Card className="group/card card-hover shadow-elevation-small hover:shadow-elevation-medium">
       <CardContent className="p-4 flex items-center gap-3">
@@ -432,7 +441,7 @@ const StatCard = React.memo(function StatCard({ icon: Icon, label, value, iconCl
           <Icon className={cn("w-4 h-4", iconClass || 'text-muted-foreground')} />
         </div>
         <div>
-          <p className="text-lg font-bold leading-tight tabular-nums"><AnimatedValue value={value} /></p>
+          <p className="text-lg font-bold leading-tight tabular-nums"><AnimatedValue value={value} suffix={suffix} /></p>
           <p className="text-[11px] text-muted-foreground">{label}</p>
         </div>
       </CardContent>

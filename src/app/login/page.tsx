@@ -14,7 +14,7 @@ function LoginPageContent() {
   const demoAccount = demoRole ? getDemoAccount(demoRole) : undefined;
 
   return (
-    <div className="min-h-screen flex flex-col items-center justify-center bg-gradient-to-b from-background to-secondary/30 p-4">
+    <main id="main-content" tabIndex={-1} className="min-h-screen flex flex-col items-center justify-center bg-gradient-to-b from-background to-secondary/30 p-4 focus:outline-none">
       <div className="w-full max-w-sm space-y-8">
         <div className="text-center space-y-3">
           <Link href="/" aria-label="Back to home" className="mx-auto flex w-16 h-16 rounded-[18px] bg-primary/10 items-center justify-center border border-primary/20">
@@ -53,7 +53,7 @@ function LoginPageContent() {
           </Link>
         </div>
       </div>
-    </div>
+    </main>
   );
 }
 

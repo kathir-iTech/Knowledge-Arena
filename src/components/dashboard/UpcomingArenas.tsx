@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useAuth } from '@/hooks/useAuth';
 import { useFirebase } from '@/firebase';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -18,13 +19,17 @@ interface UpcomingArena {
 }
 
 export function UpcomingArenas() {
+  const { user } = useAuth();
   const { auth } = useFirebase();
   const [arenas, setArenas] = useState<UpcomingArena[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
 
   useEffect(() => {
-    if (!auth.currentUser) return;
+    if (!user || !auth.currentUser) {
+      setLoading(false);
+      return;
+    }
     const fetchUpcoming = async () => {
       try {
         const token = await auth.currentUser!.getIdToken();
@@ -41,7 +46,7 @@ export function UpcomingArenas() {
       }
     };
     fetchUpcoming();
-  }, [auth]);
+  }, [user, auth]);
 
   if (loading) {
     return (
@@ -71,7 +76,6 @@ export function UpcomingArenas() {
         <CardContent>
           <div className="p-4 rounded-[12px] bg-muted/20 border border-border/40 text-center">
             <p className="text-sm text-muted-foreground">No upcoming arenas — check back soon.</p>
-            <p className="text-xs text-muted-foreground/60 mt-1">Uses status index; does not scan entire collection.</p>
           </div>
         </CardContent>
       </Card>

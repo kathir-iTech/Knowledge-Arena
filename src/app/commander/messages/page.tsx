@@ -184,8 +184,16 @@ export default function CommanderMessagesPage() {
     });
 
     const convDocRef = doc(firestore, 'conversations', activeConvId);
+    let typingExpiryTimer: ReturnType<typeof setTimeout> | null = null;
     const unsubTyping = onSnapshot(convDocRef, (snap) => {
-      if (!snap.exists) return;
+      if (typingExpiryTimer) {
+        clearTimeout(typingExpiryTimer);
+        typingExpiryTimer = null;
+      }
+      if (!snap.exists()) {
+        setOtherTyping(false);
+        return;
+      }
       const data = snap.data();
       if (!data) return;
       const typingMap = data.typing as Record<string, number> | undefined;
@@ -196,13 +204,23 @@ export default function CommanderMessagesPage() {
       const otherId = Object.keys(typingMap).find(id => id !== user.id);
       if (otherId && typingMap[otherId]) {
         const elapsed = Date.now() - typingMap[otherId];
-        setOtherTyping(elapsed < 3000);
+        if (elapsed < 3000) {
+          setOtherTyping(true);
+          typingExpiryTimer = setTimeout(() => setOtherTyping(false), Math.max(200, 3200 - elapsed));
+        } else {
+          setOtherTyping(false);
+        }
       } else {
         setOtherTyping(false);
       }
     });
 
-    return () => { unsubMessages(); unsubTyping(); setOtherTyping(false); };
+    return () => {
+      unsubMessages();
+      unsubTyping();
+      if (typingExpiryTimer) clearTimeout(typingExpiryTimer);
+      setOtherTyping(false);
+    };
   }, [firestore, activeConvId, user]);
 
   const isNearBottom = useCallback(() => {
@@ -303,10 +321,14 @@ export default function CommanderMessagesPage() {
       fetchConversations();
     } catch {
       setMessages(prev => prev.filter(m => m.id !== optimisticId));
+      setMessageText(prev => prev || textToSend);
+      if (filesToSend.length > 0) {
+        setFileAttachments(prev => prev.length > 0 ? prev : filesToSend);
+      }
       toast({
         variant: 'destructive',
         title: 'Failed to send',
-        description: 'Your message could not be sent. Check your connection and try again.',
+        description: 'Your message could not be sent. Your draft was preserved.',
         action: (
           <Button variant="outline" size="sm" onClick={() => sendMessage()}>
             <RefreshCw className="w-3 h-3 mr-1" /> Retry

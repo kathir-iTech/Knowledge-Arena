@@ -249,11 +249,13 @@ export function CommandCenter() {
   const sortedBattles = useMemo<CommandBattle[]>(() => {
     const list = Object.values(quizzes)
       .map(q => {
-        const parts = (participantsByBattle[q.id] || []).map(p => ({
-          ...p,
-          name: profiles[p.uid]?.name ?? p.name ?? null,
-          avatar: profiles[p.uid]?.avatar ?? p.avatar ?? null,
-        }));
+        const parts = (participantsByBattle[q.id] || [])
+          .filter(p => !q.created_by || p.uid !== q.created_by)
+          .map(p => ({
+            ...p,
+            name: profiles[p.uid]?.name ?? p.name ?? null,
+            avatar: profiles[p.uid]?.avatar ?? p.avatar ?? null,
+          }));
         return {
           id: q.id,
           title: q.title,

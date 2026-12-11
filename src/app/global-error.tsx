@@ -7,7 +7,7 @@ export default function GlobalError({
   reset: () => void;
 }) {
   return (
-    <html lang="en" className="dark">
+    <html lang="en" suppressHydrationWarning>
       <body className="bg-background text-foreground font-body antialiased">
         <div className="flex flex-col items-center justify-center min-h-screen p-4 text-center">
           <h1 className="text-4xl font-headline mb-4">Critical Error</h1>

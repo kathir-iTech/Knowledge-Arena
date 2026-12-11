@@ -2,6 +2,7 @@
 
 import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { cn } from '@/lib/utils';
+import { useTheme } from '@/components/ThemeProvider';
 
 interface MindMapNode {
   topic: string;
@@ -79,18 +80,6 @@ function radialLayout(data: MindMapData, width: number, height: number): { nodes
   return { nodes, links };
 }
 
-function useDarkMode() {
-  const [dark, setDark] = useState(false);
-  useEffect(() => {
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    setDark(mq.matches);
-    const handler = (e: MediaQueryListEvent) => setDark(e.matches);
-    mq.addEventListener('change', handler);
-    return () => mq.removeEventListener('change', handler);
-  }, []);
-  return dark;
-}
-
 function getColors(isDark: boolean) {
   if (isDark) {
     return {
@@ -108,7 +97,8 @@ function getColors(isDark: boolean) {
 
 export function MindMapSVG({ data }: { data: MindMapData }) {
   const svgRef = useRef<SVGSVGElement>(null);
-  const dark = useDarkMode();
+  const { resolvedTheme } = useTheme();
+  const dark = resolvedTheme === 'dark';
   const COLORS = getColors(dark);
   const [dimensions, setDimensions] = useState({ width: 800, height: 600 });
 

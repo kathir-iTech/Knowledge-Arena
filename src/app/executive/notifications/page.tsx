@@ -153,8 +153,11 @@ export default function ExecutiveNotificationsPage() {
         toast({ title: 'Failed to delete notification', variant: 'destructive' });
         return;
       }
+      const target = notifications.find(n => n.id === id);
       setNotifications(prev => prev.filter(n => n.id !== id));
-      setUnreadCount(prev => Math.max(0, prev - 1));
+      if (target && !target.read) {
+        setUnreadCount(prev => Math.max(0, prev - 1));
+      }
     } catch {
       toast({ title: 'Failed to delete notification', variant: 'destructive' });
     }
@@ -309,7 +312,15 @@ export default function ExecutiveNotificationsPage() {
             return (
               <Card
                 key={n.id}
-                className={cn('cursor-pointer transition-colors hover:bg-accent/30', !n.read && 'border-primary/20 bg-primary/[0.02] hover:bg-primary/[0.04]')}
+                role="button"
+                tabIndex={0}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    void handleNotificationClick(n);
+                  }
+                }}
+                className={cn('cursor-pointer transition-colors hover:bg-accent/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', !n.read && 'border-primary/20 bg-primary/[0.02] hover:bg-primary/[0.04]')}
                 onClick={() => handleNotificationClick(n)}
               >
                 <CardContent className="p-4 flex items-start gap-3">

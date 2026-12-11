@@ -24,7 +24,7 @@ export function LandingHero() {
         <div className="max-w-xl">
           <div className="inline-flex items-center gap-2 rounded-full border bg-card px-3 py-1 text-xs font-medium text-muted-foreground shadow-elevation-small">
             <Sparkles className="h-3.5 w-3.5 text-primary" />
-            AI-powered quizzes from any PDF
+            Institutional BYOK exam arena · zero per-seat fees
           </div>
 
           <h1 className="mt-6 font-headline text-5xl font-bold leading-[1.05] tracking-[-0.02em] text-balance sm:text-6xl lg:text-7xl">
@@ -33,8 +33,9 @@ export function LandingHero() {
           </h1>
 
           <p className="mt-6 text-base leading-relaxed text-muted-foreground sm:text-lg">
-            Upload a PDF and Quorena turns it into a quiz in minutes. Students
-            join with a room code and compete in real time on any device.
+            Upload a PDF and Quorena turns it into a quiz in minutes. Built for
+            campuses and institutes on your own Firebase &amp; Gemini keys with
+            HMAC-signed submissions, adaptive CAT, and live proctoring.
           </p>
 
           <div className="mt-8 flex flex-col gap-3 sm:flex-row">
@@ -63,9 +64,9 @@ export function LandingHero() {
 
           <dl className="mt-10 grid max-w-md grid-cols-3 gap-6 border-t pt-8">
             {[
-              { value: 'Code', label: 'Join with a room code' },
-              { value: 'Live', label: 'Real-time leaderboard' },
-              { value: 'AI', label: 'AI-made questions' },
+              { value: 'HMAC', label: 'Signed live submissions' },
+              { value: 'CAT', label: 'Adaptive item engine' },
+              { value: 'BYOK', label: 'Zero per-seat tax' },
             ].map(stat => (
               <div key={stat.label}>
                 <dt className="font-headline text-2xl font-bold text-foreground">{stat.value}</dt>

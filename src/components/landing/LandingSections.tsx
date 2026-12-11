@@ -17,8 +17,8 @@ export function LandingCTA() {
               Ready to run your first quiz?
             </h2>
             <p className="mx-auto mt-4 max-w-xl text-sm leading-relaxed text-primary-foreground/85 sm:text-base">
-              Students join with a room code. No accounts, no downloads — just
-              open the link and play.
+              Run campus assessments on your own Firebase and Gemini stack with
+              domain-gated access, HMAC integrity, and zero per-seat fees.
             </p>
             <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
               <a

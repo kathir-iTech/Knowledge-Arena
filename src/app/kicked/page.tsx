@@ -1,29 +1,35 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { ShieldAlert, Clock, AlertTriangle } from "lucide-react";
 
 export default function KickedPage() {
-  let blockedAt: string | null = null;
-  let violations = '0';
-  try {
-    if (typeof window !== 'undefined') {
-      blockedAt = sessionStorage.getItem('blocked_at');
-      violations = sessionStorage.getItem('blocked_violations') || '0';
+  const [blockedAt, setBlockedAt] = useState<string | null>(null);
+  const [violations, setViolations] = useState('0');
+
+  useEffect(() => {
+    try {
+      const storedAt = sessionStorage.getItem('blocked_at');
+      const storedViolations = sessionStorage.getItem('blocked_violations') || '0';
+      setBlockedAt(storedAt);
+      setViolations(storedViolations);
       sessionStorage.removeItem('blocked_at');
       sessionStorage.removeItem('blocked_violations');
-    }
-  } catch {}
+    } catch {}
+  }, []);
 
-  const timeStr = blockedAt ? new Date(parseInt(blockedAt)).toLocaleTimeString() : null;
+  const parsedAt = blockedAt ? Number(blockedAt) : NaN;
+  const timeStr = Number.isFinite(parsedAt) && parsedAt > 0 ? new Date(parsedAt).toLocaleTimeString() : null;
 
-  const reason = parseInt(violations) >= 2
+  const parsedViolations = Number.parseInt(violations, 10);
+  const reason = (Number.isFinite(parsedViolations) ? parsedViolations : 0) >= 2
     ? 'Multiple application switches detected'
     : 'Unauthorized activity detected';
 
   return (
-    <main className="flex flex-col items-center justify-center min-h-screen p-4 text-center animate-in gap-8 safe-top safe-bottom">
+    <main id="main-content" tabIndex={-1} className="flex flex-col items-center justify-center min-h-screen p-4 text-center animate-in gap-8 safe-top safe-bottom focus:outline-none">
       <div className="flex items-center justify-center w-16 h-16 rounded-[18px] bg-destructive/10">
         <ShieldAlert className="w-8 h-8 text-destructive" />
       </div>

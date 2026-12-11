@@ -52,7 +52,8 @@ type SortKey = 'newest' | 'oldest' | 'title' | 'status';
 type FilterKey = 'all' | 'active' | 'completed' | 'draft' | 'archived';
 
 function escCsv(v: string): string {
-  return `"${v.replace(/"/g, '""')}"`;
+  const safe = /^[=+\-@\t\r]/.test(v) ? `'${v}` : v;
+  return `"${safe.replace(/"/g, '""')}"`;
 }
 
 function exportQuizCSV(quiz: ValidatedQuiz, participants: ValidatedParticipant[]) {
@@ -170,6 +171,8 @@ const QuizCard = ({ quiz, onUpdate }: { quiz: ValidatedQuiz; onUpdate: () => voi
           win.document.close();
           win.focus();
           setTimeout(() => win.print(), 500);
+        } else {
+          toast({ variant: 'destructive', title: 'Pop-up Blocked', description: 'Allow pop-ups in your browser to print or save as PDF.' });
         }
       } catch {
         toast({ variant: 'destructive', title: 'Error', description: 'Failed to export PDF.' });
@@ -624,7 +627,7 @@ export default function CommanderDashboard() {
           </CardHeader>
           <CardContent className="pt-4">
             {dashboardData && dashboardData.pendingRequestsCount > 0 ? (
-              <div className="group p-4 rounded-[12px] bg-gradient-to-br from-warning/10 to-warning/5 dark:from-warning/15 dark:to-warning/5 border border-warning/25 flex items-center gap-3 hover:shadow-elevation-small transition-all duration-300 ease-out">
+              <Link href="/commander/requests" className="group p-4 rounded-[12px] bg-gradient-to-br from-warning/10 to-warning/5 dark:from-warning/15 dark:to-warning/5 border border-warning/25 flex items-center gap-3 hover:shadow-elevation-small transition-all duration-300 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background">
                 <div className="w-10 h-10 rounded-[10px] bg-warning/10 flex items-center justify-center shrink-0">
                   <Inbox className="w-5 h-5 text-warning" aria-hidden="true" />
                 </div>
@@ -632,8 +635,8 @@ export default function CommanderDashboard() {
                   <p className="text-sm font-medium text-warning">{dashboardData.pendingRequestsCount} pending request{dashboardData.pendingRequestsCount !== 1 ? 's' : ''}</p>
                   <p className="text-xs text-warning/80 dark:text-warning/70">Awaiting executive review</p>
                 </div>
-                <ChevronRight className="w-4 h-4 text-warning ml-auto transition-transform duration-300 ease-out group-hover:translate-x-0.5" />
-              </div>
+                <ChevronRight className="w-4 h-4 text-warning ml-auto transition-transform duration-300 ease-out group-hover:translate-x-0.5" aria-hidden="true" />
+              </Link>
             ) : (
               <EmptyState icon={Inbox} title="No Pending Requests" description="Requests you submit will appear here." />
             )}

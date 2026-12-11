@@ -44,7 +44,7 @@ export default function ForcePasswordChangePage() {
 
   if (!user) {
     return (
-      <main className="flex items-center justify-center min-h-screen bg-background px-4">
+      <main id="main-content" tabIndex={-1} className="flex items-center justify-center min-h-screen bg-background px-4 focus:outline-none">
         <Card className="w-full max-w-sm">
           <CardContent className="pt-6 text-center">
             <p className="text-muted-foreground">You must be signed in to change your password.</p>
@@ -97,7 +97,7 @@ export default function ForcePasswordChangePage() {
   };
 
   return (
-    <main className="flex items-center justify-center min-h-screen bg-background px-4">
+    <main id="main-content" tabIndex={-1} className="flex items-center justify-center min-h-screen bg-background px-4 focus:outline-none">
       <Card className="w-full max-w-sm">
         <CardHeader className="text-center">
           <div className="flex justify-center mb-2">

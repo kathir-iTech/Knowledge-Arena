@@ -241,9 +241,9 @@ export default function ExecutiveWorkspacePage() {
   const [recentNotifications, setRecentNotifications] = useState<Array<{ id: string; type: string; title: string; createdAt: number }>>([]);
   const [checkedAt, setCheckedAt] = useState<number | null>(null);
 
-  const fetchStats = useCallback(async () => {
+  const fetchStats = useCallback(async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       setError(false);
       const token = await auth.currentUser?.getIdToken();
       if (!token) return;
@@ -254,13 +254,13 @@ export default function ExecutiveWorkspacePage() {
         const data = await res.json();
         setStats(data);
         setCheckedAt(Date.now());
-      } else {
+      } else if (!silent) {
         setError(true);
       }
     } catch {
-      setError(true);
+      if (!silent) setError(true);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [auth]);
 
@@ -280,10 +280,10 @@ export default function ExecutiveWorkspacePage() {
 
   useEffect(() => {
     if (!user) return;
-    fetchStats();
+    fetchStats(false);
     fetchNotifs();
     const interval = setInterval(() => {
-      fetchStats();
+      fetchStats(true);
       fetchNotifs();
     }, 30000);
     return () => clearInterval(interval);
@@ -348,7 +348,7 @@ export default function ExecutiveWorkspacePage() {
           </p>
         </div>
         <div className="flex gap-2">
-          <Button variant="outline" onClick={fetchStats} disabled={loading}>
+          <Button variant="outline" onClick={() => void fetchStats(false)} disabled={loading}>
             <RefreshCw className="w-4 h-4 mr-2" />
             Refresh
           </Button>

@@ -17,18 +17,18 @@ import {
 const OVERVIEW_PILLARS = [
   {
     icon: Swords,
-    title: 'For teachers — build quizzes fast',
-    text: 'Upload a PDF, choose a difficulty, and the AI writes your questions. You review, edit, and publish a quiz with one room code.',
+    title: 'For faculty — author & proctor securely',
+    text: 'Upload syllabi or exams via async AI PDF Forge, co-edit drafts with LWW conflict guards, and publish domain-gated arenas with one room code.',
   },
   {
     icon: Flame,
-    title: 'For students — join and play',
-    text: 'Open Quorena, enter the room code your teacher shares, and answer on a live timer. Your score updates in real time.',
+    title: 'For candidates — compete or adapt',
+    text: 'Join via room code or QR, unlock squad battles, or run adaptive CAT assessments with HMAC-signed one-shot submissions.',
   },
   {
     icon: Radar,
-    title: 'For admins — see how it\u2019s going',
-    text: 'Track who\u2019s playing, how each student performed, and which questions were hardest — in one dashboard.',
+    title: 'For institutions — full auditability',
+    text: 'Monitor live command centers, 2PL difficulty calibration, behavioral proctoring logs, and CSV exports on your own Firebase stack.',
   },
 ];
 
@@ -258,12 +258,12 @@ function Sparkles({ className }: { className?: string }) {
 
 export function LandingFeatures() {
   const features = [
-    { icon: Zap, title: 'Live quizzes', text: 'Questions appear on every screen at once, with a visible timer and a leaderboard that updates as answers come in.' },
-    { icon: BrainCircuit, title: 'AI question generation', text: 'Upload a PDF and get a first draft of multiple-choice questions in seconds. You stay in control of the final version.' },
-    { icon: ShieldAlert, title: 'Fair play', text: 'Tab-switch detection and session checks flag students who leave the quiz to look up answers.' },
-    { icon: Radar, title: 'Room codes', text: 'Each quiz gets a short code. Students join from any device — phone, tablet, or laptop — without an account.' },
-    { icon: BarChart3, title: 'Results, ready to use', text: 'Export scores as CSV or HTML for your gradebook, and see per-question breakdowns after each quiz.' },
-    { icon: Layers, title: 'Simple roles', text: 'Students join with a code, teachers create and run quizzes, and admins see the overall picture.' },
+    { icon: Zap, title: 'Live & adaptive modes', text: 'Run synchronized classroom assessments, shuffled independent timing, or IRT-calibrated Adaptive CAT progression with live squad standings.' },
+    { icon: BrainCircuit, title: 'Leased AI PDF Forge', text: 'Browser extraction + leased background workers turn syllabi and STEM formulas into verified drafts with version history and diff inspection.' },
+    { icon: ShieldAlert, title: 'Cryptographic integrity', text: 'HMAC-SHA256 signed one-shot submissions, nonce CSP headers, fullscreen focus locks, and behavioral anomaly telemetry logs.' },
+    { icon: Radar, title: 'Domain-gated BYOK deploy', text: 'Restrict arenas to verified campus email domains while running on your own Firebase Spark/Blaze project and Gemini keys with zero seat fees.' },
+    { icon: BarChart3, title: 'Analytics & replay', text: 'Inspect 2PL difficulty calibration, battle timeline replay, AI topic mind maps, and formula-escaped CSV gradebook exports.' },
+    { icon: Layers, title: 'Three-tier RBAC & co-edit', text: 'Strict Executive, Commander, and Gladiator isolation with real-time co-commander editing presence and conflict guards.' },
   ];
   return (
     <section id="features" className="border-y bg-secondary/40">

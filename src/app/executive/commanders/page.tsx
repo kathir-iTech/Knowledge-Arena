@@ -49,9 +49,11 @@ interface Commander {
 
 function generatePassword(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$';
+  const buf = new Uint32Array(12);
+  crypto.getRandomValues(buf);
   let pwd = '';
   for (let i = 0; i < 12; i++) {
-    pwd += chars.charAt(Math.floor(Math.random() * chars.length));
+    pwd += chars.charAt(buf[i] % chars.length);
   }
   return pwd;
 }

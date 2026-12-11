@@ -32,7 +32,7 @@ export default function GladiatorLayout({ children }: { children: React.ReactNod
         <SidebarInset className="safe-top">
           <MobileSidebarHeader />
           <GlobalSearch />
-          <main id="main-content">{children}</main>
+          <main id="main-content" tabIndex={-1} className="flex-1 focus:outline-none">{children}</main>
         </SidebarInset>
       </SidebarProvider>
     </ErrorBoundary>

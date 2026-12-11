@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import { useAuth } from '@/hooks/useAuth';
 import { useFirebase } from '@/firebase';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -15,13 +16,17 @@ interface WeakArea {
 }
 
 export function WeakAreas() {
+  const { user } = useAuth();
   const { auth } = useFirebase();
   const [areas, setAreas] = useState<WeakArea[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
 
   useEffect(() => {
-    if (!auth.currentUser) return;
+    if (!user || !auth.currentUser) {
+      setLoading(false);
+      return;
+    }
     const fetchAreas = async () => {
       try {
         const token = await auth.currentUser!.getIdToken();
@@ -38,7 +43,7 @@ export function WeakAreas() {
       }
     };
     fetchAreas();
-  }, [auth]);
+  }, [user, auth]);
 
   if (loading) {
     return (
@@ -96,7 +101,7 @@ export function WeakAreas() {
             </div>
           </div>
         ))}
-        <p className="text-[11px] text-muted-foreground">Based on your submission history — pull from existing battle data.</p>
+        <p className="text-[11px] text-muted-foreground">Based on your recent battle performance.</p>
       </CardContent>
     </Card>
   );

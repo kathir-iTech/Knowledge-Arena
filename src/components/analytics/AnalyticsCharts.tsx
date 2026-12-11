@@ -29,7 +29,7 @@ interface ChartProps {
 }
 
 export function AnalyticsCharts({ chartData, chartsLoading, chartsError }: ChartProps) {
-  if (chartsLoading || !chartData) return null;
+  if (chartsLoading) return null;
 
   if (chartsError) {
     return (
@@ -42,6 +42,8 @@ export function AnalyticsCharts({ chartData, chartsLoading, chartsError }: Chart
       </div>
     );
   }
+
+  if (!chartData) return null;
 
   return (
     <div className="space-y-8">

@@ -19,6 +19,9 @@ import { useAuth } from '@/hooks/useAuth';
 import { useFirebase } from '@/firebase';
 import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar';
 import { AvatarEditor } from './AvatarEditor';
+import { NotificationBell } from '@/components/NotificationBell';
+import { ThemeToggle } from '@/components/ThemeProvider';
+import { useRealtimeNotifications } from '@/hooks/useRealtimeNotifications';
 import { cn } from '@/lib/utils';
 import { QUIZ_ABANDONED_AFTER_MS, QUIZ_WAITING_ABANDONED_AFTER_MS } from '@/lib/constants';
 import { collectionGroup, query, where, doc, getDoc, onSnapshot } from 'firebase/firestore';
@@ -26,31 +29,11 @@ import type { DocumentData } from 'firebase/firestore';
 
 const GladiatorSidebar = () => {
   const { user, logout } = useAuth();
-  const { auth, firestore } = useFirebase();
+  const { firestore } = useFirebase();
   const pathname = usePathname();
   const [isAvatarEditorOpen, setAvatarEditorOpen] = useState(false);
-  const [notifCount, setNotifCount] = useState(0);
+  const { notifCount } = useRealtimeNotifications({ includeMessages: false });
   const [isInBattle, setIsInBattle] = useState(false);
-
-  useEffect(() => {
-    if (!user) return;
-    let cancelled = false;
-    const fetchUnread = async () => {
-      try {
-        const token = await auth.currentUser?.getIdToken();
-        if (!token) return;
-        const res = await fetch('/api/notifications?unreadOnly=true', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!res.ok || cancelled) return;
-        const data = await res.json();
-        if (!cancelled) setNotifCount(data.unreadCount || 0);
-      } catch {}
-    };
-    fetchUnread();
-    const interval = setInterval(fetchUnread, 15000);
-    return () => { cancelled = true; clearInterval(interval); };
-  }, [user, auth]);
 
   // Part 6B: real-time listener (replaces 15s polling) + zombie staleness.
   // Listens to participants COLLECTION_GROUP where user_id==uid; on change
@@ -133,11 +116,17 @@ const GladiatorSidebar = () => {
     <>
       <Sidebar>
         <SidebarHeader className="pb-2">
-          <div className="flex items-center gap-3 px-3 py-2">
-            <div className="flex items-center justify-center w-8 h-8 rounded-[10px] bg-primary/10 shrink-0">
-              <BrainCircuit className="w-5 h-5 text-primary" aria-hidden="true" />
+          <div className="flex items-center justify-between gap-2 px-3 py-2">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="flex items-center justify-center w-8 h-8 rounded-[10px] bg-primary/10 shrink-0">
+                <BrainCircuit className="w-5 h-5 text-primary" aria-hidden="true" />
+              </div>
+              <span className="text-sm font-headline font-semibold text-foreground whitespace-nowrap hidden group-data-[state=expanded]:block tracking-tight">Quorena</span>
             </div>
-            <span className="text-sm font-headline font-semibold text-foreground whitespace-nowrap hidden group-data-[collapsed=false]:block tracking-tight">Quorena</span>
+            <div className="hidden group-data-[state=expanded]:flex items-center gap-0.5 shrink-0">
+              <ThemeToggle compact className="h-8 w-8" />
+              <NotificationBell className="[&_button]:h-8 [&_button]:w-8" />
+            </div>
           </div>
         </SidebarHeader>
         <SidebarContent className="gap-0.5">
@@ -152,7 +141,7 @@ const GladiatorSidebar = () => {
                       : (user.avatar || '🎮')}
                   </AvatarFallback>
                 </Avatar>
-                <div className="flex flex-col overflow-hidden hidden group-data-[collapsed=false]:flex min-w-0">
+                <div className="flex flex-col overflow-hidden hidden group-data-[state=expanded]:flex min-w-0">
                   <span className="font-medium text-sm truncate leading-tight text-sidebar-accent-foreground">{user.name || 'User'}</span>
                   <span className="text-[11px] text-sidebar-foreground capitalize leading-tight">Gladiator</span>
                 </div>

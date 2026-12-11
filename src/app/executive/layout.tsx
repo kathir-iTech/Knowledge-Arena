@@ -33,7 +33,7 @@ export default function ExecutiveLayout({ children }: { children: React.ReactNod
         <SidebarInset className="safe-top">
           <MobileSidebarHeader />
           <GlobalSearch />
-          <main id="main-content">
+          <main id="main-content" tabIndex={-1} className="flex-1 focus:outline-none">
             <ExecutiveOnboarding />
             {children}
           </main>
