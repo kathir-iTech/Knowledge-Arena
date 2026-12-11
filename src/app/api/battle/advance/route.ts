@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
+import { BATTLE_MODE_INDEPENDENT } from '@/lib/constants';
 import { writeBattleLog, isCreator, battleErrorResponse, advanceQuestion, loadQuizDoc, sweepStaleLiveArena } from '@/lib/battle-server';
 
 export const runtime = 'nodejs';
@@ -18,7 +19,6 @@ export async function POST(req: NextRequest) {
 
     const { data: quiz } = await loadQuizDoc(quizId);
     if (await sweepStaleLiveArena(quizId, quiz)) {
-      // The arena was a zombie — do not advance it; warn the Commander.
       return NextResponse.json(
         { error: 'This battle was abandoned because it was inactive for too long.' },
         { status: 409 }
@@ -27,13 +27,13 @@ export async function POST(req: NextRequest) {
     if (!isCreator(quiz, auth.uid)) {
       throw new Error('Only the Commander can advance the question');
     }
+    if (quiz.battle_mode === BATTLE_MODE_INDEPENDENT) {
+      throw new Error('Cannot advance questions in independent mode');
+    }
 
     const expectedFromIndex = quiz.current_question_index ?? 0;
     const { nextIndex, ended, alreadyAdvanced } = await advanceQuestion(quizId, expectedFromIndex);
     if (alreadyAdvanced) {
-      // Another advance already moved past the index the caller saw (e.g. a
-      // racing auto-advance). The quiz/participant listeners will reflect the
-      // real index shortly; no error and no duplicate battle-log entries.
       return NextResponse.json({ ok: true, ended: false, nextIndex, alreadyAdvanced: true });
     }
 

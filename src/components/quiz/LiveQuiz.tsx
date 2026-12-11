@@ -24,6 +24,9 @@ import { collection, limit, onSnapshot, query, doc } from 'firebase/firestore';
 import { applyOptionShuffle } from '@/lib/battle-machine';
 import { COMMANDER_PRESENCE_WINDOW_MS, COLLECTIONS, QUIZ_CONFIG_SETTINGS_DOC } from '@/lib/constants';
 import { getServerOffset } from '@/lib/client-clock';
+import { scoreAnomaly } from '@/lib/anomaly';
+import { SquadStandings } from '@/components/quiz/SquadStandings';
+import type { SquadDefinition } from '@/lib/squads';
 
 interface LiveQuizQuestion {
   id: string;
@@ -144,7 +147,7 @@ function AnimatedScore({ value, className }: { value: number; className?: string
   return <span className={cn("font-mono font-semibold tabular-nums", className)}>{display} PTS</span>;
 }
 
-const LiveLeaderboard = React.memo(function LiveLeaderboard({ participants, teacherId, currentUserId, presence }: { participants: ValidatedParticipant[], teacherId: string, currentUserId: string, presence: PresenceMap | null }) {
+const LiveLeaderboard = React.memo(function LiveLeaderboard({ participants, teacherId, currentUserId, presence, isTeacher }: { participants: ValidatedParticipant[], teacherId: string, currentUserId: string, presence: PresenceMap | null, isTeacher?: boolean }) {
     const sortedParticipants = useMemo(() => [...participants].sort((a,b) => b.score - a.score), [participants]);
     const [rankDeltas, setRankDeltas] = useState<Record<string, number>>({});
     const prevRanksRef = useRef<Record<string, number>>({});
@@ -231,6 +234,15 @@ const LiveLeaderboard = React.memo(function LiveLeaderboard({ participants, teac
                                 )}
                                 {isSelf && p.status !== 'blocked' && (
                                   <span className="text-[9px] text-muted-foreground">Top {percentile}%</span>
+                                )}
+                                {isTeacher && typeof p.anomaly_score === 'number' && p.anomaly_score >= 0.4 && (
+                                  <span
+                                    className="inline-flex items-center gap-0.5 text-[9px] font-semibold text-warning"
+                                    title={`Behavioral telemetry risk score: ${p.anomaly_score.toFixed(2)}`}
+                                  >
+                                    <ShieldAlert className="w-2.5 h-2.5" aria-hidden="true" />
+                                    Risk {p.anomaly_score.toFixed(2)}
+                                  </span>
                                 )}
                             </div>
                         </div>
@@ -434,13 +446,20 @@ function BattleInterstitial({
   );
 }
 
-export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants }: { quiz: ValidatedQuiz, participant: ValidatedParticipant, isTeacher: boolean, allParticipants: ValidatedParticipant[] }) {
+export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants }: { quiz: ValidatedQuiz, participant: ValidatedParticipant | null, isTeacher: boolean, allParticipants: ValidatedParticipant[] }) {
   const { user } = useAuth();
   const router = useRouter();
   const { toast } = useToast();
   const [presence, setPresence] = useState<PresenceMap | null>(null);
+  const [squads, setSquads] = useState<SquadDefinition[]>([]);
   const commanderOnline = useCommanderPresence(quiz, presence);
   const independent = quiz.battle_mode === 'independent';
+  const adaptiveCat = independent && quiz.start_config?.adaptive_cat === true;
+
+  const questionShownAtRef = useRef<number>(Date.now());
+  const keystrokeDeltasRef = useRef<number[]>([]);
+  const lastInteractionAtRef = useRef<number | null>(null);
+  const questionFocusLossRef = useRef<number>(0);
 
   const [questions, setQuestions] = useState<LiveQuizQuestion[]>([]);
   const [isLoadingQuestions, setIsLoadingQuestions] = useState(true);
@@ -466,6 +485,8 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
   const prevViolationsRef = useRef<Record<string, number>>({});
   const advancingRef = useRef(false);
   const confirmedQuestionIds = useRef(new Set<string>());
+  const evalPendingQidRef = useRef<string | null>(null);
+  const evaluatedQidsRef = useRef(new Set<string>());
   const operationLock = useRef(false);
   const timeUpAttemptsRef = useRef<Record<string, number>>({});
   const autoEndedRef = useRef<string | null>(null);
@@ -557,6 +578,11 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
     return () => { mounted = false; unsub(); };
   }, [quiz.id]);
 
+  useEffect(() => {
+    const unsub = participantService.subscribeToSquads(quiz.id, setSquads, () => {});
+    return () => unsub();
+  }, [quiz.id]);
+
   // Tracks how long the Commander has been absent so gladiators can trigger the
   // auto-advance once the grace window has fully elapsed.
   useEffect(() => {
@@ -568,18 +594,18 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
   }, [commanderOnline]);
 
   useEffect(() => {
-    if (!isTeacher && participant.status === 'blocked') {
+    if (!isTeacher && participant?.status === 'blocked') {
       router.push('/kicked');
     }
-  }, [isTeacher, participant.status, router]);
+  }, [isTeacher, participant?.status, router]);
   useEffect(() => {
-    if (!isTeacher && participant.status === 'flagged') {
+    if (!isTeacher && participant?.status === 'flagged') {
       toast({ title: 'Flagged for Review', description: 'Your session has been flagged for Commander review due to repeated focus loss.', variant: 'destructive' });
     }
-  }, [isTeacher, participant.status, toast]);
+  }, [isTeacher, participant?.status, toast]);
 
   useEffect(() => {
-    if (participant.status === 'blocked') return;
+    if (participant?.status === 'blocked') return;
     const preventDefaults = (e: Event) => { e.preventDefault(); };
     document.addEventListener('contextmenu', preventDefaults);
     document.addEventListener('copy', preventDefaults);
@@ -591,7 +617,7 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
       document.removeEventListener('cut', preventDefaults);
       document.removeEventListener('paste', preventDefaults);
     };
-  }, [participant.status]);
+  }, [participant?.status]);
 
   useEffect(() => {
     let mounted = true;
@@ -629,8 +655,10 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
     });
   }, [allParticipants, isTeacher, quiz.created_by, toast]);
 
-  const myQuestionOrder = independent ? (participant.question_order ?? null) : null;
-  const myIndex = myQuestionOrder ? (participant.current_question_index ?? 0) : (quiz.current_question_index ?? -1);
+  const myQuestionOrder = independent ? (participant?.question_order ?? null) : null;
+  const myIndex = myQuestionOrder
+    ? Math.max(0, participant?.current_question_index ?? 0)
+    : (quiz.current_question_index ?? -1);
 
   const currentQuestion = useMemo(() => {
     if (!questions.length) return null;
@@ -678,13 +706,25 @@ const tryAutoAdvance = useCallback(() => {
     return () => clearInterval(interval);
   }, [tryAutoAdvance, isTeacher, independent]);
 
+  const displayToCanonicalOption = useCallback((qid: string, displayIdx: number): number => {
+    const perm = independent ? participant?.option_shuffle?.[qid] : undefined;
+    return perm && perm[displayIdx] !== undefined ? perm[displayIdx] : displayIdx;
+  }, [independent, participant?.option_shuffle]);
+
+  const canonicalToDisplayOption = useCallback((qid: string, canonicalIdx: number): number => {
+    const perm = independent ? participant?.option_shuffle?.[qid] : undefined;
+    if (!perm) return canonicalIdx;
+    const pos = perm.indexOf(canonicalIdx);
+    return pos >= 0 ? pos : canonicalIdx;
+  }, [independent, participant?.option_shuffle]);
+
   const displayedOptions = useMemo(() => {
     if (!currentQuestion) return [];
-    if (independent && participant.option_shuffle?.[currentQuestion.id]) {
+    if (independent && participant?.option_shuffle?.[currentQuestion.id]) {
       return applyOptionShuffle(currentQuestion.options, participant.option_shuffle[currentQuestion.id]);
     }
     return currentQuestion.options;
-  }, [currentQuestion, independent, participant.option_shuffle]);
+  }, [currentQuestion, independent, participant?.option_shuffle]);
 
   // Post-scoring reveal: once the server has evaluated the current question,
   // `questionStats.correctOptionIndex` appears on the question doc. For a
@@ -717,8 +757,12 @@ const tryAutoAdvance = useCallback(() => {
     const ci = currentQuestion.questionStats?.correctOptionIndex;
     if (typeof ci !== 'number') return null;
     if (!hasAnswered && timeLeft > 0) return null;
-    return { correctIndex: ci, selected: selectedAnswer, answered: hasAnswered };
-  }, [isTeacher, hold, currentQuestion, hasAnswered, selectedAnswer, timeLeft, shouldRevealByGovernance]);
+    return {
+      correctIndex: canonicalToDisplayOption(currentQuestion.id, ci),
+      selected: selectedAnswer,
+      answered: hasAnswered,
+    };
+  }, [isTeacher, hold, currentQuestion, hasAnswered, selectedAnswer, timeLeft, shouldRevealByGovernance, canonicalToDisplayOption]);
 
   // Arm the reveal snapshot while the evaluated question is still on screen,
   // so an incoming question switch can freeze it for a satisfying flash.
@@ -744,16 +788,23 @@ const tryAutoAdvance = useCallback(() => {
     const oldQ = questions.find(q => q.id === snap.qid);
     const ci = oldQ?.questionStats?.correctOptionIndex;
     if (!oldQ || typeof ci !== 'number') return;
-    const opts = participant.option_shuffle?.[oldQ.id]
+    const opts = participant?.option_shuffle?.[oldQ.id]
       ? applyOptionShuffle(oldQ.options, participant.option_shuffle[oldQ.id])
       : oldQ.options;
-    setHold({ question: oldQ, options: opts, selected: snap.selected, answered: snap.answered, correctIndex: ci, userIndex: snap.userIndex });
+    setHold({
+      question: oldQ,
+      options: opts,
+      selected: snap.selected,
+      answered: snap.answered,
+      correctIndex: canonicalToDisplayOption(oldQ.id, ci),
+      userIndex: snap.userIndex,
+    });
     revealSnapshotRef.current = null;
     if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
     holdTimerRef.current = setTimeout(() => {
       setHold(null);
     }, REVEAL_HOLD_MS);
-  }, [currentQuestion, questions, isTeacher, hold, participant.option_shuffle]);
+  }, [currentQuestion, questions, isTeacher, hold, participant?.option_shuffle, canonicalToDisplayOption]);
 
   // Interstitial: track previous scores/ranks for delta display
   useEffect(() => {
@@ -775,7 +826,7 @@ const tryAutoAdvance = useCallback(() => {
 
   // Show interstitial between questions (synchronized, gladiator only) — non-blocking; Commander can advance early.
   useEffect(() => {
-    if (independent || isTeacher) return;
+    if (independent || isTeacher || !participant) return;
     const prevIdx = prevQuizIndexRef.current;
     const currIdx = quiz.current_question_index ?? -1;
     if (prevIdx === currIdx) return;
@@ -804,7 +855,7 @@ const tryAutoAdvance = useCallback(() => {
     return () => {
       // do not clear timer here; let it run its course unless component unmounts
     };
-  }, [quiz.current_question_index, quiz.question_count, quiz.created_by, independent, isTeacher, participants, participant.user_id, participant.score]);
+  }, [quiz.current_question_index, quiz.question_count, quiz.created_by, independent, isTeacher, participants, participant]);
 
   useEffect(() => {
     return () => {
@@ -833,16 +884,16 @@ const tryAutoAdvance = useCallback(() => {
 
   const answerStartAt = useMemo(() => {
     if (independent) {
-      return typeof participant.question_start_at === 'number' ? participant.question_start_at : Date.now();
+      return typeof participant?.question_start_at === 'number' ? participant.question_start_at : Date.now();
     }
     return typeof quiz.question_start_at === 'number' ? quiz.question_start_at : Date.now();
-  }, [independent, participant.question_start_at, quiz.question_start_at]);
+  }, [independent, participant?.question_start_at, quiz.question_start_at]);
 
   const isQuestionTimerActive = quiz.status === 'live' && (!isTeacher || !independent);
 
   useEffect(() => {
     if (!isQuestionTimerActive || !currentQuestion) return;
-    if (!isTeacher && independent && participant.status !== 'playing') return;
+    if (!isTeacher && independent && participant?.status !== 'playing') return;
     const durationMs = currentQuestion.timer * 1000;
     const totalSec = currentQuestion.timer;
     const deadline = answerStartAt + durationMs;
@@ -861,7 +912,7 @@ const tryAutoAdvance = useCallback(() => {
     // timer are tracked. Depending on the whole object would restart the
     // countdown interval on every quiz-doc write, visibly jumping the timer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isQuestionTimerActive, currentQuestion?.id, currentQuestion?.timer, answerStartAt, isTeacher, independent, participant.status]);
+  }, [isQuestionTimerActive, currentQuestion?.id, currentQuestion?.timer, answerStartAt, isTeacher, independent, participant?.status]);
 
   useEffect(() => {
     if (!displayKey) return;
@@ -881,7 +932,7 @@ const tryAutoAdvance = useCallback(() => {
     const unsub = onSnapshot(subDocRef, (snap) => {
       if (snap.exists()) {
         const data = snap.data() as { selected_option: number };
-        setSelectedAnswer(data.selected_option);
+        setSelectedAnswer(canonicalToDisplayOption(currentQuestion.id, data.selected_option));
         setHasAnswered(true);
         setAnswerSynced(true);
         confirmedQuestionIds.current.add(currentQuestion.id);
@@ -911,7 +962,8 @@ const tryAutoAdvance = useCallback(() => {
   // 'auto_flag' marks the participant as 'flagged' at 2 for Commander review
   // instead of hard-blocking, so the Commander sees it in the blocked list.
   const onMalpractice = useCallback(async () => {
-    if (isTeacher || !user || participant.status === 'blocked' || participant.status === 'flagged' || quiz.status !== 'live') return;
+    if (isTeacher || !user || !participant || participant.status === 'blocked' || participant.status === 'flagged' || quiz.status !== 'live') return;
+    questionFocusLossRef.current += 1;
     const now = Date.now();
     if (now - lastViolationRef.current < 2000) return;
     lastViolationRef.current = now;
@@ -940,6 +992,36 @@ const tryAutoAdvance = useCallback(() => {
 
   usePageFocusChange(onMalpractice, quiz.status === 'live' && !isTeacher);
 
+  // Reset per-question behavioral telemetry counters whenever the active question changes.
+  useEffect(() => {
+    questionShownAtRef.current = Date.now();
+    keystrokeDeltasRef.current = [];
+    lastInteractionAtRef.current = null;
+    questionFocusLossRef.current = 0;
+  }, [currentQuestion?.id]);
+
+  // Capture non-intrusive cadence deltas (ms between key/pointer inputs) for anomaly telemetry.
+  useEffect(() => {
+    if (isTeacher || quiz.status !== 'live' || !currentQuestion?.id) return;
+    const recordInput = () => {
+      const now = Date.now();
+      const prev = lastInteractionAtRef.current;
+      if (prev !== null) {
+        const delta = now - prev;
+        if (delta >= 0 && delta <= 60_000 && keystrokeDeltasRef.current.length < 30) {
+          keystrokeDeltasRef.current.push(delta);
+        }
+      }
+      lastInteractionAtRef.current = now;
+    };
+    window.addEventListener('keydown', recordInput, { passive: true });
+    window.addEventListener('pointerdown', recordInput, { passive: true });
+    return () => {
+      window.removeEventListener('keydown', recordInput);
+      window.removeEventListener('pointerdown', recordInput);
+    };
+  }, [isTeacher, quiz.status, currentQuestion?.id]);
+
   useEffect(() => {
     if (quiz.status !== 'live' || isTeacher) return;
     const onFullscreen = () => {
@@ -961,8 +1043,22 @@ const tryAutoAdvance = useCallback(() => {
       const now = Date.now() + offsetRef.current;
       return now >= deadline;
     })();
-    if (!qId || hasAnswered || isTeacher || !user || isExpired || quiz.status !== 'live' || participant.status === 'blocked' || participant.status === 'flagged' || isAdvancing) return;
+    if (!qId || hasAnswered || isTeacher || !user || !participant || isExpired || quiz.status !== 'live' || participant.status === 'blocked' || participant.status === 'flagged' || isAdvancing) return;
     if (confirmedQuestionIds.current.has(qId)) return;
+    const canonicalOption = displayToCanonicalOption(qId, idx);
+    const pendingKey = `quorena_pending_submit_${quiz.id}_${user.id}`;
+    const telemetryVector = {
+      keystrokeDeltasMs: [...keystrokeDeltasRef.current],
+      focusLostCount: questionFocusLossRef.current,
+      elapsedMs: Math.max(0, Date.now() - questionShownAtRef.current),
+      readingMinMs: Math.max(
+        2500,
+        Math.min(12000, Math.round(((currentQuestion?.text?.length ?? 40) / 25) * 1000))
+      ),
+    };
+    if (scoreAnomaly(telemetryVector) >= 0.4) {
+      battleService.reportAnomalyTelemetry(quiz.id, qId, telemetryVector);
+    }
     setHasAnswered(true);
     setSelectedAnswer(idx);
     setAnswerSynced(false);
@@ -971,21 +1067,17 @@ const tryAutoAdvance = useCallback(() => {
         quiz_id: quiz.id,
         question_id: qId,
         user_id: user.id,
-        selected_option: idx
+        selected_option: canonicalOption,
       });
-      // NOTE (R2-24): key-cadence anomaly scoring lives in pure
-      // `src/lib/anomaly.ts` (client-safe). It is intentionally NOT wired into
-      // this submit path: the only server log helper (`security-log.ts`)
-      // top-level imports `firebase-admin` (net/fs/http2), which Vercel's
-      // client bundler cannot resolve. Server-side evaluation
-      // (`battle-server evaluate*` clock-skew/timeout violations) remains the
-      // authoritative telemetry path; client wiring waits for a
-      // gladiator-callable log endpoint that does not exist yet.
+      try { localStorage.removeItem(pendingKey); } catch {}
       setAnswerSynced(true);
       confirmedQuestionIds.current.add(qId);
       if (independent) {
+        evalPendingQidRef.current = qId;
         try {
           await battleService.evaluateSelf(quiz.id, qId);
+          evaluatedQidsRef.current.add(qId);
+          if (evalPendingQidRef.current === qId) evalPendingQidRef.current = null;
         } catch (e) {
           if (!(e instanceof Error && e.message.includes('not live'))) {
             toast({ variant: 'destructive', title: 'Sync Issue', description: 'Answer saved. Retrying evaluation...' });
@@ -994,27 +1086,83 @@ const tryAutoAdvance = useCallback(() => {
       }
     } catch (e) {
       if (e instanceof Error && e.message.includes('permission')) {
+        try { localStorage.removeItem(pendingKey); } catch {}
         setAnswerSynced(true);
         confirmedQuestionIds.current.add(qId);
       } else {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          try {
+            localStorage.setItem(pendingKey, JSON.stringify({ qId, canonicalOption, savedAt: Date.now() }));
+          } catch {}
+        }
         setHasAnswered(false);
         setSelectedAnswer(null);
-        toast({ variant: 'destructive', title: 'Error', description: 'Failed to submit answer. Please try again.' });
+        toast({
+          variant: 'destructive',
+          title: typeof navigator !== 'undefined' && !navigator.onLine ? 'Offline — Answer Queued' : 'Error',
+          description: typeof navigator !== 'undefined' && !navigator.onLine
+            ? 'You appear offline. Your choice is queued and will retry automatically when back online.'
+            : 'Failed to submit answer. Please try again.',
+        });
       }
     }
   };
 
   useEffect(() => {
-    if (independent && !isTeacher && currentQuestion && quiz.status === 'live' && participant.status === 'playing') {
-      if (hasAnswered || timeLeft > 0) return;
+    if (isTeacher || !user) return;
+    const pendingKey = `quorena_pending_submit_${quiz.id}_${user.id}`;
+    const flushPending = async () => {
+      let raw: string | null = null;
+      try { raw = localStorage.getItem(pendingKey); } catch {}
+      if (!raw) return;
+      try {
+        const queued = JSON.parse(raw) as { qId?: string; canonicalOption?: number };
+        if (!queued.qId || typeof queued.canonicalOption !== 'number') {
+          localStorage.removeItem(pendingKey);
+          return;
+        }
+        if (currentQuestion?.id !== queued.qId || quiz.status !== 'live') return;
+        await submissionService.submitAnswer({
+          quiz_id: quiz.id,
+          question_id: queued.qId,
+          user_id: user.id,
+          selected_option: queued.canonicalOption,
+        });
+        localStorage.removeItem(pendingKey);
+        confirmedQuestionIds.current.add(queued.qId);
+        setSelectedAnswer(canonicalToDisplayOption(queued.qId, queued.canonicalOption));
+        setHasAnswered(true);
+        setAnswerSynced(true);
+        if (independent) {
+          evalPendingQidRef.current = queued.qId;
+          await battleService.evaluateSelf(quiz.id, queued.qId);
+          evaluatedQidsRef.current.add(queued.qId);
+          if (evalPendingQidRef.current === queued.qId) evalPendingQidRef.current = null;
+        }
+      } catch {}
+    };
+    window.addEventListener('online', flushPending);
+    return () => window.removeEventListener('online', flushPending);
+  }, [isTeacher, user, quiz.id, quiz.status, currentQuestion?.id, independent, canonicalToDisplayOption]);
+
+  useEffect(() => {
+    if (independent && !isTeacher && currentQuestion && quiz.status === 'live' && participant?.status === 'playing') {
       const qid = currentQuestion.id;
+      const needsEvalRetry = evalPendingQidRef.current === qid && !evaluatedQidsRef.current.has(qid);
+      const needsTimeoutEval = !hasAnswered && timeLeft === 0 && !evaluatedQidsRef.current.has(qid);
+      if (!needsEvalRetry && !needsTimeoutEval) return;
       const lastAttempt = timeUpAttemptsRef.current[qid] ?? 0;
-      if (Date.now() - lastAttempt < 8000) return;
+      if (Date.now() - lastAttempt < 4000) return;
       timeUpAttemptsRef.current[qid] = Date.now();
       const t = setTimeout(() => {
-        battleService.evaluateSelf(quiz.id, qid).catch(() => {
-          toast({ variant: 'destructive', title: 'Sync Issue', description: 'Failed to evaluate your answer. The arena will retry.' });
-        });
+        battleService.evaluateSelf(quiz.id, qid)
+          .then(() => {
+            evaluatedQidsRef.current.add(qid);
+            if (evalPendingQidRef.current === qid) evalPendingQidRef.current = null;
+          })
+          .catch(() => {
+            toast({ variant: 'destructive', title: 'Sync Issue', description: 'Failed to evaluate your answer. The arena will retry.' });
+          });
       }, 1200);
       return () => clearTimeout(t);
     }
@@ -1023,7 +1171,7 @@ const tryAutoAdvance = useCallback(() => {
     // pending end-timeout on every quiz-doc write, so auto-advance could
     // never fire. `toast` is a stable module function, safe to track.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [independent, isTeacher, currentQuestion?.id, quiz.status, participant.status, hasAnswered, timeLeft, quiz.id, toast]);
+  }, [independent, isTeacher, currentQuestion?.id, quiz.status, participant?.status, hasAnswered, timeLeft, quiz.id, toast]);
 
   useEffect(() => {
     if (!independent && quiz.status === 'live' && timeLeft === 0 && currentQuestion && !isTeacher) {
@@ -1075,6 +1223,7 @@ const tryAutoAdvance = useCallback(() => {
     try {
       await battleService.endBattle(quiz.id);
       toast({ title: 'Battle Ended', description: 'The battle has been finalized.' });
+      setShowEndConfirm(false);
     } catch (e) {
       console.error('[handleEndBattle] Failed to end:', e);
       toast({ variant: 'destructive', title: 'Error', description: 'Failed to end battle. Please try again.' });
@@ -1119,7 +1268,6 @@ const tryAutoAdvance = useCallback(() => {
     if (!isTeacher || operationLock.current || isSkipping) return;
     operationLock.current = true;
     setIsSkipping(true);
-    setShowSkipConfirm(false);
     try {
       // Reconcile first: score any submissions that landed before the skip so
       // they aren't orphaned — only genuine non-submitters take the penalty.
@@ -1127,6 +1275,7 @@ const tryAutoAdvance = useCallback(() => {
         await battleService.evaluateQuestion(quiz.id, currentQuestion.id);
       }
       const res = await battleService.skipQuestion(quiz.id);
+      setShowSkipConfirm(false);
       toast({ title: 'Question Skipped', description: res?.ended ? 'That was the final question. Battle complete.' : 'Everyone moved safely to the next question.' });
     } catch (e) {
       console.error('[handleSkip] Failed:', e);
@@ -1164,7 +1313,7 @@ const tryAutoAdvance = useCallback(() => {
   const studentCount = participants.filter(p => p.user_id !== quiz.created_by && (presence == null || presence[p.user_id] != null)).length;
   const showCommanderOffline = !isTeacher && !commanderOnline && (quiz.status === 'live' || quiz.status === 'paused');
   const finishedCount = participants.filter(p => p.user_id !== quiz.created_by && p.status === 'finished').length;
-  const isGladiatorFinished = !isTeacher && independent && participant.status === 'finished';
+  const isGladiatorFinished = !isTeacher && independent && participant?.status === 'finished';
 
   return (
     <div className="flex flex-col items-center justify-center min-h-screen px-3 md:p-4 bg-background overflow-x-hidden animate-in safe-top safe-bottom">
@@ -1199,7 +1348,7 @@ const tryAutoAdvance = useCallback(() => {
         </DialogPrimitive.Portal>
       </DialogPrimitive.Root>
 
-      <DialogPrimitive.Root open={showViolationWarning}>
+      <DialogPrimitive.Root open={showViolationWarning} onOpenChange={(open) => { if (!open) setShowViolationWarning(false); }}>
         <DialogPrimitive.Portal>
           <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-background/60 backdrop-blur-sm" />
           <DialogPrimitive.Content aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 focus:outline-none">
@@ -1226,7 +1375,7 @@ const tryAutoAdvance = useCallback(() => {
         </DialogPrimitive.Portal>
       </DialogPrimitive.Root>
 
-      {participant.status === 'blocked' && !isTeacher && (
+      {participant?.status === 'blocked' && !isTeacher && (
         <DialogPrimitive.Root open>
           <DialogPrimitive.Portal>
             <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-background/70 backdrop-blur-sm" />
@@ -1271,7 +1420,7 @@ const tryAutoAdvance = useCallback(() => {
         >
           <EyeOff className="w-4 h-4 text-muted-foreground shrink-0" aria-hidden="true" />
           <div className="text-sm">
-            <span className="font-medium">Spectator mode — answers hidden during battle</span>
+            <span className="font-medium">Blind battle — answers hidden until podium</span>
             <p className="text-xs text-muted-foreground">
               {isTeacher
                 ? 'Gladiators will not see correct/incorrect feedback until the final podium (never_during_battle).'
@@ -1313,11 +1462,11 @@ const tryAutoAdvance = useCallback(() => {
         </div>
       )}
 
-      {!isTeacher && !isGladiatorFinished && participant.status !== 'blocked' && !hold && (
+      {!isTeacher && !isGladiatorFinished && participant?.status !== 'blocked' && !hold && (
         <CountdownTimer idle={!currentQuestion} timeLeft={timeLeft} />
       )}
 
-      {!isGladiatorFinished && participant.status !== 'blocked' && (
+      {!isGladiatorFinished && participant?.status !== 'blocked' && (
       <Card className="w-full max-w-4xl card-hover shadow-elevation-small">
         <CardHeader className={cn(
           "text-center pt-10 pb-4 md:pb-6 px-5 md:px-10 transition-opacity duration-300",
@@ -1343,10 +1492,16 @@ const tryAutoAdvance = useCallback(() => {
             </div>
           ) : displayQuestion ? (
             <>
-              <div className="flex items-center justify-center gap-3 mb-3">
+              <div className="flex flex-wrap items-center justify-center gap-3 mb-3">
                 <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                   Question {shownUserIndex + 1} / {quiz.question_count ?? 0}
                 </span>
+                {adaptiveCat && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2.5 py-0.5 text-[10px] font-semibold text-primary">
+                    <Sparkles className="w-3 h-3" aria-hidden="true" />
+                    Adaptive CAT{typeof participant?.cat_theta === 'number' ? ` · θ ${participant.cat_theta >= 0 ? '+' : ''}${participant.cat_theta.toFixed(2)}` : ''}
+                  </span>
+                )}
                 <div className="flex gap-1" aria-hidden="true">
                   {Array.from({ length: quiz.question_count ?? 0 }).map((_, i) => (
                     <div
@@ -1386,7 +1541,7 @@ const tryAutoAdvance = useCallback(() => {
               <button
                 key={i}
                 onClick={() => handleAnswerSubmit(i)}
-                disabled={displayAnswered || isTeacher || timeLeft === 0 || quiz.status !== 'live' || participant.status === 'blocked'}
+                disabled={displayAnswered || isTeacher || timeLeft === 0 || quiz.status !== 'live' || participant?.status === 'blocked'}
                 aria-pressed={isSelected}
                 className={cn(
                   "group relative flex flex-col gap-2 p-3 md:p-5 rounded-[14px] border-2 text-left transition-all duration-300 ease-out min-h-14 md:min-h-[5.5rem] touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
@@ -1566,7 +1721,10 @@ const tryAutoAdvance = useCallback(() => {
 
       {/* show_live_leaderboard governance: gladiators don't see standings during the battle when false; Commander always sees it; visible at podium (finished) */}
       {(isTeacher || governance.showLiveLeaderboard || quiz.status === 'finished') && (
-        <LiveLeaderboard participants={participants} teacherId={quiz.created_by} currentUserId={user?.id || ''} presence={presence} />
+        <>
+          <LiveLeaderboard participants={participants} teacherId={quiz.created_by} currentUserId={user?.id || ''} presence={presence} isTeacher={isTeacher} />
+          <SquadStandings participants={participants} teacherId={quiz.created_by} currentUserId={user?.id || ''} squads={squads} presence={presence} className="max-w-4xl mt-4" />
+        </>
       )}
 
       <AlertDialog open={showEndConfirm} onOpenChange={(o) => { if (!o && !isEnding) setShowEndConfirm(false); }}>
@@ -1579,9 +1737,13 @@ const tryAutoAdvance = useCallback(() => {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel onClick={() => setShowEndConfirm(false)} disabled={isEnding}>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={() => { setShowEndConfirm(false); handleEndBattle(); }} disabled={isEnding} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">
+            <AlertDialogAction
+              onClick={(e) => { e.preventDefault(); void handleEndBattle(); }}
+              disabled={isEnding}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
               {isEnding ? <Loader2 className="animate-spin mr-2 h-4 w-4" /> : null}
-              End Battle
+              {isEnding ? 'Ending...' : 'End Battle'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -1597,9 +1759,9 @@ const tryAutoAdvance = useCallback(() => {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={isSkipping}>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleSkip} disabled={isSkipping}>
+            <AlertDialogAction onClick={(e) => { e.preventDefault(); void handleSkip(); }} disabled={isSkipping}>
               {isSkipping ? <Loader2 className="animate-spin mr-2 h-4 w-4" /> : null}
-              Skip Question
+              {isSkipping ? 'Skipping...' : 'Skip Question'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

@@ -3,8 +3,15 @@ import type { DocumentData } from 'firebase-admin/firestore';
 import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getAdminDb } from '@/lib/firebase-admin';
-import { COLLECTIONS, QUIZ_LIVE } from '@/lib/constants';
-import { evaluateQuestionForAll, finishBattle, isCreator, getMs, battleErrorResponse } from '@/lib/battle-server';
+import { COLLECTIONS, QUIZ_LIVE, PS_BLOCKED, BATTLE_MODE_INDEPENDENT } from '@/lib/constants';
+import {
+  evaluateQuestionForAll,
+  finishBattle,
+  isCreator,
+  getMsOrNull,
+  battleErrorResponse,
+  sweepStaleLiveArena,
+} from '@/lib/battle-server';
 
 export const runtime = 'nodejs';
 
@@ -20,29 +27,52 @@ export async function POST(req: NextRequest) {
     if (!quizId) return NextResponse.json({ error: 'Missing quizId' }, { status: 400 });
 
     const db = getAdminDb();
-    const quizSnap = await db.collection(COLLECTIONS.QUIZZES).doc(quizId).get();
+    const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
+    const quizSnap = await quizRef.get();
     if (!quizSnap.exists) throw new Error('Arena not found');
     const quiz = quizSnap.data() as DocumentData;
 
-    // Gladiator auto-end: only valid on the final question with an expired
-    // timer, and only while the battle is live (not paused).
+    if (await sweepStaleLiveArena(quizId, quiz)) {
+      return NextResponse.json(
+        { error: 'This battle was abandoned because it was inactive for too long.' },
+        { status: 409 }
+      );
+    }
+
     if (auth.role === 'gladiator' && !isCreator(quiz, auth.uid)) {
+      const partSnap = await quizRef.collection(COLLECTIONS.PARTICIPANTS).doc(auth.uid).get();
+      if (!partSnap.exists) {
+        throw new Error('You are not a member of this arena');
+      }
+      if (partSnap.data()?.status === PS_BLOCKED) {
+        throw new Error('You are blocked from this arena');
+      }
+      if (quiz.battle_mode === BATTLE_MODE_INDEPENDENT) {
+        throw new Error('Cannot auto-end independent mode battle directly');
+      }
       if (quiz.status !== QUIZ_LIVE) {
         throw new Error(`Battle cannot end in state: ${quiz.status}`);
       }
+
       const index = quiz.current_question_index ?? 0;
       const questionCount = quiz.question_count ?? 0;
       if (index < questionCount - 1) {
         throw new Error('Battle can only end after the final question');
       }
-      const startedAt = getMs(quiz.question_start_at);
-      const questionsSnap = await db
-        .collection(COLLECTIONS.QUIZZES).doc(quizId)
+
+      const startedAt = getMsOrNull(quiz.question_start_at);
+      if (startedAt === null) {
+        throw new Error('Question timer has not started yet');
+      }
+      const questionsSnap = await quizRef
         .collection(COLLECTIONS.QUESTIONS)
         .orderBy('sort_index')
         .get();
       const question = questionsSnap.docs[index];
-      const timerMs = (question?.data()?.timer || 30) * 1000;
+      if (!question) {
+        throw new Error('Question not found');
+      }
+      const timerMs = (question.data()?.timer || 30) * 1000;
       if (Date.now() - startedAt < timerMs) {
         throw new Error('Question timer has not expired yet');
       }

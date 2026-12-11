@@ -286,7 +286,9 @@ export const quizService = {
     title?: string;
     archived?: boolean;
     battle_mode?: 'synchronized' | 'independent';
-    start_config?: { require_all_ready?: boolean };
+    start_config?: { require_all_ready?: boolean; adaptive_cat?: boolean; squads_enabled?: boolean };
+    questions_updated_at?: number;
+    questions_updated_by?: string;
     scoring_config?: {
       score_max?: number;
       score_min?: number;
@@ -301,6 +303,8 @@ export const quizService = {
     if (data.archived !== undefined) updateData.archived = data.archived;
     if (data.battle_mode !== undefined) updateData.battle_mode = data.battle_mode;
     if (data.start_config !== undefined) updateData.start_config = data.start_config;
+    if (data.questions_updated_at !== undefined) updateData.questions_updated_at = data.questions_updated_at;
+    if (data.questions_updated_by !== undefined) updateData.questions_updated_by = data.questions_updated_by;
     if (Object.keys(updateData).length > 0) {
       await updateDoc(doc(db, COLLECTIONS.QUIZZES, id), updateData);
     }
@@ -322,55 +326,80 @@ export const quizService = {
   async duplicateQuiz(id: string, creatorId: string): Promise<string> {
     const db = getFirestore();
 
-    let newId = generateRoomCode();
-    for (let attempts = 0; attempts < ROOM_CODE_RETRIES; attempts++) {
-      const existing = await getDoc(doc(db, COLLECTIONS.QUIZZES, newId));
-      if (!existing.exists()) break;
-      newId = generateRoomCode();
-    }
-
     const quizSnap = await getDoc(doc(db, COLLECTIONS.QUIZZES, id));
     if (!quizSnap.exists()) throw new Error('Quiz not found');
 
     const quizData = quizSnap.data();
     const now = Date.now();
 
-    const questionsSnap = await getDocs(collection(db, COLLECTIONS.QUIZZES, id, COLLECTIONS.QUESTIONS));
-    const questions = questionsSnap.docs.map(d => ({ id: d.id, ...d.data() } as { id: string; text: string; options: string[]; timer: number; sort_index: number }));
+    const [cfgSnap, questionsSnap, answerKeysSnap] = await Promise.all([
+      getDoc(doc(db, COLLECTIONS.QUIZZES, id, COLLECTIONS.QUIZ_CONFIG, QUIZ_CONFIG_SETTINGS_DOC)),
+      getDocs(collection(db, COLLECTIONS.QUIZZES, id, COLLECTIONS.QUESTIONS)),
+      getDocs(collection(db, COLLECTIONS.QUIZZES, id, COLLECTIONS.ANSWER_KEYS)),
+    ]);
 
-    const answerKeysSnap = await getDocs(collection(db, COLLECTIONS.QUIZZES, id, COLLECTIONS.ANSWER_KEYS));
+    const questions = questionsSnap.docs.map(d => ({
+      id: d.id,
+      ...d.data(),
+    } as { id: string; text: string; options: string[]; timer: number; sort_index: number }));
+
     const answerKeys: Record<string, { correct_option_index: number }> = {};
     answerKeysSnap.docs.forEach(d => { answerKeys[d.id] = d.data() as { correct_option_index: number }; });
+    const cfgData = cfgSnap.exists() ? cfgSnap.data() : null;
 
-    // Wrap the new-ID allocation and batch creation in a transaction to
-    // eliminate the race between the existence check and the write.
     const finalId = await runTransaction(db, async (transaction) => {
-      // Re-check that the new ID is still available inside the transaction
-      const idSnap = await transaction.get(doc(db, COLLECTIONS.QUIZZES, newId));
-      if (idSnap.exists()) {
-        // ID was taken between the pre-check and the transaction;
-        // generate a new one and retry recursively.
-        const altId = generateRoomCode();
-        // Return the altId; the caller will use it directly since the
-        // transaction didn't write anything for the old ID.
-        return altId;
+      let chosenId = '';
+      for (let attempts = 0; attempts < ROOM_CODE_RETRIES; attempts++) {
+        const candidate = generateRoomCode();
+        const idSnap = await transaction.get(doc(db, COLLECTIONS.QUIZZES, candidate));
+        if (!idSnap.exists()) {
+          chosenId = candidate;
+          break;
+        }
+      }
+      if (!chosenId) {
+        throw new Error('Could not allocate a unique room code. Please try again.');
       }
 
-      const quizDocRef = doc(db, COLLECTIONS.QUIZZES, newId);
-      transaction.set(quizDocRef, {
+      const quizDocRef = doc(db, COLLECTIONS.QUIZZES, chosenId);
+      const quizPayload: Record<string, unknown> = {
         title: quizData.title,
         status: QUIZ_WAITING,
         current_question_index: -1,
         question_count: quizData.question_count || questions.length,
         created_by: creatorId,
         created_at: now,
-      });
+        battle_mode: quizData.battle_mode || 'synchronized',
+        participantCount: 0,
+      };
+      if (quizData.allowed_gladiator_domain !== undefined) {
+        quizPayload.allowed_gladiator_domain = quizData.allowed_gladiator_domain;
+      }
+      if (quizData.start_config !== undefined) {
+        quizPayload.start_config = quizData.start_config;
+      }
+      if (quizData.max_participants !== undefined) {
+        quizPayload.max_participants = quizData.max_participants;
+      }
+      transaction.set(quizDocRef, quizPayload);
 
-      // Phase 94: copy the gated internals into the replay's config doc
       transaction.set(
-        doc(db, COLLECTIONS.QUIZZES, newId, COLLECTIONS.QUIZ_CONFIG, QUIZ_CONFIG_SETTINGS_DOC),
+        doc(db, COLLECTIONS.QUIZZES, chosenId, COLLECTIONS.PARTICIPANTS, creatorId),
         {
-          scoring_config: quizData.scoring_config ?? {},
+          user_id: creatorId,
+          score: 0,
+          status: 'playing',
+          violations_count: 0,
+          ready: false,
+          lastSeen: serverTimestamp(),
+        }
+      );
+
+      transaction.set(
+        doc(db, COLLECTIONS.QUIZZES, chosenId, COLLECTIONS.QUIZ_CONFIG, QUIZ_CONFIG_SETTINGS_DOC),
+        {
+          scoring_config: cfgData?.scoring_config ?? quizData.scoring_config ?? {},
+          governance_config: cfgData?.governance_config ?? {},
           skipped_question_ids: [],
           created_by: creatorId,
         }
@@ -378,7 +407,7 @@ export const quizService = {
 
       for (const q of questions) {
         const newQId = uuidv4();
-        const qDocRef = doc(db, COLLECTIONS.QUIZZES, newId, COLLECTIONS.QUESTIONS, newQId);
+        const qDocRef = doc(db, COLLECTIONS.QUIZZES, chosenId, COLLECTIONS.QUESTIONS, newQId);
         transaction.set(qDocRef, {
           text: q.text,
           options: q.options,
@@ -389,7 +418,7 @@ export const quizService = {
 
         const ak = answerKeys[q.id];
         if (ak) {
-          const akDocRef = doc(db, COLLECTIONS.QUIZZES, newId, COLLECTIONS.ANSWER_KEYS, newQId);
+          const akDocRef = doc(db, COLLECTIONS.QUIZZES, chosenId, COLLECTIONS.ANSWER_KEYS, newQId);
           transaction.set(akDocRef, {
             correct_option_index: ak.correct_option_index,
             created_by: creatorId,
@@ -397,7 +426,7 @@ export const quizService = {
         }
       }
 
-      return newId;
+      return chosenId;
     });
 
     return finalId;

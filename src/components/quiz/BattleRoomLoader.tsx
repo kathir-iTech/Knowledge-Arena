@@ -180,7 +180,7 @@ export default function BattleRoomLoader() {
   }, [quizId, user, sessionToken, isRetryingJoin]);
 
   useEffect(() => {
-    if (!quizId) return;
+    if (!quizId || isAuthLoading) return;
     if (!user) {
       sessionStorage.setItem('pendingRoomCode', quizId);
       router.replace(`/?roomCode=${quizId}`);
@@ -262,7 +262,7 @@ export default function BattleRoomLoader() {
       quizSub();
       partSub();
     };
-  }, [quizId, user, retryCount, connectionStatus, sessionToken, router]);
+  }, [quizId, user, isAuthLoading, retryCount, connectionStatus, sessionToken, router]);
 
   // Real-time presence: both Commanders and Gladiators register in RTDB while
   // they are on the battle screen (waiting room and live battle). The node is
@@ -318,7 +318,7 @@ export default function BattleRoomLoader() {
 
   if (quiz.status === QUIZ_WAITING || quiz.status === QUIZ_READY) {
     return (
-      <>
+      <ErrorBoundary>
         <WaitingRoom
           quiz={quiz}
           isTeacher={(user?.role === 'commander' || user?.role === 'executive') && quiz.created_by === user.id}
@@ -326,8 +326,7 @@ export default function BattleRoomLoader() {
           onRetryJoin={handleRetryJoin}
           isRetryingJoin={isRetryingJoin}
         />
-
-      </>
+      </ErrorBoundary>
     );
   }
 
@@ -400,8 +399,8 @@ export default function BattleRoomLoader() {
       <ErrorBoundary variant="livequiz">
         <LiveQuiz
             quiz={quiz}
-            participant={participant as ValidatedParticipant}
-        isTeacher={isTeacher}
+            participant={participant}
+            isTeacher={isTeacher}
             allParticipants={allParticipants}
         />
       </ErrorBoundary>

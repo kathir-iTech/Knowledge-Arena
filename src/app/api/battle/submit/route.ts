@@ -6,11 +6,11 @@ import { getAdminDb } from '@/lib/firebase-admin';
 import { Timestamp } from 'firebase-admin/firestore';
 import {
   COLLECTIONS,
-  QUIZ_LIVE,
   PS_BLOCKED,
   PS_FINISHED,
   BATTLE_MODE_INDEPENDENT,
 } from '@/lib/constants';
+import { canSubmitAnswer } from '@/lib/battle-machine';
 import {
   battleErrorResponse,
   loadQuizDoc,
@@ -28,10 +28,6 @@ export const runtime = 'nodejs';
 
 const MAX_OPTION_INDEX = 3;
 
-// Minimal structural types for the snapshot documents read by this route.
-// Distinct from full QuizDoc/ParticipantDoc schemas: only the fields this
-// security-critical path depends on, so the checks can never be widened by an
-// upstream schema drift.
 interface ParticipantData {
   status?: string;
   session_token?: string;
@@ -94,8 +90,6 @@ export async function POST(req: NextRequest) {
 
     const db = getAdminDb();
 
-    // Arena must be live (and not a zombie). sweepStaleLiveArena returns true
-    // when it abandoned an inactive live arena — hard-stop stale submits.
     const { ref: quizRef, data: quiz } = await loadQuizDoc(quizId);
     if (await sweepStaleLiveArena(quizId, quiz)) {
       return NextResponse.json(
@@ -103,13 +97,11 @@ export async function POST(req: NextRequest) {
         { status: 409 }
       );
     }
-    if (quiz.status !== QUIZ_LIVE) {
+    if (!canSubmitAnswer(String(quiz.status ?? ''))) {
       throw new Error('Battle is not live');
     }
 
-    const partRef = db
-      .collection(COLLECTIONS.QUIZZES).doc(quizId)
-      .collection(COLLECTIONS.PARTICIPANTS).doc(auth.uid);
+    const partRef = quizRef.collection(COLLECTIONS.PARTICIPANTS).doc(auth.uid);
     const partSnap = await partRef.get();
     if (!partSnap.exists) {
       throw new Error('You are not a member of this arena');
@@ -122,9 +114,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'You have already finished this battle' }, { status: 409 });
     }
 
-    // --- HMAC verification (audit Phase 1) ---
-    // Signature binds to this participant's battle session token. Any mismatch
-    // is a tamper/replay attempt: logged, rejected, no write.
     const sessionToken = typeof participant.session_token === 'string' ? participant.session_token : '';
     if (!sessionToken) {
       logSecurityViolation(auth.uid, 'missing_submission_key', `quiz=${quizId} question=${questionId}`, {
@@ -146,50 +135,39 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Submission signature verification failed' }, { status: 403 });
     }
 
-    // --- Atomic one-shot submission (audit refinement) ---
-    // A single Admin-SDK transaction makes the ENTIRE acceptance atomic: quiz
-    // still live, participant still active, question still current, AND no
-    // prior submission — then commits the write in the same step. This closes
-    // the read-then-write race that two in-flight requests could exploit
-    // (both seeing "no submission" and both writing, so the later tap silently
-    // overwrites the earlier answer).
-    // Graceful retry semantics: when concurrent requests race on the same
-    // submission doc, Firestore automatically retries the losing transaction;
-    // the retry sees the winner's committed write and returns
-    // alreadySubmitted:true — a harmless no-op the client treats as success,
-    // never a hard error and never an overwrite.
-    //
-    // The pre-transaction reads above (quiz + participant) only feed the HMAC
-    // check and the liveness sweep; authority lives inside this transaction.
-    const subRef = db
-      .collection(COLLECTIONS.QUIZZES).doc(quizId)
-      .collection(COLLECTIONS.QUESTIONS).doc(questionId)
-      .collection(COLLECTIONS.SUBMISSIONS).doc(auth.uid);
+    const qRef = quizRef.collection(COLLECTIONS.QUESTIONS).doc(questionId);
+    const subRef = qRef.collection(COLLECTIONS.SUBMISSIONS).doc(auth.uid);
 
     const outcome = await db.runTransaction(async (t) => {
-      const quizSnap = await t.get(quizRef);
+      const [quizSnap, pSnapTx, qSnap, subSnap] = await Promise.all([
+        t.get(quizRef),
+        t.get(partRef),
+        t.get(qRef),
+        t.get(subRef),
+      ]);
       if (!quizSnap.exists) throw new Error('Arena not found');
       const quizData = (quizSnap.data() ?? {}) as QuizData;
-      if (quizData.status !== QUIZ_LIVE) throw new Error('Battle is not live');
+      if (!canSubmitAnswer(String(quizData.status ?? ''))) throw new Error('Battle is not live');
 
-      const partSnap = await t.get(partRef);
-      if (!partSnap.exists) throw new Error('You are not a member of this arena');
-      const partData = (partSnap.data() ?? {}) as ParticipantData;
+      if (!pSnapTx.exists) throw new Error('You are not a member of this arena');
+      const partData = (pSnapTx.data() ?? {}) as ParticipantData;
       if (partData.status === PS_BLOCKED) throw new Error('blocked from this arena');
       if (partData.status === PS_FINISHED) {
         return { code: 'finished' as const, alreadySubmitted: false };
       }
 
-      const subSnap = await t.get(subRef);
       if (subSnap.exists) {
         return { code: 'ok' as const, alreadySubmitted: true };
       }
 
-      // Current-question binding verified INSIDE the transaction so an engine
-      // advance that lands between request and commit cannot accept a late
-      // answer for a question that just closed. Mirrors the rules'
-      // isCurrentQuestion semantics per-participant (shuffled order in
-      // independent mode) or sort_index vs current_question_index (synced).
+      if (!qSnap.exists) {
+        return { code: 'wrong-question' as const, alreadySubmitted: false };
+      }
+      const qData = qSnap.data();
+      if (qData?.closed === true || qData?.scored === true) {
+        return { code: 'wrong-question' as const, alreadySubmitted: false };
+      }
+
       const order = Array.isArray(partData.question_order)
         ? (partData.question_order as string[])
         : null;
@@ -200,19 +178,11 @@ export async function POST(req: NextRequest) {
       if (order && order.length > 0) {
         isCurrent = partIndex >= 0 && partIndex < order.length && order[partIndex] === questionId;
       } else {
-        const qSnap = await t.get(
-          db
-            .collection(COLLECTIONS.QUIZZES).doc(quizId)
-            .collection(COLLECTIONS.QUESTIONS).doc(questionId)
-        );
-        const sortIndex = qSnap.exists ? qSnap.data()?.sort_index : undefined;
+        const sortIndex = qData?.sort_index;
         const quizIndex = typeof quizData.current_question_index === 'number'
           ? quizData.current_question_index
           : 0;
         const mode = quizData.battle_mode || BATTLE_MODE_INDEPENDENT;
-        // Synchronized arenas bind by sort_index == current_question_index.
-        // Independent arenas without a per-participant order fall back to the
-        // same sort_index binding as a conservative default.
         isCurrent =
           typeof sortIndex === 'number' &&
           sortIndex === quizIndex &&
@@ -224,9 +194,8 @@ export async function POST(req: NextRequest) {
 
       t.set(subRef, {
         question_id: questionId,
+        user_id: auth.uid,
         selected_option: selectedOption,
-        // Server time is the canonical submittedAt (the old rules forced
-        // submittedAt == request.time; the Admin write guarantees the same).
         submittedAt: Timestamp.now(),
         clientTime: Math.floor(clientTime),
       });
@@ -243,7 +212,6 @@ export async function POST(req: NextRequest) {
       });
       return NextResponse.json({ error: 'That is not the current question' }, { status: 409 });
     }
-    // outcome.code === 'ok' — single response, idempotent on retry.
     return NextResponse.json({ ok: true, alreadySubmitted: outcome.alreadySubmitted });
   } catch (err: unknown) {
     return battleErrorResponse(err);

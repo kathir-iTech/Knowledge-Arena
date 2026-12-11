@@ -10,6 +10,8 @@ export interface QuestionDoc {
 
 export interface StartConfig {
   require_all_ready?: boolean;
+  adaptive_cat?: boolean;
+  squads_enabled?: boolean;
 }
 
 export interface ScoringConfig {
@@ -46,6 +48,8 @@ export interface ValidatedQuiz {
   abandoned_at?: number | null;
   skipped_question_ids?: string[];
   owner_transferred_at?: number | null;
+  questions_updated_at?: number | null;
+  questions_updated_by?: string | null;
 }
 
 export interface ValidatedParticipant {
@@ -69,4 +73,10 @@ export interface ValidatedParticipant {
   suspicious_reconnects?: number;
   last_reconnected_at?: number | null;
   finished_at?: number | null;
+  squad_id?: string | null;
+  squad_name?: string | null;
+  cat_theta?: number | null;
+  adaptive_correct_count?: number;
+  anomaly_score?: number;
+  anomaly_flags_count?: number;
 }

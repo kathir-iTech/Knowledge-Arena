@@ -3,7 +3,8 @@ import type { DocumentData } from 'firebase-admin/firestore';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getAdminDb } from '@/lib/firebase-admin';
-import { COLLECTIONS, QUIZ_STARTING, QUIZ_WAITING, QUIZ_READY } from '@/lib/constants';
+import { COLLECTIONS, QUIZ_STARTING, PS_BLOCKED } from '@/lib/constants';
+import { assertQuizTransition } from '@/lib/battle-machine';
 import { writeBattleLog, isCreator, battleErrorResponse } from '@/lib/battle-server';
 
 export const runtime = 'nodejs';
@@ -28,10 +29,35 @@ export async function POST(req: NextRequest) {
       if (!isCreator(quiz, auth.uid)) {
         throw new Error('Only the Commander can start this arena');
       }
-      if (quiz.status !== QUIZ_WAITING && quiz.status !== QUIZ_READY) {
-        throw new Error(`Cannot start a battle in state: ${quiz.status}`);
+
+      const currentStatus = String(quiz.status ?? '');
+      if (currentStatus === QUIZ_STARTING) return;
+      assertQuizTransition(currentStatus, QUIZ_STARTING);
+
+      const qSnap = await tx.get(quizRef.collection(COLLECTIONS.QUESTIONS));
+      if (qSnap.empty) {
+        throw new Error('Cannot start an arena with no questions');
       }
-      tx.update(quizRef, { status: QUIZ_STARTING, started_at: Date.now() });
+
+      if (quiz.start_config?.require_all_ready === true) {
+        const partsSnap = await tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS));
+        const gladiators = partsSnap.docs.filter(
+          d => d.id !== quiz.created_by && d.data()?.status !== PS_BLOCKED
+        );
+        if (gladiators.length === 0) {
+          throw new Error('Cannot start: waiting for at least one gladiator to join');
+        }
+        const unready = gladiators.some(d => d.data()?.ready !== true);
+        if (unready) {
+          throw new Error('All gladiators must be ready before starting');
+        }
+      }
+
+      tx.update(quizRef, {
+        status: QUIZ_STARTING,
+        started_at: Date.now(),
+        commander_absent_since: null,
+      });
     });
 
     await writeBattleLog({ quizId, event: 'battle_started', actor: auth.uid, actorRole: 'commander' });

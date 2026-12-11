@@ -3,7 +3,8 @@ import type { DocumentData } from 'firebase-admin/firestore';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getAdminDb } from '@/lib/firebase-admin';
-import { COLLECTIONS, PS_BLOCKED } from '@/lib/constants';
+import { COLLECTIONS, PS_BLOCKED, ROLE_COMMANDER } from '@/lib/constants';
+import { isBattleTerminal } from '@/lib/battle-machine';
 import { writeBattleLog, isCreator, battleErrorResponse } from '@/lib/battle-server';
 import { notificationService } from '@/services/notification.service';
 
@@ -31,25 +32,30 @@ export async function POST(req: NextRequest) {
     if (!isCreator(quiz, auth.uid)) {
       throw new Error('Only the Commander can transfer ownership');
     }
+    if (isBattleTerminal(String(quiz.status ?? ''))) {
+      throw new Error(`Cannot transfer ownership in state: ${quiz.status}`);
+    }
     if (quiz.created_by === newOwnerId) {
-      throw new Error('This gladiator already owns this arena');
+      throw new Error('This commander already owns this arena');
     }
 
     const targetUserRef = db.collection(COLLECTIONS.USERS).doc(newOwnerId);
     const targetUserSnap = await targetUserRef.get();
     if (!targetUserSnap.exists) {
-      throw new Error('Target gladiator is not a registered user');
+      throw new Error('Target commander is not a registered user');
+    }
+    const targetUserData = targetUserSnap.data() ?? {};
+    if (targetUserData.disabled === true || targetUserData.deleted === true) {
+      throw new Error('Target commander account is disabled');
+    }
+    if (targetUserData.role !== ROLE_COMMANDER) {
+      throw new Error('Only a Commander can take ownership of an arena');
     }
 
-    const partRef = db
-      .collection(COLLECTIONS.QUIZZES).doc(quizId)
-      .collection(COLLECTIONS.PARTICIPANTS).doc(newOwnerId);
+    const partRef = quizRef.collection(COLLECTIONS.PARTICIPANTS).doc(newOwnerId);
     const partSnap = await partRef.get();
-    if (!partSnap.exists) {
-      throw new Error('Target gladiator is not a participant in this arena');
-    }
-    if (partSnap.data()?.status === PS_BLOCKED) {
-      throw new Error('Target gladiator is blocked from this arena');
+    if (partSnap.exists && partSnap.data()?.status === PS_BLOCKED) {
+      throw new Error('Target commander is blocked from this arena');
     }
 
     const now = Date.now();

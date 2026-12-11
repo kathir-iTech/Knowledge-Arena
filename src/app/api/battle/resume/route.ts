@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import type { DocumentData } from 'firebase-admin/firestore';
+import { FieldValue, type DocumentData } from 'firebase-admin/firestore';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getAdminDb } from '@/lib/firebase-admin';
-import { COLLECTIONS, QUIZ_LIVE, QUIZ_PAUSED, BATTLE_MODE_INDEPENDENT } from '@/lib/constants';
-import { writeBattleLog, isCreator, getMs, battleErrorResponse } from '@/lib/battle-server';
+import { COLLECTIONS, QUIZ_LIVE, BATTLE_MODE_INDEPENDENT } from '@/lib/constants';
+import { assertQuizTransition } from '@/lib/battle-machine';
+import { writeBattleLog, isCreator, getMs, getMsOrNull, battleErrorResponse, sweepStaleLiveArena } from '@/lib/battle-server';
 
 export const runtime = 'nodejs';
 
@@ -20,52 +21,67 @@ export async function POST(req: NextRequest) {
     if (!quizId) return NextResponse.json({ error: 'Missing quizId' }, { status: 400 });
 
     const db = getAdminDb();
+    const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
+    const preSnap = await quizRef.get();
+    if (!preSnap.exists) throw new Error('Arena not found');
+    if (await sweepStaleLiveArena(quizId, preSnap.data() as DocumentData)) {
+      return NextResponse.json(
+        { error: 'This battle was abandoned because it was inactive for too long.' },
+        { status: 409 }
+      );
+    }
+
     let pausedMs = 0;
     let didResume = false;
     await db.runTransaction(async (tx) => {
-      const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
       const snap = await tx.get(quizRef);
       if (!snap.exists) throw new Error('Arena not found');
       const quiz = snap.data() as DocumentData;
       if (!isCreator(quiz, auth.uid)) {
         throw new Error('Only the Commander can resume this arena');
       }
-      if (quiz.status === QUIZ_LIVE) {
-        // Idempotent self-transition (the state machine allows live->live as a
-        // no-op). This is the losing side of a concurrent resume — a battle that
-        // is already live was already resumed by the winning call, so succeed
-        // silently instead of 409-ing. Never re-shift timers against a live
-        // battle, or the question clock runs ahead of where the winner left it.
+      const status = String(quiz.status ?? '');
+      if (status === QUIZ_LIVE) {
         return;
       }
-      if (quiz.status !== QUIZ_PAUSED) {
-        throw new Error(`Cannot resume a battle in state: ${quiz.status}`);
-      }
-      didResume = true;
+      assertQuizTransition(status, QUIZ_LIVE);
+
       const now = Date.now();
-      pausedMs = Math.max(0, now - getMs(quiz.paused_at));
+      const pausedAtMs = getMsOrNull(quiz.paused_at);
+      pausedMs = pausedAtMs !== null ? Math.max(0, now - pausedAtMs) : 0;
+
+      // Firestore requires ALL transaction reads BEFORE ANY writes.
+      const pendingPartUpdates: Array<{ ref: FirebaseFirestore.DocumentReference; data: DocumentData }> = [];
+      if (quiz.battle_mode === BATTLE_MODE_INDEPENDENT) {
+        const partsSnap = await tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS));
+        for (const pSnap of partsSnap.docs) {
+          const pData = pSnap.data() as DocumentData;
+          if (pData?.question_start_at) {
+            pendingPartUpdates.push({
+              ref: pSnap.ref,
+              data: {
+                question_start_at: getMs(pData.question_start_at) + pausedMs,
+                question_paused_ms: FieldValue.increment(pausedMs),
+              },
+            });
+          }
+        }
+      }
+
+      didResume = true;
       const update: DocumentData = {
         status: QUIZ_LIVE,
         paused_at: null,
         paused_ms: (quiz.paused_ms || 0) + pausedMs,
+        question_paused_ms: FieldValue.increment(pausedMs),
+        commander_absent_since: null,
       };
       if (quiz.question_start_at) {
         update.question_start_at = getMs(quiz.question_start_at) + pausedMs;
       }
       tx.update(quizRef, update);
-
-      if (quiz.battle_mode === BATTLE_MODE_INDEPENDENT) {
-        const partsSnap = await getAdminDb()
-          .collection(COLLECTIONS.QUIZZES).doc(quizId)
-          .collection(COLLECTIONS.PARTICIPANTS)
-          .get();
-        for (const p of partsSnap.docs) {
-          const pSnap = await tx.get(p.ref);
-          const pData = pSnap.data() as DocumentData;
-          if (pData?.question_start_at) {
-            tx.update(p.ref, { question_start_at: getMs(pData.question_start_at) + pausedMs });
-          }
-        }
+      for (const pu of pendingPartUpdates) {
+        tx.update(pu.ref, pu.data);
       }
     });
 

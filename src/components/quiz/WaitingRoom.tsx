@@ -7,7 +7,9 @@ import QRCode from 'react-qr-code';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Button } from '@/components/ui/button';
-import { ShieldCheck, Copy, Users, Clock, Loader2, CheckCircle2, Hand, DoorOpen, DoorClosed, Radio } from 'lucide-react';
+import { ShieldCheck, Copy, Users, Clock, Loader2, CheckCircle2, Hand, DoorOpen, DoorClosed, Radio, Shield, Sparkles, Plus, Trash2, Shuffle } from 'lucide-react';
+import { Input } from '@/components/ui/input';
+import { type SquadDefinition } from '@/lib/squads';
 import { useToast } from '@/hooks/use-toast';
 import { Skeleton } from '../ui/skeleton';
 import { ValidatedQuiz, ValidatedParticipant } from '@/lib/schemas';
@@ -50,7 +52,24 @@ export default function WaitingRoom({ quiz, isTeacher, joinError, onRetryJoin, i
   const [isReadyToggling, setIsReadyToggling] = useState(false);
   const [requireAllReady, setRequireAllReady] = useState(quiz.start_config?.require_all_ready ?? false);
   const [independentMode, setIndependentMode] = useState(quiz.battle_mode === 'independent');
+  const [adaptiveCat, setAdaptiveCat] = useState(quiz.start_config?.adaptive_cat ?? false);
+  const [squadsEnabled, setSquadsEnabled] = useState(quiz.start_config?.squads_enabled ?? false);
+  const [squads, setSquads] = useState<SquadDefinition[]>([]);
+  const [newSquadName, setNewSquadName] = useState('');
+  const [isUpdatingSquad, setIsUpdatingSquad] = useState(false);
   const [isUpdatingConfig, setIsUpdatingConfig] = useState(false);
+
+  useEffect(() => {
+    setRequireAllReady(quiz.start_config?.require_all_ready ?? false);
+    setAdaptiveCat(quiz.start_config?.adaptive_cat ?? false);
+    setSquadsEnabled(quiz.start_config?.squads_enabled ?? false);
+    setIndependentMode(quiz.battle_mode === 'independent');
+  }, [quiz.start_config?.require_all_ready, quiz.start_config?.adaptive_cat, quiz.start_config?.squads_enabled, quiz.battle_mode]);
+
+  useEffect(() => {
+    const unsub = participantService.subscribeToSquads(quiz.id, setSquads, () => {});
+    return () => unsub();
+  }, [quiz.id]);
   const joinedLoggedRef = useRef(false);
   const { firestore } = useFirebase();
   // Phase 6 (additive): late-join governance badge + RTDB freshness chips.
@@ -159,7 +178,10 @@ export default function WaitingRoom({ quiz, isTeacher, joinError, onRetryJoin, i
     window.addEventListener('online', handleOnline);
     window.addEventListener('pageshow', handlePageShow);
 
-    const unsubQuiz = quizService.subscribeToQuiz(quiz.id, () => {}, () => {
+    const unsubQuiz = quizService.subscribeToQuiz(quiz.id, () => {
+      if (!mountedRef.current) return;
+      setIsReconnecting(false);
+    }, () => {
       if (!mountedRef.current) return;
       setIsReconnecting(true);
     });
@@ -284,7 +306,13 @@ export default function WaitingRoom({ quiz, isTeacher, joinError, onRetryJoin, i
     const prev = requireAllReady;
     setRequireAllReady(next);
     try {
-      await quizService.updateQuiz(quiz.id, { start_config: { require_all_ready: next } });
+      await quizService.updateQuiz(quiz.id, {
+        start_config: {
+          require_all_ready: next,
+          adaptive_cat: adaptiveCat,
+          squads_enabled: squadsEnabled,
+        },
+      });
     } catch {
       setRequireAllReady(prev);
       toast({ variant: 'destructive', title: 'Error', description: 'Failed to update battle configuration.' });
@@ -293,16 +321,143 @@ export default function WaitingRoom({ quiz, isTeacher, joinError, onRetryJoin, i
     }
   };
 
+  const handleAdaptiveCatChange = async (next: boolean) => {
+    if (!isTeacher || isUpdatingConfig) return;
+    setIsUpdatingConfig(true);
+    const prevAdaptive = adaptiveCat;
+    const prevMode = independentMode;
+    setAdaptiveCat(next);
+    if (next && !independentMode) setIndependentMode(true);
+    try {
+      await quizService.updateQuiz(quiz.id, {
+        ...(next && !prevMode ? { battle_mode: 'independent' } : {}),
+        start_config: {
+          require_all_ready: requireAllReady,
+          adaptive_cat: next,
+          squads_enabled: squadsEnabled,
+        },
+      });
+      toast({
+        title: next ? 'Adaptive CAT Enabled' : 'Adaptive CAT Disabled',
+        description: next
+          ? 'Questions adapt in real time to each gladiator\u2019s estimated ability.'
+          : 'Independent mode will use shuffled static ordering.',
+      });
+    } catch {
+      setAdaptiveCat(prevAdaptive);
+      setIndependentMode(prevMode);
+      toast({ variant: 'destructive', title: 'Error', description: 'Failed to update Adaptive CAT setting.' });
+    } finally {
+      setIsUpdatingConfig(false);
+    }
+  };
+
+  const handleSquadsEnabledChange = async (next: boolean) => {
+    if (!isTeacher || isUpdatingConfig) return;
+    setIsUpdatingConfig(true);
+    const prev = squadsEnabled;
+    setSquadsEnabled(next);
+    try {
+      await quizService.updateQuiz(quiz.id, {
+        start_config: {
+          require_all_ready: requireAllReady,
+          adaptive_cat: adaptiveCat,
+          squads_enabled: next,
+        },
+      });
+      if (next && squads.length === 0) {
+        await Promise.all([
+          participantService.createSquad(quiz.id, 'alpha', 'Squad Alpha'),
+          participantService.createSquad(quiz.id, 'beta', 'Squad Beta'),
+        ]);
+      }
+    } catch {
+      setSquadsEnabled(prev);
+      toast({ variant: 'destructive', title: 'Error', description: 'Failed to update Squad mode.' });
+    } finally {
+      setIsUpdatingConfig(false);
+    }
+  };
+
+  const handleCreateSquad = async () => {
+    if (!isTeacher || isUpdatingSquad) return;
+    const trimmed = newSquadName.trim();
+    if (!trimmed) return;
+    const slug = trimmed.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 24) || `squad-${Date.now()}`;
+    const finalId = squads.some(s => s.id === slug) ? `${slug}-${squads.length + 1}` : slug;
+    setIsUpdatingSquad(true);
+    try {
+      await participantService.createSquad(quiz.id, finalId, trimmed.slice(0, 32));
+      setNewSquadName('');
+    } catch {
+      toast({ variant: 'destructive', title: 'Error', description: 'Could not create squad.' });
+    } finally {
+      setIsUpdatingSquad(false);
+    }
+  };
+
+  const handleDeleteSquad = async (squadId: string) => {
+    if (!isTeacher || isUpdatingSquad) return;
+    setIsUpdatingSquad(true);
+    try {
+      await participantService.deleteSquad(quiz.id, squadId);
+      const affected = studentParticipants.filter(p => p.squad_id === squadId);
+      await Promise.all(affected.map(p => participantService.setSquad(quiz.id, p.user_id, null, null)));
+    } catch {
+      toast({ variant: 'destructive', title: 'Error', description: 'Could not remove squad.' });
+    } finally {
+      setIsUpdatingSquad(false);
+    }
+  };
+
+  const handleAutoAssignSquads = async () => {
+    if (!isTeacher || isUpdatingSquad || squads.length === 0 || studentParticipants.length === 0) return;
+    setIsUpdatingSquad(true);
+    try {
+      await Promise.all(
+        studentParticipants.map((p, idx) => {
+          const sq = squads[idx % squads.length];
+          return participantService.setSquad(quiz.id, p.user_id, sq.id, sq.name);
+        })
+      );
+      toast({ title: 'Squads Balanced', description: `Assigned ${studentParticipants.length} gladiators across ${squads.length} squads.` });
+    } catch {
+      toast({ variant: 'destructive', title: 'Error', description: 'Could not assign squads.' });
+    } finally {
+      setIsUpdatingSquad(false);
+    }
+  };
+
+  const handleSelectOwnSquad = async (sq: SquadDefinition | null) => {
+    if (isTeacher || !user || isUpdatingSquad) return;
+    setIsUpdatingSquad(true);
+    try {
+      await participantService.setSquad(quiz.id, user.id, sq?.id ?? null, sq?.name ?? null);
+    } catch {
+      toast({ variant: 'destructive', title: 'Error', description: 'Could not switch squad.' });
+    } finally {
+      setIsUpdatingSquad(false);
+    }
+  };
+
   const handleModeChange = async (next: boolean) => {
     if (!isTeacher || isUpdatingConfig) return;
     setIsUpdatingConfig(true);
     const prev = independentMode;
+    const prevAdaptive = adaptiveCat;
     setIndependentMode(next);
+    if (!next && adaptiveCat) setAdaptiveCat(false);
     try {
-      await quizService.updateQuiz(quiz.id, { battle_mode: next ? 'independent' : 'synchronized' });
+      await quizService.updateQuiz(quiz.id, {
+        battle_mode: next ? 'independent' : 'synchronized',
+        ...(!next && prevAdaptive
+          ? { start_config: { require_all_ready: requireAllReady, adaptive_cat: false, squads_enabled: squadsEnabled } }
+          : {}),
+      });
       toast({ title: 'Mode Updated', description: next ? 'Independent mode: each gladiator progresses at their own pace.' : 'Synchronized mode: everyone shares the same question flow.' });
     } catch {
       setIndependentMode(prev);
+      setAdaptiveCat(prevAdaptive);
       toast({ variant: 'destructive', title: 'Error', description: 'Failed to update battle mode.' });
     } finally {
       setIsUpdatingConfig(false);
@@ -331,14 +486,27 @@ export default function WaitingRoom({ quiz, isTeacher, joinError, onRetryJoin, i
     }
   };
 
-  const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text)
-      .then(() => {
-        toast({ title: 'Copied!', description: `${text} copied to your clipboard.` });
-      })
-      .catch(() => {
-        toast({ variant: 'destructive', title: "Couldn't Copy", description: 'Copy failed — try copying the code manually.' });
-      });
+  const copyToClipboard = (text: string, label = text) => {
+    const onSuccess = () => toast({ title: 'Copied!', description: `${label} copied to your clipboard.` });
+    const onFail = () => toast({ variant: 'destructive', title: "Couldn't Copy", description: 'Copy failed — try copying manually.' });
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(onSuccess).catch(onFail);
+      return;
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (ok) onSuccess();
+      else onFail();
+    } catch {
+      onFail();
+    }
   };
 
   const handleStartQuiz = async () => {
@@ -503,6 +671,11 @@ export default function WaitingRoom({ quiz, isTeacher, joinError, onRetryJoin, i
                         )}
                       </div>
                       <span className="text-xs font-medium max-w-20 truncate">{p.name || p.user_id.slice(0, 8)}</span>
+                      {p.squad_name && (
+                        <Badge variant="outline" className="text-[9px] px-1.5 py-0 h-4 border-primary/30 text-primary max-w-24 truncate">
+                          {p.squad_name}
+                        </Badge>
+                      )}
                       <span className={cn("text-[10px] font-semibold", p.ready ? "text-success" : "text-muted-foreground")}>
                         {p.ready ? 'READY' : 'NOT READY'}
                       </span>
@@ -510,7 +683,7 @@ export default function WaitingRoom({ quiz, isTeacher, joinError, onRetryJoin, i
                         <Button
                           variant="destructive"
                           size="sm"
-                          className="touch-target h-7 px-2 text-[10px] md:opacity-0 md:group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300"
+                          className="touch-target h-7 px-2 text-[10px] [@media(hover:hover)]:md:opacity-0 [@media(hover:hover)]:md:group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-300"
                           onClick={() => setKickingId(p.user_id)}
                         >
                           Kick
@@ -609,6 +782,128 @@ export default function WaitingRoom({ quiz, isTeacher, joinError, onRetryJoin, i
                   )} />
                 </button>
               </div>
+              <div className="flex items-center justify-between gap-4 rounded-[12px] border border-border/50 p-3.5">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-primary" aria-hidden="true" />
+                    Adaptive Difficulty (CAT)
+                  </p>
+                  <p className="text-xs text-muted-foreground">Selects each next question from difficulty/2PL information matching the gladiator&apos;s live score. Requires Independent mode.</p>
+                </div>
+                <button
+                  role="switch"
+                  aria-checked={adaptiveCat}
+                  aria-label="Enable adaptive computer adaptive testing mode"
+                  disabled={isUpdatingConfig}
+                  onClick={() => handleAdaptiveCatChange(!adaptiveCat)}
+                  className={cn(
+                    "relative shrink-0 w-11 h-6 rounded-full transition-colors duration-300 disabled:opacity-50 p-2.5 -m-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
+                    adaptiveCat ? "bg-primary" : "bg-muted-foreground/30"
+                  )}
+                >
+                  <span className={cn(
+                    "absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-background shadow-elevation-small transition-transform duration-300 pointer-events-none",
+                    adaptiveCat && "translate-x-5"
+                  )} />
+                </button>
+              </div>
+              <div className="space-y-3 rounded-[12px] border border-border/50 p-3.5">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium flex items-center gap-1.5">
+                      <Shield className="w-3.5 h-3.5 text-primary" aria-hidden="true" />
+                      Squad Standings Mode
+                    </p>
+                    <p className="text-xs text-muted-foreground">Group gladiators into squads before start (+10% active member bonus). Locked once the battle starts.</p>
+                  </div>
+                  <button
+                    role="switch"
+                    aria-checked={squadsEnabled}
+                    aria-label="Enable squad battles"
+                    disabled={isUpdatingConfig}
+                    onClick={() => handleSquadsEnabledChange(!squadsEnabled)}
+                    className={cn(
+                      "relative shrink-0 w-11 h-6 rounded-full transition-colors duration-300 disabled:opacity-50 p-2.5 -m-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
+                      squadsEnabled ? "bg-primary" : "bg-muted-foreground/30"
+                    )}
+                  >
+                    <span className={cn(
+                      "absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-background shadow-elevation-small transition-transform duration-300 pointer-events-none",
+                      squadsEnabled && "translate-x-5"
+                    )} />
+                  </button>
+                </div>
+                {squadsEnabled && (
+                  <div className="space-y-2.5 border-t border-border/40 pt-3">
+                    <div className="flex flex-wrap gap-2">
+                      {squads.map(sq => (
+                        <Badge key={sq.id} variant="secondary" className="gap-1.5 py-1 pl-2.5 pr-1">
+                          <span>{sq.name}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSquad(sq.id)}
+                            disabled={isUpdatingSquad}
+                            aria-label={`Remove ${sq.name}`}
+                            className="rounded-full p-0.5 hover:bg-destructive/15 hover:text-destructive"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </Badge>
+                      ))}
+                    </div>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <Input
+                        value={newSquadName}
+                        onChange={(e) => setNewSquadName(e.target.value)}
+                        placeholder="Add squad name (e.g. Squad Gamma)"
+                        className="h-9 text-xs"
+                        maxLength={32}
+                      />
+                      <Button type="button" size="sm" variant="outline" onClick={handleCreateSquad} disabled={isUpdatingSquad || !newSquadName.trim()}>
+                        <Plus className="w-3.5 h-3.5 mr-1" /> Add
+                      </Button>
+                      <Button type="button" size="sm" variant="outline" onClick={handleAutoAssignSquads} disabled={isUpdatingSquad || squads.length === 0 || studentParticipants.length === 0}>
+                        <Shuffle className="w-3.5 h-3.5 mr-1" /> Balance
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </CardContent>
+          </Card>
+        )}
+
+        {!isTeacher && squadsEnabled && squads.length > 0 && (
+          <Card className="shadow-elevation-small">
+            <CardHeader className="pb-2">
+              <CardTitle className="text-sm font-semibold flex items-center gap-2">
+                <Shield className="w-4 h-4 text-primary" aria-hidden="true" />
+                Select Your Squad
+              </CardTitle>
+              <CardDescription className="text-xs">Choose a squad before the Commander starts the battle. Squads lock when live.</CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-wrap gap-2">
+              {(() => {
+                const selfPart = participants.find(p => p.user_id === user?.id);
+                const mySquadId = selfPart?.squad_id ?? null;
+                return squads.map(sq => {
+                  const selected = mySquadId === sq.id;
+                  const count = studentParticipants.filter(p => p.squad_id === sq.id).length;
+                  return (
+                    <Button
+                      key={sq.id}
+                      type="button"
+                      size="sm"
+                      variant={selected ? 'default' : 'outline'}
+                      disabled={isUpdatingSquad}
+                      onClick={() => handleSelectOwnSquad(selected ? null : sq)}
+                      className="text-xs"
+                    >
+                      {sq.name} ({count})
+                    </Button>
+                  );
+                });
+              })()}
             </CardContent>
           </Card>
         )}

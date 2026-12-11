@@ -1,5 +1,5 @@
 import { getAdminDb } from '@/lib/firebase-admin';
-import { Timestamp, FieldValue, type DocumentData, type DocumentReference, type DocumentSnapshot } from 'firebase-admin/firestore';
+import { Timestamp, FieldValue, type DocumentData, type DocumentReference } from 'firebase-admin/firestore';
 import { NextResponse } from 'next/server';
 import {
   COLLECTIONS,
@@ -21,11 +21,13 @@ import {
 import { logSecurityViolation } from '@/lib/security-log';
 import { notificationService } from '@/services/notification.service';
 import {
+  assertQuizTransition,
   normalizeScoringConfig,
   computeCorrectScore,
   computeStreakBonus,
   type ScoringConfig,
 } from '@/lib/battle-machine';
+import { estimateAbility, selectNextQuestion, type CatItem } from '@/lib/cat-engine';
 
 export type BattleLogEvent =
   | 'battle_started'
@@ -48,13 +50,18 @@ export type BattleLogEvent =
 
 export type BattleRole = 'commander' | 'gladiator' | 'executive';
 
-export function getMs(value: unknown): number {
-  if (typeof value === 'number') return value;
+export function getMsOrNull(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (value instanceof Timestamp) return value.toMillis();
   if (value && typeof (value as { toMillis?: () => number }).toMillis === 'function') {
-    return (value as { toMillis: () => number }).toMillis();
+    const ms = (value as { toMillis: () => number }).toMillis();
+    return Number.isFinite(ms) ? ms : null;
   }
-  return Date.now();
+  return null;
+}
+
+export function getMs(value: unknown): number {
+  return getMsOrNull(value) ?? Date.now();
 }
 
 export async function loadQuizDoc(quizId: string) {
@@ -69,18 +76,42 @@ export function isCreator(quiz: DocumentData, uid: string): boolean {
   return !!quiz.created_by && quiz.created_by === uid;
 }
 
-// Phase 94: arena internals (scoring_config, skipped_question_ids) live in the
-// gated quizzes/{quizId}/config/settings document, never on the parent quiz
-// doc. These helpers centralize the location for every server-side read.
+export function toCatBank(
+  qDocs: ReadonlyArray<{ id: string; data: () => DocumentData | undefined }>
+): CatItem[] {
+  return qDocs.map((qDoc) => {
+    const d = qDoc.data() ?? {};
+    const stats = d.questionStats as {
+      submittedCount?: number;
+      correctCount?: number;
+      irtDifficulty?: number;
+      irtDiscrimination?: number;
+    } | undefined;
+    const submittedCount =
+      typeof stats?.submittedCount === 'number' && Number.isFinite(stats.submittedCount)
+        ? stats.submittedCount
+        : 0;
+    const correctCount =
+      typeof stats?.correctCount === 'number' && Number.isFinite(stats.correctCount)
+        ? stats.correctCount
+        : 0;
+    const pValue = submittedCount > 0 ? correctCount / submittedCount : 0.5;
+    return {
+      questionId: qDoc.id,
+      a: typeof stats?.irtDiscrimination === 'number' ? stats.irtDiscrimination : null,
+      b: typeof stats?.irtDifficulty === 'number' ? stats.irtDifficulty : null,
+      pValue,
+      submittedCount,
+    };
+  });
+}
+
 export function quizConfigRef(quizId: string) {
   return getAdminDb()
     .collection(COLLECTIONS.QUIZZES).doc(quizId)
     .collection(COLLECTIONS.QUIZ_CONFIG).doc(QUIZ_CONFIG_SETTINGS_DOC);
 }
 
-// Returns the raw scoring_config map from the config doc, falling back to a
-// legacy value still sitting on the parent quiz doc (pre-Phase 94 data) when
-// no config document exists yet.
 export function scoringConfigFrom(doc: DocumentData | undefined, legacyQuiz?: DocumentData): DocumentData | null | undefined {
   if (doc && typeof doc.scoring_config !== 'undefined' && doc.scoring_config !== null) {
     return doc.scoring_config;
@@ -122,13 +153,11 @@ export function governanceConfigFrom(doc: DocumentData | undefined): DocumentDat
   return null;
 }
 
-// Maps domain errors thrown by battle logic to proper HTTP status codes.
-// Unknown errors return a generic 500 without leaking internals.
 const DOMAIN_ERROR_STATUS: Array<[RegExp, number]> = [
   [/Arena not found|Question not found|Answer key not found|Participant not found/, 404],
   [/Only the Commander can|You are not a member of this arena|not a participant in this arena|blocked from this arena/, 403],
-  [/not a registered user/, 400],
-  [/already owns this arena|Cannot (activate|start|pause|resume|skip|advance|archive|end|transfer)|Invalid battle state transition|Battle is not live|Battle can only end|Question timer has not expired|Battle has not finished/, 409],
+  [/not a registered user|Cannot .+ in independent mode|not your current question|All gladiators must be ready|no questions|has not expired/i, 400],
+  [/already owns this arena|Cannot (activate|start|pause|resume|skip|advance|archive|end|transfer)|Invalid battle state transition|Battle is not live|Battle can only end|Question timer has not expired|Battle has not finished|grace window/i, 409],
 ];
 
 export function battleErrorResponse(err: unknown): NextResponse {
@@ -145,12 +174,11 @@ export function battleErrorResponse(err: unknown): NextResponse {
 export function normalizeSkipConfig(
   scoringConfig?: DocumentData | null
 ): { skip_penalty: number } {
-  const raw = scoringConfig as { skip_penalty?: number } | null | undefined;
-  return { skip_penalty: Math.max(0, raw?.skip_penalty ?? 0) };
-}
-
-export function isBattleState(status: string, allowed: readonly string[]): boolean {
-  return allowed.includes(status);
+  const raw = scoringConfig as { skip_penalty?: unknown } | null | undefined;
+  const val = typeof raw?.skip_penalty === 'number' && Number.isFinite(raw.skip_penalty)
+    ? Math.max(0, raw.skip_penalty)
+    : 0;
+  return { skip_penalty: val };
 }
 
 export async function writeBattleLog(entry: {
@@ -188,17 +216,25 @@ function submissionRef(quizId: string, questionId: string, userId: string) {
     .collection(COLLECTIONS.SUBMISSIONS).doc(userId);
 }
 
-// Write-time denormalized per-question analytics (Phase 68). The analytics
-// dashboard previously re-scanned every question's submissions subcollection
-// client-side for every finished quiz; instead, the server collapses each
-// question's submissions into an aggregated `questionStats` field on the
-// question doc at evaluation/finish time. The dashboard now reads a single
-// field per question instead of one document per submission.
-//
-// Privacy note: aggregated counts live on the question doc (rules forbid adding
-// a dedicated subcollection outside scope), so arena participants can read the
-// aggregate of a question they have already answered. Scores and correctness of
-// individual participants are never included.
+/**
+ * Computes effective start and elapsed timing accounting for any accumulated
+ * `questionPausedMs` added when `resume` shifts `question_start_at` forward.
+ */
+function resolveSubmissionTiming(
+  rawSubmittedAt: number,
+  questionStartAt: number,
+  questionPausedMs: number,
+  timeLimitMs: number
+): { elapsed: number; lateBy: number; clockSkewed: boolean } {
+  const originalStartAt = questionStartAt - Math.max(0, questionPausedMs);
+  const clockSkewed = rawSubmittedAt < originalStartAt - SUBMIT_CLOCK_SKEW_TOLERANCE_MS;
+  const effectiveStart = rawSubmittedAt < questionStartAt ? originalStartAt : questionStartAt;
+  const clampedSubmitted = Math.max(rawSubmittedAt, effectiveStart);
+  const elapsed = clampedSubmitted - effectiveStart;
+  const lateBy = clampedSubmitted - (effectiveStart + timeLimitMs);
+  return { elapsed, lateBy, clockSkewed };
+}
+
 export async function writeQuestionStats(quizId: string, questionId: string): Promise<void> {
   const db = getAdminDb();
   try {
@@ -255,6 +291,139 @@ export async function writeQuestionStats(quizId: string, questionId: string): Pr
   }
 }
 
+export async function awardBattleAchievements(quizId: string): Promise<void> {
+  try {
+    const db = getAdminDb();
+    const quizSnap = await db.collection(COLLECTIONS.QUIZZES).doc(quizId).get();
+    if (!quizSnap.exists) return;
+    const quizData = quizSnap.data() as DocumentData;
+    const creatorId = typeof quizData.created_by === 'string' ? quizData.created_by : undefined;
+    const questionCount = typeof quizData.question_count === 'number' ? quizData.question_count : 0;
+
+    const [partsSnap, qSnap] = await Promise.all([
+      db.collection(COLLECTIONS.QUIZZES).doc(quizId).collection(COLLECTIONS.PARTICIPANTS).get(),
+      db.collection(COLLECTIONS.QUIZZES).doc(quizId).collection(COLLECTIONS.QUESTIONS).get(),
+    ]);
+
+    const gladiators = partsSnap.docs
+      .map(d => ({ id: d.id, data: d.data() as DocumentData }))
+      .filter(p => p.id !== creatorId && p.data.status !== PS_BLOCKED);
+    if (gladiators.length === 0) return;
+
+    gladiators.sort((a, b) => (Number(b.data.score) || 0) - (Number(a.data.score) || 0));
+    const topScore = Number(gladiators[0]?.data.score) || 0;
+    const now = Date.now();
+
+    // Check aggregate correct submissions across questions for high-accuracy badge
+    const totalCorrectByUid: Record<string, number> = {};
+    for (const qDoc of qSnap.docs) {
+      const qs = qDoc.data()?.questionStats as { correctOptionIndex?: number | null } | undefined;
+      if (typeof qs?.correctOptionIndex !== 'number') continue;
+      const subs = await qDoc.ref.collection(COLLECTIONS.SUBMISSIONS).get();
+      for (const s of subs.docs) {
+        if (s.data()?.selected_option === qs.correctOptionIndex) {
+          totalCorrectByUid[s.id] = (totalCorrectByUid[s.id] || 0) + 1;
+        }
+      }
+    }
+
+    const batch = db.batch();
+    let ops = 0;
+
+    for (let i = 0; i < gladiators.length; i++) {
+      const g = gladiators[i];
+      const score = Number(g.data.score) || 0;
+      const bestStreak = Number(g.data.best_streak) || 0;
+      const correctCount = totalCorrectByUid[g.id] || 0;
+      const earned: Array<{ id: string; title: string; description: string; icon: string }> = [
+        {
+          id: 'first_blood',
+          title: 'Arena Contender',
+          description: 'Completed a live Quorena battle.',
+          icon: 'swords',
+        },
+      ];
+
+      if (i === 0 && score > 0 && gladiators.length >= 2) {
+        earned.push({
+          id: 'arena_champion',
+          title: 'Arena Champion',
+          description: `Placed #1 with ${topScore} pts.`,
+          icon: 'crown',
+        });
+      }
+      if (bestStreak >= 3) {
+        earned.push({
+          id: 'streak_master',
+          title: 'Streak Master',
+          description: 'Hit a 3+ correct answer streak in one battle.',
+          icon: 'flame',
+        });
+      }
+      if (questionCount >= 3 && correctCount === questionCount) {
+        earned.push({
+          id: 'sharpshooter',
+          title: 'Sharpshooter',
+          description: 'Answered 100% of arena questions accurately.',
+          icon: 'target',
+        });
+      }
+      if (score >= Math.max(1500, questionCount * 750)) {
+        earned.push({
+          id: 'speed_demon',
+          title: 'Speed Demon',
+          description: 'Achieved elite time-decay scoring velocity.',
+          icon: 'zap',
+        });
+      }
+
+      for (const badge of earned) {
+        const ref = db
+          .collection(COLLECTIONS.USERS).doc(g.id)
+          .collection(COLLECTIONS.ACHIEVEMENTS).doc(badge.id);
+        batch.set(
+          ref,
+          {
+            id: badge.id,
+            title: badge.title,
+            description: badge.description,
+            icon: badge.icon,
+            quizId,
+            unlockedAt: now,
+          },
+          { merge: true }
+        );
+        ops++;
+        if (ops >= 400) break;
+      }
+      if (ops >= 400) break;
+    }
+
+    if (ops > 0) {
+      await batch.commit();
+    }
+  } catch (err) {
+    console.error('[awardBattleAchievements] failed:', err);
+  }
+}
+
+async function runPostFinishSideEffects(quizId: string): Promise<void> {
+  try {
+    const qSnap = await getAdminDb()
+      .collection(COLLECTIONS.QUIZZES).doc(quizId)
+      .collection(COLLECTIONS.QUESTIONS)
+      .get();
+    await Promise.all(qSnap.docs.map(d => writeQuestionStats(quizId, d.id)));
+  } catch (err) {
+    console.error('[finishBattle] question stats collection failed:', err);
+  }
+
+  await Promise.allSettled([
+    notifyBattleCompleted(quizId),
+    awardBattleAchievements(quizId),
+  ]);
+}
+
 export async function finishBattle(
   quizId: string,
   actor: string,
@@ -267,50 +436,46 @@ export async function finishBattle(
     const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
     const quizSnap = await tx.get(quizRef);
     if (!quizSnap.exists) throw new Error('Arena not found');
-    const status = quizSnap.data()?.status;
+    const quiz = quizSnap.data() as DocumentData;
+    const status = String(quiz.status ?? '');
     if (status === QUIZ_FINISHED || status === QUIZ_ARCHIVED) return;
-    didTransition = true;
 
+    assertQuizTransition(status, QUIZ_FINISHED);
+
+    const partsCol = quizRef.collection(COLLECTIONS.PARTICIPANTS);
+    const partsSnap = await tx.get(partsCol);
     const now = Date.now();
+    const pendingFinishes: Array<{ ref: DocumentReference; data: DocumentData }> = [];
+    for (const pSnap of partsSnap.docs) {
+      const pData = pSnap.data();
+      if (pSnap.id === quiz.created_by || pData?.status === PS_BLOCKED || pData?.status === PS_FINISHED) {
+        continue;
+      }
+      pendingFinishes.push({
+        ref: pSnap.ref,
+        data: { status: PS_FINISHED, finished_at: now },
+      });
+    }
+
+    didTransition = true;
     tx.update(quizRef, {
       status: QUIZ_FINISHED,
       ended_at: now,
       question_start_at: null,
       paused_at: null,
+      question_paused_ms: 0,
+      commander_absent_since: null,
     });
+    for (const pf of pendingFinishes) {
+      tx.update(pf.ref, pf.data);
+    }
   });
   if (!didTransition) return;
+
   await writeBattleLog({ quizId, event: 'battle_finished', actor, actorRole, metadata });
-
-  // Denormalize analytics for every question now that the battle is final —
-  // the analytics dashboard relies on these write-time aggregates.
-  try {
-    const qSnap = await getAdminDb()
-      .collection(COLLECTIONS.QUIZZES).doc(quizId)
-      .collection(COLLECTIONS.QUESTIONS)
-      .get();
-    await Promise.all(qSnap.docs.map(d => writeQuestionStats(quizId, d.id)));
-  } catch (err) {
-    console.error('[finishBattle] question stats collection failed:', err);
-  }
-
-  // Notify participants with their final rank — best-effort, never fails the battle.
-  try {
-    await notifyBattleCompleted(quizId);
-  } catch (err) {
-    console.error('[finishBattle] battle-completed notifications failed:', err);
-  }
+  await runPostFinishSideEffects(quizId);
 }
 
-/**
- * Abandon a live arena as a zombie (Phase 115B).
- *
- * Atomically transitions a still-`live` arena to `abandoned` and records the
- * abandonment time. Only a genuinely `live` arena is touched; if a transaction
- * races with a normal finish (status already finished/archived/abandoned), the
- * transition is a no-op. Unlike `finishBattle`, an abandoned arena does NOT run
- * the win/rank notification fan-out — it was not a proper conclusion.
- */
 export async function abandonBattle(
   quizId: string,
   actor: string,
@@ -323,10 +488,10 @@ export async function abandonBattle(
     const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
     const snap = await tx.get(quizRef);
     if (!snap.exists) return;
-    const status = snap.data()?.status;
-    // Only sweep arenas still mid-flight as `live`. Guard inside the
-    // transaction so a concurrent finish does not get overwritten.
-    if (status !== QUIZ_LIVE) return;
+    const status = String(snap.data()?.status ?? '');
+    if (status !== QUIZ_LIVE && status !== QUIZ_PAUSED) return;
+    assertQuizTransition(status, QUIZ_ABANDONED);
+
     didTransition = true;
     const now = Date.now();
     tx.update(quizRef, {
@@ -334,49 +499,27 @@ export async function abandonBattle(
       abandoned_at: now,
       question_start_at: null,
       paused_at: null,
+      question_paused_ms: 0,
+      commander_absent_since: null,
     });
   });
   if (!didTransition) return;
   await writeBattleLog({ quizId, event: 'battle_abandoned', actor, actorRole, metadata });
 }
 
-/**
- * Lazy zombie sweep (Phase 115B) — the hot-path half of the sweeper.
- *
- * Call right after a battle route reads an arena's data. If the arena is still
- * `live` and its current question started more than `QUIZ_ABANDONED_AFTER_MS`
- * ago (i.e. nobody advanced it in the threshold window), it is considered a
- * zombie and is abandoned. Returns `true` when it abandoned, so the caller can
- * stop processing against a stale arena.
- *
- * `question_start_at` is the natural "last activity" marker for a `live` arena:
- * it is rewritten on every advance/activation and is nulled on finish. A live
- * question that has not been advanced inside the threshold is stuck by
- * definition (normal question timers are seconds, far below the threshold), so
- * treating it as abandoned is safe and conservative.
- *
- * @returns true if the arena was (or already had been) abandoned.
- */
 export async function sweepStaleLiveArena(
   quizId: string,
   quiz: DocumentData
 ): Promise<boolean> {
   if (quiz.status !== QUIZ_LIVE) return false;
-  const lastActivityMs = getMs(quiz.question_start_at);
-  // getMs(null) falls back to Date.now(); refuse to abandon when no reliable
-  // last-activity marker exists (be conservative — never sweep on a guess).
-  if (typeof lastActivityMs !== 'number' || !Number.isFinite(lastActivityMs)) return false;
-  if (lastActivityMs <= 0) return false;
+  const lastActivityMs = getMsOrNull(quiz.question_start_at);
+  if (lastActivityMs === null || lastActivityMs <= 0) return false;
   if (Date.now() - lastActivityMs < QUIZ_ABANDONED_AFTER_MS) return false;
 
   await abandonBattle(quizId, 'system', 'system', { reason: 'stale_live_arena' });
   return true;
 }
 
-/**
- * Fan-out battle-completed notifications to every participant with ranking.
- * Gladiators get rank/score; the Commander gets a summary.
- */
 export async function notifyBattleCompleted(quizId: string): Promise<void> {
   const db = getAdminDb();
   const quizSnap = await db.collection(COLLECTIONS.QUIZZES).doc(quizId).get();
@@ -393,7 +536,6 @@ export async function notifyBattleCompleted(quizId: string): Promise<void> {
     .map(d => ({ id: d.id, data: d.data() as DocumentData }))
     .filter(p => p.id !== creatorId && p.data.status !== PS_BLOCKED);
 
-  // Sort by score descending for ranking.
   gladiators.sort((a, b) => (Number(b.data.score) || 0) - (Number(a.data.score) || 0));
   const total = gladiators.length;
   const now = Date.now();
@@ -434,7 +576,6 @@ export async function notifyBattleCompleted(quizId: string): Promise<void> {
   }
 
   if (pending.length === 0) return;
-  // Fan-out via notificationService.create per participant (chunked for rate control)
   const CHUNK = 20;
   for (let i = 0; i < pending.length; i += CHUNK) {
     const slice = pending.slice(i, i + CHUNK);
@@ -448,119 +589,78 @@ export interface AdvanceOutcome {
   alreadyAdvanced: boolean;
 }
 
-// Shared state-machine advance logic used by both the Commander's
-// "Evaluate & Next" button (/api/battle/advance) and the gladiator-triggered
-// Commander auto-advance (/api/battle/auto-advance). The status guard and the
-// index-precondition guard are kept inside the transaction so concurrent
-// advances are serialized by Firestore: if the quiz's current_question_index no
-// longer matches what the caller observed (someone else already advanced past it),
-// the call no-ops with alreadyAdvanced=true instead of silently advancing again.
 export async function advanceQuestion(quizId: string, expectedFromIndex: number): Promise<AdvanceOutcome> {
   const db = getAdminDb();
   let nextIndex = 0;
   let ended = false;
   let alreadyAdvanced = false;
 
-  // Pre-fetch participants outside the transaction so the transaction does
-  // not need to do a non-transactional collection get() inside it (which
-  // would interleave with writes on the last-question path).
-  let preFetchedParts: Array<{ ref: DocumentReference; id: string }> | null = null;
-
-  const doAdvance = async (): Promise<void> => {
-    await db.runTransaction(async (tx) => {
-      const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
-      const snap = await tx.get(quizRef);
-      if (!snap.exists) throw new Error('Arena not found');
-      const quiz = snap.data() as DocumentData;
-      if (quiz.status !== QUIZ_LIVE && quiz.status !== QUIZ_PAUSED) {
-        throw new Error(`Cannot advance a question in state: ${quiz.status}`);
-      }
-
-      const index = quiz.current_question_index ?? 0;
-      if (index !== expectedFromIndex) {
-        alreadyAdvanced = true;
-        nextIndex = index;
-        ended = false;
-        return;
-      }
-      const questionCount = quiz.question_count ?? 0;
-      const now = Date.now();
-      nextIndex = index + 1;
-      ended = nextIndex >= questionCount;
-
-      // Firestore transactions require ALL reads before ANY writes. On the
-      // last-question path we must finish gladiators — gather those reads
-      // before the quiz update write.
-      const pendingFinishes: Array<{ ref: DocumentReference; data: DocumentData }> = [];
-      if (ended) {
-        // All reads use tx.get so they are part of the transaction's read set.
-        // This ensures the participant finish on last-question path is serialised
-        // correctly vs concurrent advances (Fs transaction: reads before writes).
-        const partsCol = db.collection(COLLECTIONS.QUIZZES).doc(quizId).collection(COLLECTIONS.PARTICIPANTS);
-        const partsSnap = await tx.get(partsCol);
-        preFetchedParts = partsSnap.docs.map(d => ({ ref: d.ref, id: d.id }));
-
-        for (const p of preFetchedParts) {
-          const pSnap: DocumentSnapshot = await tx.get(p.ref);
-          if (!pSnap.exists || p.id === quiz.created_by || pSnap.data()?.status === PS_BLOCKED) continue;
-          pendingFinishes.push({
-            ref: p.ref,
-            data: { status: PS_FINISHED, finished_at: now },
-          });
-        }
-      }
-
-      const quizUpdate: DocumentData = {
-        current_question_index: nextIndex,
-        question_start_at: ended ? null : now,
-      };
-      if (ended) {
-        quizUpdate.status = QUIZ_FINISHED;
-        quizUpdate.ended_at = now;
-        quizUpdate.paused_at = null;
-      }
-      tx.update(quizRef, quizUpdate);
-      for (const pf of pendingFinishes) {
-        tx.update(pf.ref, pf.data);
-      }
-    });
-  };
-
-  try {
-    await doAdvance();
-  } catch (err) {
-    // If the transaction failed because participants weren't pre-fetched
-    // (e.g., index changed between pre-check and tx), re-fetch and retry once.
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('Participants not pre-fetched')) {
-      const partsSnap = await db.collection(COLLECTIONS.QUIZZES).doc(quizId).collection(COLLECTIONS.PARTICIPANTS).get();
-      preFetchedParts = partsSnap.docs.map(d => ({ ref: d.ref, id: d.id }));
-      alreadyAdvanced = false;
-      ended = false;
-      nextIndex = 0;
-      await doAdvance();
-    } else {
-      throw err;
+  await db.runTransaction(async (tx) => {
+    const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
+    const snap = await tx.get(quizRef);
+    if (!snap.exists) throw new Error('Arena not found');
+    const quiz = snap.data() as DocumentData;
+    if (quiz.battle_mode === BATTLE_MODE_INDEPENDENT) {
+      throw new Error('Cannot advance questions in independent mode');
     }
-  }
+    if (quiz.status !== QUIZ_LIVE && quiz.status !== QUIZ_PAUSED) {
+      throw new Error(`Cannot advance a question in state: ${quiz.status}`);
+    }
+
+    const index = quiz.current_question_index ?? 0;
+    if (index !== expectedFromIndex) {
+      alreadyAdvanced = true;
+      nextIndex = index;
+      ended = false;
+      return;
+    }
+
+    const questionCount = quiz.question_count ?? 0;
+    const now = Date.now();
+    nextIndex = index + 1;
+    ended = nextIndex >= questionCount;
+
+    if (ended) {
+      assertQuizTransition(String(quiz.status), QUIZ_FINISHED);
+    }
+
+    const pendingFinishes: Array<{ ref: DocumentReference; data: DocumentData }> = [];
+    if (ended) {
+      const partsCol = quizRef.collection(COLLECTIONS.PARTICIPANTS);
+      const partsSnap = await tx.get(partsCol);
+      for (const pSnap of partsSnap.docs) {
+        if (pSnap.id === quiz.created_by || pSnap.data()?.status === PS_BLOCKED || pSnap.data()?.status === PS_FINISHED) {
+          continue;
+        }
+        pendingFinishes.push({
+          ref: pSnap.ref,
+          data: { status: PS_FINISHED, finished_at: now },
+        });
+      }
+    }
+
+    const quizUpdate: DocumentData = {
+      current_question_index: nextIndex,
+      question_start_at: ended ? null : now,
+      question_paused_ms: 0,
+      commander_absent_since: null,
+    };
+    if (quiz.status === QUIZ_PAUSED && !ended) {
+      quizUpdate.paused_at = now;
+    }
+    if (ended) {
+      quizUpdate.status = QUIZ_FINISHED;
+      quizUpdate.ended_at = now;
+      quizUpdate.paused_at = null;
+    }
+    tx.update(quizRef, quizUpdate);
+    for (const pf of pendingFinishes) {
+      tx.update(pf.ref, pf.data);
+    }
+  });
 
   if (ended) {
-    // The last question may end the battle without a final evaluateQuestion
-    // pass; denormalize analytics now so finished battles always have stats.
-    try {
-      const qSnap = await getAdminDb()
-        .collection(COLLECTIONS.QUIZZES).doc(quizId)
-        .collection(COLLECTIONS.QUESTIONS)
-        .get();
-      await Promise.all(qSnap.docs.map(d => writeQuestionStats(quizId, d.id)));
-    } catch (err) {
-      console.error('[advanceQuestion] question stats collection failed:', err);
-    }
-    try {
-      await notifyBattleCompleted(quizId);
-    } catch (err) {
-      console.error('[advanceQuestion] battle-completed notifications failed:', err);
-    }
+    await runPostFinishSideEffects(quizId);
   }
 
   return { nextIndex, ended, alreadyAdvanced };
@@ -575,30 +675,29 @@ export async function evaluateQuestionForUser(
 
   let quizStatus = '';
   let quizMode = BATTLE_MODE_SYNCHRONIZED;
-  let questionStartAt = 0;
-  let questionTimer = 30;
-  let questionCount = 0;
   let allFinished = false;
+  let alreadyEvaluated = false;
 
   await db.runTransaction(async (tx) => {
     const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
     const quizSnap = await tx.get(quizRef);
     if (!quizSnap.exists) throw new Error('Arena not found');
     const quiz = quizSnap.data() as DocumentData;
-    if (![QUIZ_LIVE, QUIZ_PAUSED].includes(quiz.status)) {
+    if (quiz.status !== QUIZ_LIVE) {
       throw new Error(`Battle is not live (${quiz.status})`);
     }
     quizStatus = quiz.status;
     quizMode = quiz.battle_mode || BATTLE_MODE_SYNCHRONIZED;
-    questionStartAt = getMs(quiz.question_start_at);
-    questionCount = quiz.question_count || 0;
+    const questionStartAt = getMs(quiz.question_start_at);
+    const questionCount = quiz.question_count || 0;
 
     const questionRef = db
       .collection(COLLECTIONS.QUIZZES).doc(quizId)
       .collection(COLLECTIONS.QUESTIONS).doc(questionId);
     const qSnap = await tx.get(questionRef);
     if (!qSnap.exists) throw new Error('Question not found');
-    questionTimer = qSnap.data()?.timer || 30;
+    const questionData = qSnap.data() as DocumentData;
+    const questionTimer = questionData.timer || 30;
 
     const akRef = db
       .collection(COLLECTIONS.QUIZZES).doc(quizId)
@@ -613,7 +712,6 @@ export async function evaluateQuestionForUser(
     const rawConfig = normalizeScoringConfig(
       scoringConfigFrom(cfgSnap.exists ? cfgSnap.data() : undefined, quiz) as ScoringConfig
     );
-    // negative_marking governance: when false, wrong answers must not subtract points
     const config = governance.negative_marking ? rawConfig : { ...rawConfig, wrong_penalty: 0 };
     const timeLimit = questionTimer * 1000;
 
@@ -625,74 +723,96 @@ export async function evaluateQuestionForUser(
       throw new Error('Participant is blocked from this arena');
     }
 
-    const participantStart =
-      typeof participant.question_start_at !== 'undefined' && participant.question_start_at !== null
-        ? getMs(participant.question_start_at)
-        : questionStartAt;
-
     const skipped = Array.isArray(participant.skipped_question_ids)
       ? (participant.skipped_question_ids as string[])
       : [];
-
-    let scoreToAdd = 0;
     const answered = Array.isArray(participant.answered_question_ids)
       ? (participant.answered_question_ids as string[])
       : [];
     const timedOut = Array.isArray(participant.timed_out_question_ids)
       ? (participant.timed_out_question_ids as string[])
       : [];
-    const skippedList = skipped.includes(questionId)
-      ? skipped
-      : [...skipped, questionId];
 
-    // Streak tracking — server-side only (Phase 99)
-    const currentStreak = typeof participant.current_streak === 'number' ? participant.current_streak : 0;
-    const bestStreak = typeof participant.best_streak === 'number' ? participant.best_streak : 0;
-    let newStreak = currentStreak;
-    let isCorrectForStreak = false;
-
-    // Idempotency guard: if this question was already scored, timed out or
-    // skipped for this participant, re-evaluating it must not double-apply
-    // score, penalties or index advancement (e.g. on client retry).
     if (
       answered.includes(questionId) ||
       timedOut.includes(questionId) ||
       skipped.includes(questionId)
     ) {
+      alreadyEvaluated = true;
       return;
     }
 
-    if (!skipped.includes(questionId)) {
-      const subRef = submissionRef(quizId, questionId, targetUserId);
-      const subSnap = await tx.get(subRef);
-      if (subSnap.exists) {
-        const sub = subSnap.data() as DocumentData;
-        const rawSubmittedAt = getMs(sub.submittedAt);
-        const submittedAt = Math.max(rawSubmittedAt, participantStart);
-        const lateBy = submittedAt - (participantStart + timeLimit);
+    const idx = typeof participant.current_question_index === 'number'
+      ? participant.current_question_index
+      : 0;
 
-        if (rawSubmittedAt < participantStart - SUBMIT_CLOCK_SKEW_TOLERANCE_MS) {
-          logSecurityViolation(targetUserId, 'submission_clock_skew', `question=${questionId}`, {
-            quizId,
-            submittedAt: rawSubmittedAt,
-            questionStartAt: participantStart,
-          });
+    // Enforce sequential progression in independent mode: caller can only evaluate
+    // their current question (`question_order[idx]` or `sort_index === idx`).
+    const qOrder = Array.isArray(participant.question_order)
+      ? (participant.question_order as string[])
+      : null;
+    if (qOrder && qOrder.length > 0) {
+      if (qOrder[idx] !== questionId) {
+        throw new Error('That is not your current question');
+      }
+    } else if (typeof questionData.sort_index === 'number' && questionData.sort_index !== idx) {
+      throw new Error('That is not your current question');
+    }
+
+    const participantStart =
+      typeof participant.question_start_at !== 'undefined' && participant.question_start_at !== null
+        ? getMs(participant.question_start_at)
+        : questionStartAt;
+    const partPausedMs =
+      typeof participant.question_paused_ms === 'number' && Number.isFinite(participant.question_paused_ms)
+        ? Math.max(0, participant.question_paused_ms)
+        : 0;
+
+    const subRef = submissionRef(quizId, questionId, targetUserId);
+    const isAdaptiveCat =
+      quizMode === BATTLE_MODE_INDEPENDENT && quiz.start_config?.adaptive_cat === true;
+    const [subSnap, qBankSnap] = await Promise.all([
+      tx.get(subRef),
+      isAdaptiveCat ? tx.get(quizRef.collection(COLLECTIONS.QUESTIONS)) : Promise.resolve(null),
+    ]);
+
+    let scoreToAdd = 0;
+    const currentStreak = typeof participant.current_streak === 'number' ? participant.current_streak : 0;
+    const bestStreak = typeof participant.best_streak === 'number' ? participant.best_streak : 0;
+    let newStreak = currentStreak;
+    let isCorrectForStreak = false;
+    const nextAnswered = [...answered];
+    const nextTimedOut = [...timedOut];
+
+    if (subSnap.exists) {
+      const sub = subSnap.data() as DocumentData;
+      const rawSubmittedAt = getMs(sub.submittedAt);
+      const timing = resolveSubmissionTiming(rawSubmittedAt, participantStart, partPausedMs, timeLimit);
+
+      if (timing.clockSkewed) {
+        logSecurityViolation(targetUserId, 'submission_clock_skew', `question=${questionId}`, {
+          quizId,
+          submittedAt: rawSubmittedAt,
+          questionStartAt: participantStart,
+          questionPausedMs: partPausedMs,
+        });
+      }
+
+      if (timing.lateBy > ANSWER_GRACE_MS) {
+        nextTimedOut.push(questionId);
+        newStreak = 0;
+        if (timing.lateBy > ANSWER_VIOLATION_MARGIN_MS) {
+          logSecurityViolation(
+            targetUserId,
+            'answer_after_timeout',
+            `question=${questionId} lateBy=${timing.lateBy}ms`,
+            { quizId }
+          );
         }
-
-        if (lateBy > ANSWER_GRACE_MS) {
-          timedOut.push(questionId);
-          newStreak = 0;
-          if (lateBy > ANSWER_VIOLATION_MARGIN_MS) {
-            logSecurityViolation(
-              targetUserId,
-              'answer_after_timeout',
-              `question=${questionId} lateBy=${lateBy}ms`,
-              { quizId }
-            );
-          }
-        } else if (sub.selected_option === correctIndex) {
-          const elapsed = submittedAt - participantStart;
-          const baseScore = computeCorrectScore(config, elapsed, timeLimit);
+      } else {
+        nextAnswered.push(questionId);
+        if (sub.selected_option === correctIndex) {
+          const baseScore = computeCorrectScore(config, timing.elapsed, timeLimit);
           newStreak = currentStreak + 1;
           isCorrectForStreak = true;
           const streakBonus = computeStreakBonus(newStreak, config.streak_multiplier);
@@ -701,36 +821,59 @@ export async function evaluateQuestionForUser(
           scoreToAdd = config.wrong_penalty > 0 ? -config.wrong_penalty : 0;
           newStreak = 0;
         }
-      } else {
-        timedOut.push(questionId);
-        newStreak = 0;
       }
     } else {
-      if (config.skip_penalty > 0) {
-        scoreToAdd = -config.skip_penalty;
+      // Timeout path: ensure the question timer actually elapsed before letting
+      // a client force-advance past an unanswered question.
+      const now = Date.now();
+      if (now + 1500 < participantStart + timeLimit) {
+        throw new Error('Question timer has not expired yet');
       }
+      nextTimedOut.push(questionId);
       newStreak = 0;
     }
 
-    const idx = participant.current_question_index ?? 0;
     const nextIdx = idx + 1;
     const finishedNow = nextIdx >= questionCount;
 
     const update: DocumentData = {
       current_question_index: nextIdx,
-      question_start_at: Date.now(),
-      answered_question_ids: answered.includes(questionId) ? answered : [...answered, questionId],
-      timed_out_question_ids: timedOut,
-      skipped_question_ids: skippedList,
+      question_start_at: finishedNow ? null : Date.now(),
+      question_paused_ms: 0,
+      answered_question_ids: nextAnswered,
+      timed_out_question_ids: nextTimedOut,
       current_streak: newStreak,
       best_streak: Math.max(bestStreak, newStreak),
     };
     if (scoreToAdd !== 0) {
       update.score = FieldValue.increment(scoreToAdd);
     }
-    // Record streak bonus metadata for analytics (even when scoreToAdd is 0 but streak changed)
     if (isCorrectForStreak && config.streak_multiplier > 0) {
       update.last_streak_bonus = computeStreakBonus(newStreak, config.streak_multiplier);
+    }
+    if (isAdaptiveCat && qBankSnap && !finishedNow) {
+      const prevAdaptiveCorrect =
+        typeof participant.adaptive_correct_count === 'number' &&
+        Number.isFinite(participant.adaptive_correct_count)
+          ? participant.adaptive_correct_count
+          : 0;
+      const nextAdaptiveCorrect = prevAdaptiveCorrect + (isCorrectForStreak ? 1 : 0);
+      const nextTheta = estimateAbility(nextAdaptiveCorrect, nextIdx);
+      const excluded = new Set<string>([
+        ...(qOrder ?? []),
+        ...nextAnswered,
+        ...nextTimedOut,
+        ...skipped,
+        questionId,
+      ]);
+      const nextCat = selectNextQuestion(nextTheta, excluded, toCatBank(qBankSnap.docs));
+      if (nextCat) {
+        const updatedOrder = Array.isArray(qOrder) ? [...qOrder] : [questionId];
+        updatedOrder[nextIdx] = nextCat.questionId;
+        update.question_order = updatedOrder;
+      }
+      update.cat_theta = nextTheta;
+      update.adaptive_correct_count = nextAdaptiveCorrect;
     }
     if (finishedNow) {
       update.status = PS_FINISHED;
@@ -739,7 +882,9 @@ export async function evaluateQuestionForUser(
     tx.update(partRef, update);
   });
 
-  await writeQuestionStats(quizId, questionId);
+  if (!alreadyEvaluated) {
+    await writeQuestionStats(quizId, questionId);
+  }
 
   if (quizMode === BATTLE_MODE_INDEPENDENT) {
     const [quizSnap2, partsSnap] = await Promise.all([
@@ -750,11 +895,9 @@ export async function evaluateQuestionForUser(
         .get(),
     ]);
     const creatorId = quizSnap2.data()?.created_by;
-    const totalStudents = partsSnap.docs.filter(d => d.id !== creatorId).length;
-    const finishedCount = partsSnap.docs.filter(
-      d => d.data()?.status === PS_FINISHED || d.data()?.status === PS_BLOCKED
-    ).length;
-    allFinished = totalStudents > 0 && finishedCount >= totalStudents;
+    const students = partsSnap.docs.filter(d => d.id !== creatorId && d.data()?.status !== PS_BLOCKED);
+    const finishedCount = students.filter(d => d.data()?.status === PS_FINISHED).length;
+    allFinished = students.length > 0 && finishedCount >= students.length;
   }
 
   return { status: quizStatus, allFinished };
@@ -801,27 +944,25 @@ export async function evaluateQuestionForAll(
   );
   const config = gov2.negative_marking ? rawConfig2 : { ...rawConfig2, wrong_penalty: 0 };
   const questionStartAt = getMs(quiz.question_start_at);
+  const questionPausedMs =
+    typeof quiz.question_paused_ms === 'number' && Number.isFinite(quiz.question_paused_ms)
+      ? Math.max(0, quiz.question_paused_ms)
+      : 0;
   const timeLimit = (questionSnap.data()?.timer || 30) * 1000;
 
-  const partsSnap = await db
-    .collection(COLLECTIONS.QUIZZES).doc(quizId)
-    .collection(COLLECTIONS.PARTICIPANTS)
-    .get();
+  let didScore = false;
 
   await db.runTransaction(async (tx) => {
-    // Re-check the scored flag inside the transaction so two concurrent
-    // evaluations cannot both pass the pre-check and double-score.
     const scoredSnap = await tx.get(questionRef);
     if (scoredSnap.data()?.scored === true) return;
 
-    // All reads must complete before any writes (Firestore transaction
-    // constraint). First pass: gather reads and compute per-participant
-    // outcomes; second pass: apply the writes.
-    // Phase 99: streak tracking — server-side only (not client).
+    const partsSnap = await tx.get(
+      db.collection(COLLECTIONS.QUIZZES).doc(quizId).collection(COLLECTIONS.PARTICIPANTS)
+    );
+
     const plans: Array<{ ref: DocumentReference; scoreToAdd: number; newStreak: number; bestStreak: number }> = [];
-    for (const p of partsSnap.docs) {
-      const pSnap = await tx.get(p.ref);
-      if (!pSnap.exists || pSnap.data()?.status === PS_BLOCKED) continue;
+    for (const pSnap of partsSnap.docs) {
+      if (pSnap.data()?.status === PS_BLOCKED) continue;
       const participant = pSnap.data() as DocumentData;
       const skipped = Array.isArray(participant.skipped_question_ids)
         ? (participant.skipped_question_ids as string[])
@@ -831,53 +972,50 @@ export async function evaluateQuestionForAll(
       const currentStreak = typeof participant.current_streak === 'number' ? participant.current_streak : 0;
       const bestStreak = typeof participant.best_streak === 'number' ? participant.best_streak : 0;
 
-      const subSnap = await tx.get(submissionRef(quizId, questionId, p.id));
+      const subSnap = await tx.get(submissionRef(quizId, questionId, pSnap.id));
       if (!subSnap.exists) continue;
 
       const sub = subSnap.data() as DocumentData;
       const rawSubmittedAt = getMs(sub.submittedAt);
-      const submittedAt = Math.max(rawSubmittedAt, questionStartAt);
-      const lateBy = submittedAt - (questionStartAt + timeLimit);
+      const timing = resolveSubmissionTiming(rawSubmittedAt, questionStartAt, questionPausedMs, timeLimit);
 
-      if (rawSubmittedAt < questionStartAt - SUBMIT_CLOCK_SKEW_TOLERANCE_MS) {
-        logSecurityViolation(p.id, 'submission_clock_skew', `question=${questionId}`, {
+      if (timing.clockSkewed) {
+        logSecurityViolation(pSnap.id, 'submission_clock_skew', `question=${questionId}`, {
           quizId,
           submittedAt: rawSubmittedAt,
           questionStartAt,
+          questionPausedMs,
         });
       }
 
-      if (lateBy > ANSWER_GRACE_MS) {
-        if (lateBy > ANSWER_VIOLATION_MARGIN_MS) {
+      if (timing.lateBy > ANSWER_GRACE_MS) {
+        if (timing.lateBy > ANSWER_VIOLATION_MARGIN_MS) {
           logSecurityViolation(
-            p.id,
+            pSnap.id,
             'answer_after_timeout',
-            `question=${questionId} lateBy=${lateBy}ms`,
+            `question=${questionId} lateBy=${timing.lateBy}ms`,
             { quizId }
           );
         }
-        // Timeout resets streak (server-side)
         if (currentStreak !== 0) {
-          plans.push({ ref: p.ref, scoreToAdd: 0, newStreak: 0, bestStreak });
+          plans.push({ ref: pSnap.ref, scoreToAdd: 0, newStreak: 0, bestStreak });
         }
         continue;
       }
 
-      const elapsed = submittedAt - questionStartAt;
       const isCorrect = sub.selected_option === correctIndex;
       if (!isCorrect) {
         const score = config.wrong_penalty > 0 ? -config.wrong_penalty : 0;
-        // Wrong resets streak
         if (score !== 0 || currentStreak !== 0) {
-          plans.push({ ref: p.ref, scoreToAdd: score, newStreak: 0, bestStreak });
+          plans.push({ ref: pSnap.ref, scoreToAdd: score, newStreak: 0, bestStreak });
         }
         continue;
       }
       const newStreak = currentStreak + 1;
       const streakBonus = computeStreakBonus(newStreak, config.streak_multiplier);
-      const baseScore = computeCorrectScore(config, elapsed, timeLimit);
+      const baseScore = computeCorrectScore(config, timing.elapsed, timeLimit);
       const scoreToAdd = baseScore + streakBonus;
-      plans.push({ ref: p.ref, scoreToAdd, newStreak, bestStreak: Math.max(bestStreak, newStreak) });
+      plans.push({ ref: pSnap.ref, scoreToAdd, newStreak, bestStreak: Math.max(bestStreak, newStreak) });
     }
     for (const plan of plans) {
       const update: DocumentData = {
@@ -890,31 +1028,61 @@ export async function evaluateQuestionForAll(
       tx.update(plan.ref, update);
     }
     tx.update(questionRef, { scored: true });
+    didScore = true;
   });
 
-  await writeQuestionStats(quizId, questionId);
-  await writeBattleLog({ quizId, event: 'question_advanced', actor, actorRole, metadata: { questionId } });
+  if (didScore) {
+    await writeQuestionStats(quizId, questionId);
+    await writeBattleLog({ quizId, event: 'question_advanced', actor, actorRole, metadata: { questionId } });
+  }
 }
 
 export async function endBattleIfAllFinished(quizId: string): Promise<boolean> {
   const db = getAdminDb();
-  const quizSnap = await db.collection(COLLECTIONS.QUIZZES).doc(quizId).get();
-  if (!quizSnap.exists) return false;
-  const quiz = quizSnap.data() as DocumentData;
-  if (quiz.status === QUIZ_FINISHED || quiz.status === QUIZ_ARCHIVED) return true;
-  if (quiz.status !== QUIZ_LIVE && quiz.status !== QUIZ_PAUSED) return false;
+  let alreadyFinished = false;
+  let didTransition = false;
 
-  const creatorId = quiz.created_by;
-  const partsSnap = await db
-    .collection(COLLECTIONS.QUIZZES).doc(quizId)
-    .collection(COLLECTIONS.PARTICIPANTS)
-    .get();
-  const students = partsSnap.docs.filter(d => d.id !== creatorId && d.data()?.status !== PS_BLOCKED);
-  if (students.length === 0) return false;
-  const allDone = students.every(d => d.data()?.status === PS_FINISHED);
-  if (allDone) {
-    await finishBattle(quizId, 'system', 'system', { reason: 'all_gladiators_finished' });
+  await db.runTransaction(async (tx) => {
+    const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
+    const quizSnap = await tx.get(quizRef);
+    if (!quizSnap.exists) return;
+    const quiz = quizSnap.data() as DocumentData;
+    if (quiz.status === QUIZ_FINISHED || quiz.status === QUIZ_ARCHIVED) {
+      alreadyFinished = true;
+      return;
+    }
+    if (quiz.status !== QUIZ_LIVE && quiz.status !== QUIZ_PAUSED) return;
+
+    const partsSnap = await tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS));
+    const creatorId = quiz.created_by;
+    const students = partsSnap.docs.filter(d => d.id !== creatorId && d.data()?.status !== PS_BLOCKED);
+    if (students.length === 0) return;
+    const allDone = students.every(d => d.data()?.status === PS_FINISHED);
+    if (!allDone) return;
+
+    assertQuizTransition(String(quiz.status), QUIZ_FINISHED);
+    const now = Date.now();
+    tx.update(quizRef, {
+      status: QUIZ_FINISHED,
+      ended_at: now,
+      question_start_at: null,
+      paused_at: null,
+      question_paused_ms: 0,
+      commander_absent_since: null,
+    });
+    didTransition = true;
+  });
+
+  if (didTransition) {
+    await writeBattleLog({
+      quizId,
+      event: 'battle_finished',
+      actor: 'system',
+      actorRole: 'system',
+      metadata: { reason: 'all_gladiators_finished' },
+    });
+    await runPostFinishSideEffects(quizId);
     return true;
   }
-  return false;
+  return alreadyFinished;
 }

@@ -3,8 +3,20 @@ import type { DocumentData } from 'firebase-admin/firestore';
 import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getAdminDb } from '@/lib/firebase-admin';
-import { COLLECTIONS, QUIZ_STARTING, QUIZ_LIVE, STARTING_TRANSITION_MS } from '@/lib/constants';
-import { writeBattleLog, getMs, isCreator, battleErrorResponse } from '@/lib/battle-server';
+import {
+  COLLECTIONS,
+  QUIZ_LIVE,
+  PS_BLOCKED,
+  BATTLE_MODE_INDEPENDENT,
+  STARTING_TRANSITION_MS,
+} from '@/lib/constants';
+import {
+  assertQuizTransition,
+  shuffledOrder,
+  buildPerQuestionOptionShuffle,
+} from '@/lib/battle-machine';
+import { selectNextQuestion } from '@/lib/cat-engine';
+import { writeBattleLog, getMsOrNull, isCreator, battleErrorResponse, toCatBank } from '@/lib/battle-server';
 
 export const runtime = 'nodejs';
 
@@ -20,44 +32,94 @@ export async function POST(req: NextRequest) {
     if (!quizId) return NextResponse.json({ error: 'Missing quizId' }, { status: 400 });
 
     const db = getAdminDb();
+    let didActivate = false;
     await db.runTransaction(async (tx) => {
       const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
       const snap = await tx.get(quizRef);
       if (!snap.exists) throw new Error('Arena not found');
       const quiz = snap.data() as DocumentData;
-      // Activation fires from multiple clients when the countdown ends, so any
-      // arena member may trigger it — but the caller must belong to the arena.
+
       if (!isCreator(quiz, auth.uid)) {
         const memberSnap = await tx.get(
-          db.collection(COLLECTIONS.QUIZZES).doc(quizId).collection(COLLECTIONS.PARTICIPANTS).where('user_id', '==', auth.uid).limit(1)
+          quizRef.collection(COLLECTIONS.PARTICIPANTS).doc(auth.uid)
         );
-        if (memberSnap.empty) {
+        if (!memberSnap.exists) {
           throw new Error('You are not a member of this arena');
         }
+        if (memberSnap.data()?.status === PS_BLOCKED) {
+          throw new Error('You are blocked from this arena');
+        }
       }
-      // Multiple clients fire activation when the countdown ends; the first
-      // successful transition wins and the rest see the arena already live.
-      if (quiz.status === QUIZ_LIVE) return;
-      if (quiz.status !== QUIZ_STARTING) {
-        throw new Error(`Cannot activate a battle in state: ${quiz.status}`);
-      }
-      const startedAt = getMs(quiz.started_at);
-      if (Date.now() - startedAt < STARTING_TRANSITION_MS) {
+
+      const currentStatus = String(quiz.status ?? '');
+      if (currentStatus === QUIZ_LIVE) return;
+      assertQuizTransition(currentStatus, QUIZ_LIVE);
+
+      const startedAt = getMsOrNull(quiz.started_at);
+      if (startedAt === null || Date.now() - startedAt < STARTING_TRANSITION_MS) {
         throw new Error('Battle has not finished its starting countdown yet');
       }
-      // current_question_index must be reset to 0 here: the quiz doc is created
-      // with -1 (waiting state) and startBattle/activate never set it. Without
-      // this the client guard `(current_question_index ?? -1) < 0` stays true and
-      // LiveQuiz renders "Preparing question..." forever (Phase 106, Workstream A).
+
+      const now = Date.now();
+      const pendingPartUpdates: Array<{ ref: FirebaseFirestore.DocumentReference; data: DocumentData }> = [];
+
+      if (quiz.battle_mode === BATTLE_MODE_INDEPENDENT) {
+        const [qSnap, partsSnap] = await Promise.all([
+          tx.get(quizRef.collection(COLLECTIONS.QUESTIONS).orderBy('sort_index')),
+          tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS)),
+        ]);
+        const questions = qSnap.docs.map(d => ({
+          id: d.id,
+          optionCount: Array.isArray(d.data()?.options) ? d.data().options.length : 4,
+        }));
+        const questionIds = questions.map(q => q.id);
+        const isAdaptiveCat = quiz.start_config?.adaptive_cat === true;
+        const firstCatItem = isAdaptiveCat ? selectNextQuestion(0, [], toCatBank(qSnap.docs)) : null;
+
+        for (const pSnap of partsSnap.docs) {
+          if (pSnap.id === quiz.created_by || pSnap.data()?.status === PS_BLOCKED) continue;
+          const pData = pSnap.data() ?? {};
+          const partUpdate: DocumentData = {
+            current_question_index:
+              typeof pData.current_question_index === 'number' && pData.current_question_index >= 0
+                ? pData.current_question_index
+                : 0,
+            question_start_at: now,
+            question_paused_ms: 0,
+          };
+          if (!Array.isArray(pData.question_order) || pData.question_order.length === 0) {
+            if (isAdaptiveCat && firstCatItem) {
+              partUpdate.question_order = [firstCatItem.questionId];
+              partUpdate.cat_theta = 0;
+              partUpdate.adaptive_correct_count = 0;
+            } else {
+              partUpdate.question_order = shuffledOrder(questionIds);
+            }
+          }
+          if (!pData.option_shuffle || typeof pData.option_shuffle !== 'object') {
+            partUpdate.option_shuffle = buildPerQuestionOptionShuffle(questions);
+          }
+          pendingPartUpdates.push({ ref: pSnap.ref, data: partUpdate });
+        }
+      }
+
+      didActivate = true;
       tx.update(quizRef, {
         status: QUIZ_LIVE,
         current_question_index: 0,
-        question_start_at: Date.now(),
+        question_start_at: now,
+        question_paused_ms: 0,
+        commander_absent_since: null,
       });
+      for (const pu of pendingPartUpdates) {
+        tx.update(pu.ref, pu.data);
+      }
     });
 
-    await writeBattleLog({ quizId, event: 'battle_activated', actor: auth.uid, actorRole: auth.role });
-    return NextResponse.json({ ok: true });
+    if (didActivate) {
+      await writeBattleLog({ quizId, event: 'battle_activated', actor: auth.uid, actorRole: auth.role });
+    }
+    return NextResponse.json({ ok: true, alreadyLive: !didActivate });
   } catch (err: unknown) {
     return battleErrorResponse(err);
   }

@@ -1,22 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
 import type { DocumentData } from 'firebase-admin/firestore';
 import { getAdminDb } from '@/lib/firebase-admin';
-import { COLLECTIONS, QUIZ_LIVE, QUIZ_ABANDONED_AFTER_MS } from '@/lib/constants';
-import { abandonBattle, getMs } from '@/lib/battle-server';
+import {
+  COLLECTIONS,
+  QUIZ_LIVE,
+  QUIZ_PAUSED,
+  QUIZ_STARTING,
+  QUIZ_ABANDONED,
+  QUIZ_ABANDONED_AFTER_MS,
+} from '@/lib/constants';
+import { abandonBattle, getMsOrNull, writeBattleLog } from '@/lib/battle-server';
 
 export const runtime = 'nodejs';
 
-// Phase 115B cron backstop. The reactor (lazy sweep in the battle routes) is
-// the primary zombie killer; this cron is the safety net that sweeps every
-// `live` arena the moment anyone is NOT actively poking it, once per day.
-//
-// Scheduled from vercel.json `crons`. Vercel cron invokes this route with a
-// `Authorization: Bearer <CRON_SECRET>` header; we compare against the same
-// secret so an unauthenticated caller cannot force sweeps.
-//
-// Bounded batch: Firestore quota + the 30s function timeout cap the sweep to a
-// fixed window of arenas per invocation. A once-daily cron comfortably covers
-// an institutional arena count in a handful of runs.
 const MAX_SWEEP_BATCH = 200;
 
 export async function GET(req: NextRequest) {
@@ -30,9 +26,17 @@ export async function GET(req: NextRequest) {
   const now = Date.now();
   const snapshot = await db
     .collection(COLLECTIONS.QUIZZES)
-    .where('status', '==', QUIZ_LIVE)
+    .where('status', 'in', [QUIZ_LIVE, QUIZ_PAUSED, QUIZ_STARTING])
+    .orderBy('created_at', 'asc')
     .limit(MAX_SWEEP_BATCH)
-    .get();
+    .get()
+    .catch(() =>
+      db
+        .collection(COLLECTIONS.QUIZZES)
+        .where('status', 'in', [QUIZ_LIVE, QUIZ_PAUSED, QUIZ_STARTING])
+        .limit(MAX_SWEEP_BATCH)
+        .get()
+    );
 
   let swept = 0;
   let skipped = 0;
@@ -41,12 +45,19 @@ export async function GET(req: NextRequest) {
   for (const doc of snapshot.docs) {
     const quizId = doc.id;
     const data = doc.data() as DocumentData;
-    const lastActivityMs = getMs(data.question_start_at);
+    const status = String(data.status ?? '');
+
+    const activityAnchor =
+      status === QUIZ_LIVE
+        ? getMsOrNull(data.question_start_at)
+        : status === QUIZ_PAUSED
+          ? getMsOrNull(data.paused_at) ?? getMsOrNull(data.question_start_at)
+          : getMsOrNull(data.started_at);
+
     const stale =
-      typeof lastActivityMs === 'number' &&
-      Number.isFinite(lastActivityMs) &&
-      lastActivityMs > 0 &&
-      now - lastActivityMs >= QUIZ_ABANDONED_AFTER_MS;
+      activityAnchor !== null &&
+      activityAnchor > 0 &&
+      now - activityAnchor >= QUIZ_ABANDONED_AFTER_MS;
 
     if (!stale) {
       skipped++;
@@ -54,7 +65,23 @@ export async function GET(req: NextRequest) {
     }
 
     try {
-      await abandonBattle(quizId, 'system', 'system', { reason: 'cron_sweep' });
+      if (status === QUIZ_LIVE || status === QUIZ_PAUSED) {
+        await abandonBattle(quizId, 'system', 'system', { reason: `cron_sweep_${status}` });
+      } else if (status === QUIZ_STARTING) {
+        await doc.ref.update({
+          status: QUIZ_ABANDONED,
+          abandoned_at: now,
+          question_start_at: null,
+          paused_at: null,
+        });
+        await writeBattleLog({
+          quizId,
+          event: 'battle_abandoned',
+          actor: 'system',
+          actorRole: 'system',
+          metadata: { reason: 'cron_sweep_starting_stuck' },
+        });
+      }
       swept++;
     } catch (err) {
       errors.push(`${quizId}: ${err instanceof Error ? err.message : String(err)}`);

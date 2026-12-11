@@ -159,7 +159,10 @@ export const questionService = {
             ref: doc(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.PARTICIPANTS, d.id),
             uid: d.id,
           }));
-        } catch {}
+        } catch (err) {
+          console.error('[evaluateQuestion] Failed to pre-fetch participants:', err);
+          throw err;
+        }
 
         for (const { ref, uid } of participantRefsOutside) {
           const participantRef = ref;
@@ -208,7 +211,8 @@ export const questionService = {
   async replaceQuizContent(
     quizId: string,
     questions: Array<{ text: string; options: string[]; timer: number; sort_index: number }>,
-    answerKeys: Array<{ questionId: string; correct_option_index: number }>
+    answerKeys: Array<{ questionId: string; correct_option_index: number }>,
+    editorId?: string
   ): Promise<void> {
     const db = getFirestore();
 
@@ -218,42 +222,52 @@ export const questionService = {
 
     const createdQuestions: string[] = [];
     const createdKeys: string[] = [];
+    const creatorId = quizSnap.data().created_by as string | undefined;
 
     try {
       const oldAkSnap = await getDocs(collection(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.ANSWER_KEYS));
-      await Promise.all(oldAkSnap.docs.map(d => deleteDoc(d.ref)));
-
       const oldQSnap = await getDocs(collection(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.QUESTIONS));
+
+      const newIds: string[] = [];
+      const writeB = writeBatch(db);
+      for (let i = 0; i < questions.length; i++) {
+        const q = questions[i];
+        const questionId = uuidv4();
+        writeB.set(doc(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.QUESTIONS, questionId), {
+          text: q.text,
+          options: q.options,
+          timer: q.timer,
+          sort_index: q.sort_index,
+          ...(creatorId ? { created_by: creatorId } : {}),
+        });
+        newIds.push(questionId);
+        createdQuestions.push(questionId);
+
+        const ak = answerKeys[i];
+        if (ak) {
+          writeB.set(doc(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.ANSWER_KEYS, questionId), {
+            correct_option_index: ak.correct_option_index,
+            ...(creatorId ? { created_by: creatorId } : {}),
+          });
+          createdKeys.push(questionId);
+        }
+      }
+      await writeB.commit();
+
+      await updateDoc(doc(db, COLLECTIONS.QUIZZES, quizId), {
+        question_count: questions.length,
+        questions_updated_at: Date.now(),
+        questions_updated_by: editorId ?? creatorId ?? null,
+      });
+
+      await Promise.all(oldAkSnap.docs.map(d => deleteDoc(d.ref)));
       await Promise.all(oldQSnap.docs.map(async (qDoc) => {
         const subSnap = await getDocs(collection(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.QUESTIONS, qDoc.id, COLLECTIONS.SUBMISSIONS));
         await Promise.all(subSnap.docs.map(s => deleteDoc(s.ref)));
         await deleteDoc(qDoc.ref);
       }));
-
-      const newIds: string[] = [];
-      for (const q of questions) {
-        const questionId = uuidv4();
-        await setDoc(doc(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.QUESTIONS, questionId), {
-          text: q.text,
-          options: q.options,
-          timer: q.timer,
-          sort_index: q.sort_index,
-        });
-        newIds.push(questionId);
-        createdQuestions.push(questionId);
-      }
-
-      const creates = answerKeys.map((ak, i) =>
-        setDoc(doc(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.ANSWER_KEYS, newIds[i]), {
-          correct_option_index: ak.correct_option_index,
-        }).then(() => newIds[i])
-      );
-      const keyIds = await Promise.all(creates);
-      createdKeys.push(...keyIds);
-
-      await updateDoc(doc(db, COLLECTIONS.QUIZZES, quizId), { question_count: questions.length });
     } catch (e) {
-      await Promise.all([
+      await Promise.allSettled([
         ...createdKeys.map(id => deleteDoc(doc(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.ANSWER_KEYS, id))),
         ...createdQuestions.map(id => deleteDoc(doc(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.QUESTIONS, id))),
       ]);

@@ -1,6 +1,7 @@
 'use client';
 
 import { initializeFirebase } from '@/firebase';
+import type { AnomalyVector } from '@/lib/anomaly';
 
 async function post(path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
   const { auth } = initializeFirebase();
@@ -97,5 +98,25 @@ export const battleService = {
   },
   archiveBattle(quizId: string) {
     return post('/api/battle/archive', { quizId });
+  },
+  reportAnomalyTelemetry(quizId: string, questionId: string | undefined, vector: AnomalyVector): void {
+    // Non-blocking async telemetry dispatch; errors must never block quiz progression.
+    void (async () => {
+      try {
+        const { auth } = initializeFirebase();
+        const token = await auth.currentUser?.getIdToken();
+        if (!token) return;
+        await fetch('/api/battle/anomaly', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ quizId, questionId, vector }),
+        });
+      } catch {
+        // telemetry is strictly best-effort
+      }
+    })();
   },
 };

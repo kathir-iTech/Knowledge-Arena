@@ -30,17 +30,17 @@ export const BATTLE_MODE_SYNCHRONIZED: BattleMode = 'synchronized';
 export const BATTLE_MODE_INDEPENDENT: BattleMode = 'independent';
 
 export const ALLOWED_QUIZ_TRANSITIONS: Record<string, readonly string[]> = {
-  draft: ['waiting'],
-  waiting: ['ready', 'starting'],
-  ready: ['waiting', 'starting'],
-  starting: ['live', 'waiting'],
-  live: ['paused', 'finished', 'abandoned'],
-  paused: ['live', 'finished', 'abandoned'],
-  finished: ['archived'],
+  [QUIZ_DRAFT]: [QUIZ_WAITING],
+  [QUIZ_WAITING]: [QUIZ_READY, QUIZ_STARTING],
+  [QUIZ_READY]: [QUIZ_WAITING, QUIZ_STARTING],
+  [QUIZ_STARTING]: [QUIZ_LIVE, QUIZ_WAITING, QUIZ_ABANDONED],
+  [QUIZ_LIVE]: [QUIZ_PAUSED, QUIZ_FINISHED, QUIZ_ABANDONED],
+  [QUIZ_PAUSED]: [QUIZ_LIVE, QUIZ_FINISHED, QUIZ_ABANDONED],
+  [QUIZ_FINISHED]: [QUIZ_ARCHIVED],
   // Zombie-battle sweep (Phase 115B): 'abandoned' is terminal — an abandoned
   // battle cannot transition anywhere else.
-  abandoned: [],
-  archived: [],
+  [QUIZ_ABANDONED]: [],
+  [QUIZ_ARCHIVED]: [],
 };
 
 // Zombie-battle threshold (Phase 115B): a 'live' arena with no question
@@ -110,6 +110,9 @@ export const COLLECTIONS = {
   SQUADS: 'squads',
   // R2-35 translation cache (Admin-only like mindmap/explanation caches).
   AI_TRANSLATIONS: 'ai_translations',
+  // V1.2 AI Forge version snapshots & Gladiator achievement milestones.
+  QUIZ_GENERATIONS: 'quiz_generations',
+  ACHIEVEMENTS: 'achievements',
 } as const;
 
 // Doc id of the single arena-internals document inside the config

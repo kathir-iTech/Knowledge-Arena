@@ -3,7 +3,8 @@ import type { DocumentData } from 'firebase-admin/firestore';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getAdminDb } from '@/lib/firebase-admin';
-import { COLLECTIONS, QUIZ_FINISHED, QUIZ_ARCHIVED } from '@/lib/constants';
+import { COLLECTIONS, QUIZ_ARCHIVED } from '@/lib/constants';
+import { assertQuizTransition } from '@/lib/battle-machine';
 import { writeBattleLog, isCreator, battleErrorResponse } from '@/lib/battle-server';
 
 export const runtime = 'nodejs';
@@ -20,6 +21,7 @@ export async function POST(req: NextRequest) {
     if (!quizId) return NextResponse.json({ error: 'Missing quizId' }, { status: 400 });
 
     const db = getAdminDb();
+    let didArchive = false;
     await db.runTransaction(async (tx) => {
       const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
       const snap = await tx.get(quizRef);
@@ -28,14 +30,18 @@ export async function POST(req: NextRequest) {
       if (!isCreator(quiz, auth.uid)) {
         throw new Error('Only the Commander can archive this arena');
       }
-      if (quiz.status !== QUIZ_FINISHED) {
-        throw new Error(`Cannot archive a battle in state: ${quiz.status}`);
-      }
+      const status = String(quiz.status ?? '');
+      if (status === QUIZ_ARCHIVED) return;
+      assertQuizTransition(status, QUIZ_ARCHIVED);
+
+      didArchive = true;
       tx.update(quizRef, { status: QUIZ_ARCHIVED, archived: true });
     });
 
-    await writeBattleLog({ quizId, event: 'battle_archived', actor: auth.uid, actorRole: 'commander' });
-    return NextResponse.json({ ok: true });
+    if (didArchive) {
+      await writeBattleLog({ quizId, event: 'battle_archived', actor: auth.uid, actorRole: 'commander' });
+    }
+    return NextResponse.json({ ok: true, alreadyArchived: !didArchive });
   } catch (err: unknown) {
     return battleErrorResponse(err);
   }

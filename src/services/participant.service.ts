@@ -1,11 +1,11 @@
 'use client';
 
 import { initializeFirebase } from '@/firebase';
-import { doc, getDoc, getDocs, updateDoc, deleteDoc, collection, collectionGroup, documentId, onSnapshot, query, where, writeBatch, runTransaction, serverTimestamp } from 'firebase/firestore';
+import { doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, collection, collectionGroup, onSnapshot, query, where, writeBatch } from 'firebase/firestore';
 import type { ValidatedParticipant } from '@/lib/schemas';
+import type { SquadDefinition } from '@/lib/squads';
 import {
   COLLECTIONS,
-  QUIZ_WAITING,
   PS_PLAYING,
   PS_BLOCKED,
   PS_FINISHED,
@@ -39,106 +39,22 @@ export const participantService = {
   async joinQuiz(quizId: string, userId: string, name?: string, sessionToken?: string): Promise<void> {
     if (!quizId || quizId.length !== ROOM_CODE_LENGTH) throw new Error('Invalid quiz code');
     if (!userId) throw new Error('User ID required');
-    const db = getFirestore();
-    const quizRef = doc(db, COLLECTIONS.QUIZZES, quizId);
-    await runTransaction(db, async (transaction) => {
-      const quizSnap = await transaction.get(quizRef);
-      const quizData = quizSnap.data();
-      if (!quizSnap.exists || !quizData) throw new Error('Quiz not found');
-      // Governance-aware late-join check (Phase 107): when status has moved
-      // past waiting/ready, consult governance_config.allow_late_join (default
-      // true for legacy arenas so existing behavior is preserved).
-      if (quizData.status !== QUIZ_WAITING && quizData.status !== 'ready') {
-        let allowLateJoin = true;
-        try {
-          const cfgRef = doc(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.QUIZ_CONFIG, 'settings');
-          const cfgSnap = await transaction.get(cfgRef);
-          if (cfgSnap.exists() && cfgSnap.data()?.governance_config?.allow_late_join === false) {
-            allowLateJoin = false;
-          }
-        } catch {
-          // Config read failure — fall back to default (allow late join) so a
-          // transient read does not incorrectly block a legitimate join.
-        }
-        if (!allowLateJoin) {
-          throw new Error('This battle has already started. Late joining is not permitted.');
-        }
-      }
+    const { auth } = initializeFirebase();
+    const token = await auth.currentUser?.getIdToken();
+    if (!token) throw new Error('Not authenticated');
 
-      const userRef = doc(db, COLLECTIONS.USERS, userId);
-      const userSnap = await transaction.get(userRef);
-      if (userSnap.exists() && userSnap.data()?.disabled === true) {
-        throw new Error('Your account has been disabled. Please contact an administrator.');
-      }
-      // Part 5A: per-arena domain — friendly client check before Firestore rule rejects.
-      // Commander/creator and blank domain are allowed through. The email is read
-      // from the signed-in user's ID token (auth.currentUser.email) — the SAME
-      // authority the backend rule uses (request.auth.token.email) — so a stale or
-      // missing Firestore user-doc `email` can never diverge from the authoritative
-      // domain gate. Doc email is still read above for the disabled check.
-      const allowedDomainRaw = quizData.allowed_gladiator_domain as string | null | undefined;
-      const allowedDomain = typeof allowedDomainRaw === 'string' ? allowedDomainRaw.trim().toLowerCase() : '';
-      if (allowedDomain && userId !== quizData.created_by) {
-        const tokenEmail = initializeFirebase().auth.currentUser?.email;
-        const emailRaw =
-          typeof tokenEmail === 'string' && tokenEmail
-            ? tokenEmail
-            : (userSnap.exists() ? userSnap.data()?.email : null);
-        const emailLower = typeof emailRaw === 'string' ? emailRaw.trim().toLowerCase() : '';
-        const parts = emailLower.split('@');
-        const emailDomain = parts.length === 2 ? parts[1] : '';
-        if (emailDomain !== allowedDomain) {
-          throw new Error(`This battle is only open to @${allowedDomain} students.`);
-        }
-      }
-
-      // R2-16 participant caps (additive, fail-open): optional
-      // `max_participants` on the quiz doc. Old arenas (null/undefined) stay
-      // uncapped. Uses the denormalized `participantCount` counter when present
-      // to avoid an N-read scan inside the tx; otherwise fail-open.
-      const maxPartsRaw = (quizData as Record<string, unknown>).max_participants;
-      const maxParts =
-        typeof maxPartsRaw === 'number' && Number.isFinite(maxPartsRaw) && maxPartsRaw > 0
-          ? Math.floor(maxPartsRaw)
-          : null;
-      if (maxParts !== null) {
-        const countRaw = (quizData as Record<string, unknown>).participantCount;
-        const count = typeof countRaw === 'number' && Number.isFinite(countRaw) ? countRaw : null;
-        if (count !== null && count >= maxParts) {
-          // Re-check: existing participant re-joining must not be blocked by cap.
-          const preCheckRef = doc(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.PARTICIPANTS, userId);
-          const preCheckSnap = await transaction.get(preCheckRef);
-          if (!preCheckSnap.exists()) {
-            throw new Error('This arena is full. Please contact your Commander.');
-          }
-        }
-      }
-
-      const participantRef = doc(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.PARTICIPANTS, userId);
-      const existingPartSnap = await transaction.get(participantRef);
-      if (existingPartSnap.exists() && existingPartSnap.data()?.status === PS_BLOCKED) {
-        throw new Error('You have been removed from this arena by the Commander.');
-      }
-      if (existingPartSnap.exists()) {
-        const update: Record<string, unknown> = {
-          lastSeen: serverTimestamp(),
-        };
-        if (sessionToken) update.session_token = sessionToken;
-        transaction.update(participantRef, update);
-        return;
-      }
-      const data: Record<string, unknown> = {
-        user_id: userId,
-        score: 0,
-        status: PS_PLAYING,
-        violations_count: 0,
-        ready: false,
-        lastSeen: serverTimestamp(),
-      };
-      if (sessionToken) data.session_token = sessionToken;
-      if (name) data.name = name;
-      transaction.set(participantRef, data);
+    const res = await fetch('/api/battle/join', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ quizId, name, sessionToken }),
     });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || 'Failed to join arena');
+    }
   },
 
   async setReady(quizId: string, userId: string, ready: boolean): Promise<void> {
@@ -147,6 +63,46 @@ export const participantService = {
     const snap = await getDoc(ref);
     if (!snap.exists()) throw new Error('Participant not found');
     await updateDoc(ref, { ready });
+  },
+
+  async setSquad(quizId: string, userId: string, squadId: string | null, squadName: string | null): Promise<void> {
+    const db = getFirestore();
+    const ref = doc(db, participantPath(quizId, userId));
+    const snap = await getDoc(ref);
+    if (!snap.exists()) throw new Error('Participant not found');
+    await updateDoc(ref, {
+      squad_id: squadId || null,
+      squad_name: squadName || null,
+    });
+  },
+
+  async createSquad(quizId: string, squadId: string, name: string): Promise<void> {
+    const db = getFirestore();
+    const squadRef = doc(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.SQUADS, squadId);
+    await setDoc(squadRef, { name: name.trim(), createdAt: Date.now() });
+  },
+
+  async deleteSquad(quizId: string, squadId: string): Promise<void> {
+    const db = getFirestore();
+    await deleteDoc(doc(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.SQUADS, squadId));
+  },
+
+  subscribeToSquads(
+    quizId: string,
+    callback: (squads: SquadDefinition[]) => void,
+    onError?: (error: Error) => void
+  ) {
+    const db = getFirestore();
+    const q = query(collection(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.SQUADS));
+    return onSnapshot(q, (snap) => {
+      const list = snap.docs
+        .map(d => ({
+          id: d.id,
+          name: String((d.data() as { name?: string })?.name || d.id),
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      callback(list);
+    }, (error) => onError?.(error));
   },
 
   async updateParticipant(
@@ -195,8 +151,14 @@ export const participantService = {
 
   async clearAllStudents(quizId: string): Promise<void> {
     const db = getFirestore();
-    const snap = await getDocs(collection(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.PARTICIPANTS));
-    const deletes = snap.docs.map(d => deleteDoc(d.ref));
+    const [quizSnap, snap] = await Promise.all([
+      getDoc(doc(db, COLLECTIONS.QUIZZES, quizId)),
+      getDocs(collection(db, COLLECTIONS.QUIZZES, quizId, COLLECTIONS.PARTICIPANTS)),
+    ]);
+    const creatorId = quizSnap.exists() ? (quizSnap.data()?.created_by as string | undefined) : undefined;
+    const deletes = snap.docs
+      .filter(d => d.id !== creatorId)
+      .map(d => deleteDoc(d.ref));
     await Promise.all(deletes);
   },
 
@@ -224,7 +186,7 @@ export const participantService = {
 
   async getStudentHistory(userId: string): Promise<Array<{ quizId: string; title: string; score: number; status: string; created_at: number }>> {
     const db = getFirestore();
-    const q = query(collectionGroup(db, COLLECTIONS.PARTICIPANTS), where(documentId(), '==', userId));
+    const q = query(collectionGroup(db, COLLECTIONS.PARTICIPANTS), where('user_id', '==', userId));
     const snap = await getDocs(q);
     const quizIds = snap.docs.map(d => d.ref.parent.parent?.id).filter(Boolean) as string[];
     if (!quizIds.length) return [];

@@ -1,4 +1,11 @@
 import type { ValidatedQuiz, ValidatedParticipant, QuestionDoc } from '@/lib/schemas';
+import {
+  QUIZ_FINISHED,
+  QUIZ_LIVE,
+  PS_PLAYING,
+  PS_FINISHED,
+  PS_BLOCKED,
+} from '@/lib/constants';
 
 export interface AnswerKeyDoc {
   id: string;
@@ -291,18 +298,18 @@ export function computeAnalytics(
   answerKeysMap: Record<string, AnswerKeyDoc[]>,
   statsMap: Record<string, Record<string, QuestionStatsDoc>>,
 ): AnalyticsData {
-  const finishedQuizzes = quizzes.filter(q => q.status === 'finished');
+  const finishedQuizzes = quizzes.filter(q => q.status === QUIZ_FINISHED);
   const now = Date.now();
 
   // --- Quiz Overview ---
   const allParticipants = Object.values(participantsMap).flat();
   const totalParticipants = allParticipants.length;
-  const activeParticipants = allParticipants.filter(p => p.status === 'playing').length;
+  const activeParticipants = allParticipants.filter(p => p.status === PS_PLAYING).length;
   const allScores = allParticipants.map(p => p.score || 0);
 
   const overview: OverviewStats = {
     totalQuizzes: quizzes.length,
-    liveQuizzes: quizzes.filter(q => q.status === 'live').length,
+    liveQuizzes: quizzes.filter(q => q.status === QUIZ_LIVE).length,
     completedQuizzes: finishedQuizzes.length,
     archivedQuizzes: quizzes.filter(q => q.archived).length,
     totalParticipants,
@@ -323,8 +330,8 @@ export function computeAnalytics(
     const students = parts.filter(p => p.user_id !== (q as ValidatedQuiz).created_by);
     const scores = students.map(p => p.score || 0);
     const total = scores.length;
-    const finished = students.filter(p => p.status === 'finished').length;
-    const blocked = students.filter(p => p.status === 'blocked').length;
+    const finished = students.filter(p => p.status === PS_FINISHED).length;
+    const blocked = students.filter(p => p.status === PS_BLOCKED).length;
     const violations = students.reduce((s, p) => s + (p.violations_count || 0), 0);
     const avgScore = safeDiv(scores.reduce((a, b) => a + b, 0), scores.length || 1);
 
@@ -402,10 +409,10 @@ export function computeAnalytics(
         studentMap.set(p.user_id, entry);
       }
       entry.quizzesAttended.add(q.id);
-      if (p.status === 'finished') entry.quizzesCompleted.add(q.id);
+      if (p.status === PS_FINISHED) entry.quizzesCompleted.add(q.id);
       entry.scores.push(p.score || 0);
       entry.violations += p.violations_count || 0;
-      if (p.status === 'blocked') entry.blocked++;
+      if (p.status === PS_BLOCKED) entry.blocked++;
       if (qCreatedAt > 0 && qCreatedAt < entry.firstSeen) entry.firstSeen = qCreatedAt;
       if (qCreatedAt > entry.lastSeen) entry.lastSeen = qCreatedAt;
       const rank = sorted.findIndex(s => s.user_id === p.user_id) + 1;

@@ -17,6 +17,8 @@ import { QuizReview } from './QuizReview';
 import { Celebration } from '@/components/Celebration';
 import { MindMapSVG } from '@/components/mindmap/MindMapSVG';
 import { Network, Loader2 } from 'lucide-react';
+import { SquadStandings } from '@/components/quiz/SquadStandings';
+import type { SquadDefinition } from '@/lib/squads';
 
 function getMedalIcon(rank: number) {
   if (rank === 1) return <Crown className="w-5 h-5 text-warning" />;
@@ -30,12 +32,14 @@ export default function QuizResults({ quiz, currentUserId }: { quiz: ValidatedQu
   const { auth } = useFirebase();
   const [participants, setParticipants] = useState<ValidatedParticipant[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [showReview, setShowReview] = useState(false);
   const [showCelebration, setShowCelebration] = useState(false);
   const [podiumVisible, setPodiumVisible] = useState(0);
   const [mindMapData, setMindMapData] = useState<{ title: string; nodes: Array<{ topic: string; subtopics: string[] }>; connections: Array<{ from: string; to: string; label?: string }> } | null>(null);
   const [mindMapLoading, setMindMapLoading] = useState(false);
   const [mindMapError, setMindMapError] = useState<string | null>(null);
+  const [squads, setSquads] = useState<SquadDefinition[]>([]);
   const firstLoadRef = useRef(true);
   const reducedMotionRef = useRef(false);
 
@@ -47,9 +51,11 @@ export default function QuizResults({ quiz, currentUserId }: { quiz: ValidatedQu
 
   useEffect(() => {
     setIsLoading(true);
+    setLoadError(false);
     const unsub = participantService.subscribeToParticipants(quiz.id, (parts) => {
       setParticipants(parts);
       setIsLoading(false);
+      setLoadError(false);
       if (firstLoadRef.current && parts.length > 0 && !reducedMotionRef.current) {
         const teacherId = quiz.created_by || '';
         const students = parts.filter(p => p.user_id !== teacherId);
@@ -61,10 +67,16 @@ export default function QuizResults({ quiz, currentUserId }: { quiz: ValidatedQu
         firstLoadRef.current = false;
       }
     }, () => {
+      setLoadError(true);
       setIsLoading(false);
     });
     return () => { unsub(); };
   }, [quiz.id, quiz.created_by, currentUserId, user?.id]);
+
+  useEffect(() => {
+    const unsub = participantService.subscribeToSquads(quiz.id, setSquads, () => {});
+    return () => unsub();
+  }, [quiz.id]);
 
   const uid = currentUserId || user?.id || '';
   const teacherId = quiz.created_by || '';
@@ -254,7 +266,7 @@ export default function QuizResults({ quiz, currentUserId }: { quiz: ValidatedQu
                       "font-mono text-sm w-6 text-center flex items-center justify-center",
                       idx === 0 ? "text-warning font-bold" : idx === 1 ? "text-muted-foreground font-bold" : idx === 2 ? "text-warning/70 font-bold" : "text-muted-foreground"
                     )}>
-                      {idx < 3 ? getMedalIcon(idx) : idx + 1}
+                      {idx < 3 ? getMedalIcon(idx + 1) : idx + 1}
                     </span>
                     <Avatar className="h-9 w-9"><AvatarFallback className="text-xs bg-secondary">{getParticipantAvatar(p)}</AvatarFallback></Avatar>
                     <div>
@@ -270,9 +282,20 @@ export default function QuizResults({ quiz, currentUserId }: { quiz: ValidatedQu
               ))}
             </div>
           )}
-          {ranked.length === 0 && <p className="text-center text-muted-foreground py-8 text-sm">No participants remained in the arena.</p>}
+          <SquadStandings
+            participants={participants}
+            teacherId={teacherId}
+            currentUserId={uid}
+            squads={squads}
+            title="Final Squad Standings"
+          />
+          {ranked.length === 0 && (
+            <p className="text-center text-muted-foreground py-8 text-sm">
+              {loadError ? 'Could not load podium results. Please refresh to try again.' : 'No participants remained in the arena.'}
+            </p>
+          )}
 
-          <div className="flex justify-center gap-3 pt-2">
+          <div className="flex flex-wrap justify-center gap-3 pt-2">
             {uid && (
               <Button variant="outline" size="lg" onClick={() => setShowReview(true)}>
                 <Eye className="mr-2 h-4 w-4" /> Review Answers

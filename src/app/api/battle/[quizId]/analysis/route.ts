@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAdminDb } from '@/lib/firebase-admin';
-import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
-import { COLLECTIONS, QUIZ_CONFIG_SETTINGS_DOC } from '@/lib/constants';
+import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
+import { COLLECTIONS, QUIZ_CONFIG_SETTINGS_DOC, PS_BLOCKED } from '@/lib/constants';
 import { normalizeScoringConfig, computeCorrectScore, computeStreakBonus } from '@/lib/battle-machine';
+import { normalizeGovernanceConfig, governanceConfigFrom } from '@/lib/battle-server';
+import { computeSquadStandings } from '@/lib/squads';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 
 export const runtime = 'nodejs';
@@ -20,11 +22,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
   const { quizId } = await params;
   if (!quizId) return NextResponse.json({ error: 'quizId required' }, { status: 400 });
 
-  let authResult: { uid: string; role: string } | null = null;
-  for (const r of ['commander', 'gladiator', 'executive'] as const) {
-    const res = await verifyFirebaseTokenWithRole(req, r).catch(() => null);
-    if (res) { authResult = { uid: res.uid, role: r }; break; }
-  }
+  const authResult = await verifyFirebaseTokenWithAnyRole(req, ['commander', 'gladiator', 'executive']);
   if (!authResult) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     const _rl = await enforceRateLimit(`read:${authResult.uid}`, Limits.READ_PER_USER);
     if (_rl) return _rl;
@@ -52,9 +50,15 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
       db.collection(COLLECTIONS.QUIZZES).doc(quizId).collection(COLLECTIONS.PARTICIPANTS).get(),
     ]);
 
-    const scoringConfig = normalizeScoringConfig(
+    const rawScoringConfig = normalizeScoringConfig(
       (configSnap.exists ? (configSnap.data() as Record<string, unknown>).scoring_config : (quizData as Record<string, unknown>).scoring_config) as never
     );
+    const govConfig = normalizeGovernanceConfig(
+      governanceConfigFrom(configSnap.exists ? configSnap.data() : undefined)
+    );
+    const scoringConfig = govConfig.negative_marking
+      ? rawScoringConfig
+      : { ...rawScoringConfig, wrong_penalty: 0 };
 
     const questions = questionsSnap.docs.map(d => ({
       id: d.id,
@@ -75,12 +79,18 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
 
     const participants = participantsSnap.docs
       .map(d => ({ id: d.id, data: d.data() as Record<string, unknown> }))
-      .filter(p => p.data.status !== 'blocked')
+      .filter(p => p.data.status !== PS_BLOCKED)
       // exclude commander if not executive? keep for engagement but filter creator for stats? Keep all for completeness, but engagement shows gladiators only
       .map(p => ({
         id: p.id,
         name: String(p.data.name || p.data.displayName || p.id.slice(0, 6)),
         score: Number(p.data.score || 0),
+        status: String(p.data.status || 'playing'),
+        squadId: typeof p.data.squad_id === 'string' ? p.data.squad_id : null,
+        squadName: typeof p.data.squad_name === 'string' ? p.data.squad_name : null,
+        anomalyScore: typeof p.data.anomaly_score === 'number' && Number.isFinite(p.data.anomaly_score) ? p.data.anomaly_score : 0,
+        anomalyFlagsCount: typeof p.data.anomaly_flags_count === 'number' && Number.isFinite(p.data.anomaly_flags_count) ? p.data.anomaly_flags_count : 0,
+        violationsCount: typeof p.data.violations_count === 'number' && Number.isFinite(p.data.violations_count) ? p.data.violations_count : 0,
         isCreator: p.id === createdBy,
       }));
 
@@ -156,7 +166,16 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
 
     // Gladiator engagement — score progression per question
     // Reconstruct progression using same scoring logic + streak
-    const engagement: Array<{ gladiatorId: string; name: string; progression: number[]; total: number }> = [];
+    const engagement: Array<{
+      gladiatorId: string;
+      name: string;
+      progression: number[];
+      total: number;
+      anomalyScore?: number;
+      anomalyFlagsCount?: number;
+      violationsCount?: number;
+      squadName?: string | null;
+    }> = [];
     for (const g of cappedGladiators) {
       let running = 0;
       let streak = 0;
@@ -196,13 +215,43 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
         }
         prog.push(running);
       }
-      engagement.push({ gladiatorId: g.id, name: g.name, progression: prog, total: running });
+      engagement.push({
+        gladiatorId: g.id,
+        name: g.name,
+        progression: prog,
+        total: running,
+        ...(g.anomalyScore > 0 ? { anomalyScore: g.anomalyScore } : {}),
+        ...(g.anomalyFlagsCount > 0 ? { anomalyFlagsCount: g.anomalyFlagsCount } : {}),
+        ...(g.violationsCount > 0 ? { violationsCount: g.violationsCount } : {}),
+        ...(g.squadName ? { squadName: g.squadName } : {}),
+      });
     }
+
+    const squadStandings = computeSquadStandings(
+      gladiators.map(g => ({
+        user_id: g.id,
+        name: g.name,
+        score: g.score,
+        status: g.status,
+        squad_id: g.squadId,
+        squad_name: g.squadName,
+      }))
+    );
 
     // Build detailed CSV rows (one per gladiator-question pair) — also batch derived, not per-row queries
     const csvRows: Array<Record<string, string | number>> = [];
     // Header for JSON: include rows
-    const detailed: Array<{ gladiatorName: string; questionText: string; answerGiven: string; correct: boolean; timeTakenSec: number; pointsAwarded: number }> = [];
+    const detailed: Array<{
+      gladiatorId: string;
+      questionId: string;
+      selectedOption: number | null;
+      gladiatorName: string;
+      questionText: string;
+      answerGiven: string;
+      correct: boolean;
+      timeTakenSec: number;
+      pointsAwarded: number;
+    }> = [];
     for (const g of cappedGladiators) {
       let streak = 0;
       for (const q of cappedQuestions) {
@@ -232,6 +281,9 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
           streak = 0;
         }
         detailed.push({
+          gladiatorId: g.id,
+          questionId: q.id,
+          selectedOption: sub && typeof sub.selected_option === 'number' && sub.selected_option >= 0 ? sub.selected_option : null,
           gladiatorName: g.name,
           questionText: q.text,
           answerGiven,
@@ -254,7 +306,11 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
     const url = new URL(req.url);
     if (url.searchParams.get('format') === 'csv') {
       const headers = ['Gladiator', 'Question', 'Answer Given', 'Correct/Wrong', 'Time Taken (s)', 'Points Awarded'];
-      const esc = (v: string | number) => `"${String(v).replace(/"/g, '""')}"`;
+      const esc = (v: string | number) => {
+        const str = String(v);
+        const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+        return `"${safe.replace(/"/g, '""')}"`;
+      };
       const csv = [headers.map(esc).join(','), ...csvRows.map(r => headers.map(h => esc(r[h] as string)).join(','))].join('\n');
       return new NextResponse(csv, {
         headers: {
@@ -279,6 +335,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
       scoringConfig,
       questionBreakdown,
       engagement,
+      ...(squadStandings.length > 0 ? { squadStandings } : {}),
       detailed,
       participants: cappedGladiators.length,
       ...(responseWarnings.length > 0 ? { warnings: responseWarnings } : {}),

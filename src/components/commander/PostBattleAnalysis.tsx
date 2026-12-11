@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { LoadingScreen } from '@/components/LoadingScreen';
-import { Download, BarChart3, Clock, Target, TrendingUp, Users } from 'lucide-react';
+import { Download, BarChart3, Clock, Target, TrendingUp, Users, ShieldAlert, Shield } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { BattleReplay } from '@/components/battle/BattleReplay';
 
@@ -29,6 +29,19 @@ interface EngagementItem {
   name: string;
   progression: number[];
   total: number;
+  anomalyScore?: number;
+  anomalyFlagsCount?: number;
+  violationsCount?: number;
+  squadName?: string | null;
+}
+
+interface AnalysisSquadStanding {
+  squadId: string;
+  squadName: string;
+  derivedScore: number;
+  rawScoreSum: number;
+  memberCount: number;
+  activeCount: number;
 }
 
 interface AnalysisData {
@@ -36,7 +49,18 @@ interface AnalysisData {
   title: string;
   questionBreakdown: BreakdownItem[];
   engagement: EngagementItem[];
-  detailed: Array<{ gladiatorName: string; questionText: string; answerGiven: string; correct: boolean; timeTakenSec: number; pointsAwarded: number }>;
+  squadStandings?: AnalysisSquadStanding[];
+  detailed: Array<{
+    gladiatorId?: string;
+    questionId?: string;
+    selectedOption?: number | null;
+    gladiatorName: string;
+    questionText: string;
+    answerGiven: string;
+    correct: boolean;
+    timeTakenSec: number;
+    pointsAwarded: number;
+  }>;
   participants: number;
 }
 
@@ -180,12 +204,17 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
           score: g.total,
           submissions: data.questionBreakdown.map((q, qi) => {
             const row = data.detailed.find(
-              d => d.gladiatorName === g.name && d.questionText === q.text
+              d =>
+                (d.gladiatorId && d.questionId)
+                  ? (d.gladiatorId === g.gladiatorId && d.questionId === q.questionId)
+                  : (d.gladiatorName === g.name && d.questionText === q.text)
             );
             if (!row || row.answerGiven === '—') {
               return { questionId: q.questionId, selectedOption: null, submittedAt: null };
             }
-            const optIdx = q.options.indexOf(row.answerGiven);
+            const optIdx = typeof row.selectedOption === 'number'
+              ? row.selectedOption
+              : q.options.indexOf(row.answerGiven);
             return {
               questionId: q.questionId,
               selectedOption: optIdx >= 0 ? optIdx : null,
@@ -260,12 +289,43 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
           ) : (
             <div className="mt-4 grid grid-cols-2 sm:grid-cols-3 gap-2">
               {data.engagement.map(g => (
-                <div key={g.gladiatorId} className="p-2.5 rounded-[10px] bg-muted/20 border border-border/30">
-                  <p className="text-xs font-medium truncate">{g.name}</p>
-                  <p className="text-sm font-bold text-primary">{g.total} pts</p>
+                <div key={g.gladiatorId} className="p-2.5 rounded-[10px] bg-muted/20 border border-border/30 space-y-1">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <p className="text-xs font-medium truncate">{g.name}</p>
+                    {g.squadName && (
+                      <Badge variant="outline" className="text-[9px] h-4 px-1.5 border-primary/30 text-primary truncate max-w-[80px]">
+                        <Shield className="w-2.5 h-2.5 mr-0.5 shrink-0" aria-hidden="true" />
+                        {g.squadName}
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="flex items-center justify-between gap-1.5">
+                    <p className="text-sm font-bold text-primary">{g.total} pts</p>
+                    {(typeof g.anomalyScore === 'number' && g.anomalyScore >= 0.4) || (typeof g.violationsCount === 'number' && g.violationsCount > 0) ? (
+                      <Badge variant="outline" className="text-[9px] h-4 px-1.5 border-warning/40 text-warning gap-0.5">
+                        <ShieldAlert className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                        {typeof g.anomalyScore === 'number' && g.anomalyScore >= 0.4 ? `Anomaly ${g.anomalyScore.toFixed(2)}` : `${g.violationsCount} focus`}
+                      </Badge>
+                    ) : null}
+                  </div>
                   <p className="text-[11px] text-muted-foreground">Prog: {g.progression.join(' → ')}</p>
                 </div>
               ))}
+            </div>
+          )}
+          {Array.isArray(data.squadStandings) && data.squadStandings.length > 0 && (
+            <div className="mt-4 pt-3 border-t border-border/40 space-y-2">
+              <p className="text-xs font-semibold text-muted-foreground flex items-center gap-1.5">
+                <Shield className="w-3.5 h-3.5 text-primary" aria-hidden="true" /> Derived Squad Standings
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {data.squadStandings.map((sq, idx) => (
+                  <div key={sq.squadId} className="flex items-center justify-between p-2.5 rounded-[10px] border border-border/30 bg-muted/15 text-xs">
+                    <span className="font-medium">#{idx + 1} {sq.squadName} ({sq.memberCount})</span>
+                    <span className="font-mono font-bold text-primary">{sq.derivedScore} pts</span>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </CardContent>

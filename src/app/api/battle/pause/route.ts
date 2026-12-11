@@ -3,8 +3,9 @@ import type { DocumentData } from 'firebase-admin/firestore';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getAdminDb } from '@/lib/firebase-admin';
-import { COLLECTIONS, QUIZ_PAUSED, QUIZ_LIVE } from '@/lib/constants';
-import { writeBattleLog, isCreator, battleErrorResponse } from '@/lib/battle-server';
+import { COLLECTIONS, QUIZ_PAUSED } from '@/lib/constants';
+import { assertQuizTransition } from '@/lib/battle-machine';
+import { writeBattleLog, isCreator, battleErrorResponse, sweepStaleLiveArena } from '@/lib/battle-server';
 
 export const runtime = 'nodejs';
 
@@ -20,22 +21,40 @@ export async function POST(req: NextRequest) {
     if (!quizId) return NextResponse.json({ error: 'Missing quizId' }, { status: 400 });
 
     const db = getAdminDb();
+    const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
+    const preSnap = await quizRef.get();
+    if (!preSnap.exists) throw new Error('Arena not found');
+    if (await sweepStaleLiveArena(quizId, preSnap.data() as DocumentData)) {
+      return NextResponse.json(
+        { error: 'This battle was abandoned because it was inactive for too long.' },
+        { status: 409 }
+      );
+    }
+
+    let didPause = false;
     await db.runTransaction(async (tx) => {
-      const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
       const snap = await tx.get(quizRef);
       if (!snap.exists) throw new Error('Arena not found');
       const quiz = snap.data() as DocumentData;
       if (!isCreator(quiz, auth.uid)) {
         throw new Error('Only the Commander can pause this arena');
       }
-      if (quiz.status !== QUIZ_LIVE) {
-        throw new Error(`Cannot pause a battle in state: ${quiz.status}`);
-      }
-      tx.update(quizRef, { status: QUIZ_PAUSED, paused_at: Date.now() });
+      const status = String(quiz.status ?? '');
+      if (status === QUIZ_PAUSED) return;
+      assertQuizTransition(status, QUIZ_PAUSED);
+
+      didPause = true;
+      tx.update(quizRef, {
+        status: QUIZ_PAUSED,
+        paused_at: Date.now(),
+        commander_absent_since: null,
+      });
     });
 
-    await writeBattleLog({ quizId, event: 'battle_paused', actor: auth.uid, actorRole: 'commander' });
-    return NextResponse.json({ ok: true });
+    if (didPause) {
+      await writeBattleLog({ quizId, event: 'battle_paused', actor: auth.uid, actorRole: 'commander' });
+    }
+    return NextResponse.json({ ok: true, alreadyPaused: !didPause });
   } catch (err: unknown) {
     return battleErrorResponse(err);
   }

@@ -10,6 +10,7 @@ import {
   endBattleIfAllFinished,
   isCreator,
   battleErrorResponse,
+  sweepStaleLiveArena,
 } from '@/lib/battle-server';
 
 export const runtime = 'nodejs';
@@ -29,17 +30,20 @@ export async function POST(req: NextRequest) {
     }
 
     const db = getAdminDb();
-    const quizRef = db.doc(`quizzes/${quizId}`);
+    const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
     const quizSnap = await quizRef.get();
     if (!quizSnap.exists) throw new Error('Arena not found');
     const quiz = quizSnap.data() as DocumentData;
-    const mode = quiz.battle_mode || 'synchronized';
+    if (await sweepStaleLiveArena(quizId, quiz)) {
+      return NextResponse.json(
+        { error: 'This battle was abandoned because it was inactive for too long.' },
+        { status: 409 }
+      );
+    }
 
-    // Verify the question actually belongs to this quiz.
-    const questionsRef = quizRef.collection(COLLECTIONS.QUESTIONS);
-    const questionsSnap = await questionsRef.get();
-    const questionExists = questionsSnap.docs.some(d => d.id === questionId);
-    if (!questionExists) throw new Error('Question does not belong to this quiz');
+    const mode = quiz.battle_mode || 'synchronized';
+    const qDoc = await quizRef.collection(COLLECTIONS.QUESTIONS).doc(questionId).get();
+    if (!qDoc.exists) throw new Error('Question not found');
 
     if (auth.role === 'commander' && isCreator(quiz, auth.uid)) {
       await evaluateQuestionForAll(quizId, questionId, auth.uid, 'commander');
@@ -53,8 +57,7 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      const uid = auth.uid;
-      const { allFinished } = await evaluateQuestionForUser(quizId, questionId, uid);
+      const { allFinished } = await evaluateQuestionForUser(quizId, questionId, auth.uid);
       if (allFinished) {
         await endBattleIfAllFinished(quizId);
       }
