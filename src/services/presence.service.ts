@@ -8,6 +8,9 @@ export type PresenceRole = 'commander' | 'gladiator';
 export interface PresenceEntry {
   role: PresenceRole;
   online: boolean;
+  name?: string;
+  questionId?: string;
+  updatedAt?: number;
 }
 
 export type PresenceMap = Record<string, PresenceEntry>;
@@ -64,6 +67,25 @@ export const presenceService = {
     }
   },
 
+  setCoEditPresence(battleId: string, uid: string, name: string | undefined, questionId: string | null): () => void {
+    const db = initializeFirebase().rtdb;
+    const presenceRef = ref(db, presencePath(battleId, uid));
+    const handle = onDisconnect(presenceRef);
+    handle.remove().catch(() => {});
+    const payload: Record<string, unknown> = {
+      role: 'commander',
+      online: true,
+      updatedAt: Date.now(),
+    };
+    if (name && name.trim()) payload.name = name.trim().slice(0, 60);
+    if (questionId && questionId.trim()) payload.questionId = questionId.trim();
+    set(presenceRef, payload).catch(() => {});
+    return () => {
+      handle.cancel();
+      remove(presenceRef).catch(() => {});
+    };
+  },
+
   subscribeToPresence(battleId: string, callback: (presence: PresenceMap) => void): () => void {
     const presenceRef = ref(initializeFirebase().rtdb, presencePath(battleId));
     const handler = (snap: DataSnapshot) => {
@@ -76,6 +98,9 @@ export const presenceService = {
             map[uid] = {
               role: entry.role === 'gladiator' ? 'gladiator' : 'commander',
               online: entry.online !== false,
+              ...(typeof entry.name === 'string' ? { name: entry.name } : {}),
+              ...(typeof entry.questionId === 'string' ? { questionId: entry.questionId } : {}),
+              ...(typeof entry.updatedAt === 'number' ? { updatedAt: entry.updatedAt } : {}),
             };
           }
         }

@@ -114,18 +114,48 @@ export function QuizCreatorForm({ initialQuestions, onDirtyChange }: QuizCreator
           timer: 30,
           explanation: q.explanation
         })),
-        timeBonus: true,
-        streakMultiplier: 0,
-        scoreMax: 1000,
-        scoreMin: 100,
-        revealTiming: DEFAULT_ADVANCED_GOVERNANCE.revealTiming,
-        showLiveLeaderboard: DEFAULT_ADVANCED_GOVERNANCE.showLiveLeaderboard,
-        allowLateJoin: DEFAULT_ADVANCED_GOVERNANCE.allowLateJoin,
-        negativeMarking: DEFAULT_ADVANCED_GOVERNANCE.negativeMarking,
-        antiCheatStrictness: DEFAULT_ADVANCED_GOVERNANCE.antiCheatStrictness,
+        timeBonus: form.getValues('timeBonus'),
+        streakMultiplier: form.getValues('streakMultiplier'),
+        scoreMax: form.getValues('scoreMax'),
+        scoreMin: form.getValues('scoreMin'),
+        revealTiming: form.getValues('revealTiming'),
+        showLiveLeaderboard: form.getValues('showLiveLeaderboard'),
+        allowLateJoin: form.getValues('allowLateJoin'),
+        negativeMarking: form.getValues('negativeMarking'),
+        antiCheatStrictness: form.getValues('antiCheatStrictness'),
       });
     }
   }, [initialQuestions, form]);
+
+  const manualDraftKey = user?.id ? `ka_manual_draft_${user.id}` : null;
+  const restoredManualRef = useRef(false);
+
+  useEffect(() => {
+    if (!manualDraftKey || initialQuestions || restoredManualRef.current) return;
+    restoredManualRef.current = true;
+    try {
+      const raw = localStorage.getItem(manualDraftKey);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as Partial<QuizFormData>;
+      if (saved && (saved.title || (Array.isArray(saved.questions) && saved.questions.some(q => q.text?.trim())))) {
+        form.reset({
+          ...form.getValues(),
+          ...saved,
+        });
+      }
+    } catch {}
+  }, [manualDraftKey, initialQuestions, form]);
+
+  const watchedAll = form.watch();
+  useEffect(() => {
+    if (!manualDraftKey || !isDirty) return;
+    const t = setTimeout(() => {
+      try {
+        localStorage.setItem(manualDraftKey, JSON.stringify(watchedAll));
+      } catch {}
+    }, 800);
+    return () => clearTimeout(t);
+  }, [manualDraftKey, isDirty, watchedAll]);
 
   const { fields, append, remove } = useFieldArray({
     control: form.control,
@@ -190,6 +220,9 @@ export function QuizCreatorForm({ initialQuestions, onDirtyChange }: QuizCreator
     setIsSubmitting(false);
     submittedRef.current = false;
     if (roomCode) {
+      if (manualDraftKey) {
+        try { localStorage.removeItem(manualDraftKey); } catch {}
+      }
       toast({ title: 'Arena Created', description: `Room Code: ${roomCode}` });
       // Fan-out notification to all gladiators — best-effort, never blocks navigation.
       // Isolated from creation success: a notify failure must not show as arena error.
@@ -325,8 +358,8 @@ export function QuizCreatorForm({ initialQuestions, onDirtyChange }: QuizCreator
                         <FormItem className="relative">
                             <div className="flex items-center gap-2">
                                 <span className={cn(
-                                    "flex items-center justify-center w-8 h-8 rounded-lg font-mono text-sm border",
-                                    form.watch(`questions.${index}.correctAnswerIndex`) === optIdx 
+                                    "flex items-center justify-center w-8 h-8 rounded-lg font-mono text-sm border transition-colors",
+                                    Number(form.watch(`questions.${index}.correctAnswerIndex`)) === optIdx 
                                         ? "bg-primary text-primary-foreground border-primary" 
                                         : "bg-secondary border-border"
                                 )}>
@@ -357,7 +390,10 @@ export function QuizCreatorForm({ initialQuestions, onDirtyChange }: QuizCreator
                     <FormField control={form.control} name={`questions.${index}.correctAnswerIndex`} render={({ field }) => (
                     <FormItem>
                         <FormLabel>Correct Answer</FormLabel>
-                        <Select onValueChange={field.onChange} value={field.value > -1 ? String(field.value) : undefined}>
+                        <Select
+                          onValueChange={(v) => field.onChange(Number(v))}
+                          value={Number(field.value) > -1 ? String(field.value) : undefined}
+                        >
                         <FormControl><SelectTrigger><SelectValue placeholder="Identify the solution" /></SelectTrigger></FormControl>
                         <SelectContent>
                             {form.watch(`questions.${index}.options`).map((opt, oI) => (
@@ -373,7 +409,16 @@ export function QuizCreatorForm({ initialQuestions, onDirtyChange }: QuizCreator
                     <FormField control={form.control} name={`questions.${index}.timer`} render={({ field }) => (
                     <FormItem>
                         <FormLabel>Timer (Seconds)</FormLabel>
-                        <FormControl><Input type="number" {...field} /></FormControl>
+                        <FormControl>
+                          <Input
+                            type="number"
+                            value={field.value === undefined || Number.isNaN(Number(field.value)) ? '' : field.value}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              field.onChange(raw === '' ? '' : Number(raw));
+                            }}
+                          />
+                        </FormControl>
                         <FormMessage />
                     </FormItem>
                     )} />

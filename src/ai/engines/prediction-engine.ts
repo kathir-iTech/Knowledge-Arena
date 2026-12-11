@@ -1,7 +1,7 @@
 import { ai } from '@/ai/genkit';
 import { z } from 'genkit';
 import { fetchDocsWithToken } from '@/lib/firebase-admin';
-import { COLLECTIONS } from '@/lib/constants';
+import { COLLECTIONS, QUIZ_WAITING, QUIZ_READY } from '@/lib/constants';
 
 // PHASE 69: PARTIALLY SHELVED. getQuizRecommendations (and /api/gladiator/
 // recommendations) are LIVE — rendered on the gladiator dashboard. The Genkit
@@ -71,7 +71,7 @@ export async function getQuizRecommendations(uid: string): Promise<QuizRecommend
 
   const [participantsSnap, quizzesSnap] = await Promise.all([
     db.collectionGroup(COLLECTIONS.PARTICIPANTS).where('user_id', '==', uid).get(),
-    db.collection(COLLECTIONS.QUIZZES).where('status', '==', 'finished').orderBy('created_at', 'desc').limit(50).get(),
+    db.collection(COLLECTIONS.QUIZZES).where('status', 'in', [QUIZ_WAITING, QUIZ_READY]).limit(50).get(),
   ]);
 
   const completedQuizzes = participantsSnap.docs
@@ -82,7 +82,7 @@ export async function getQuizRecommendations(uid: string): Promise<QuizRecommend
       return {
         quizId,
         score: Number(d.data().score) || 0,
-        maxScore: Number(d.data().max_score) || 1000,
+        maxScore: Number(d.data().max_score) || 0,
       };
     })
     .filter((p): p is { quizId: string; score: number; maxScore: number } => p !== null);
@@ -101,31 +101,40 @@ export async function getQuizRecommendations(uid: string): Promise<QuizRecommend
     }
   }
 
-  const completed = completedQuizzes.map(p => ({
-    ...p,
-    quizData: quizMap.get(p.quizId),
-    pct: Math.round((p.score / p.maxScore) * 100),
-  })).filter(c => c.quizData);
+  const completed = completedQuizzes.map(p => {
+    const quizData = quizMap.get(p.quizId);
+    const qCount = Number(quizData?.question_count) || 0;
+    const denominator = p.maxScore > 0 ? p.maxScore : qCount > 0 ? qCount * 1000 : 1000;
+    return {
+      ...p,
+      quizData,
+      pct: Math.round((p.score / denominator) * 100),
+    };
+  }).filter(c => c.quizData);
 
-  const weakCategories = new Map<string, { total: number; correct: number }>();
-  const weakDifficulties = new Map<string, { total: number; correct: number }>();
+  const weakCategories = new Map<string, { totalPct: number; count: number }>();
+  const weakDifficulties = new Map<string, { totalPct: number; count: number }>();
 
   for (const c of completed) {
     const q = c.quizData!;
     const cat = String(q.category || 'General');
     const diff = String(q.difficulty || 'medium');
-    if (!weakCategories.has(cat)) weakCategories.set(cat, { total: 0, correct: 0 });
-    if (!weakDifficulties.has(diff)) weakDifficulties.set(diff, { total: 0, correct: 0 });
-    weakCategories.get(cat)!.total += c.pct;
-    weakDifficulties.get(diff)!.total += c.pct;
+    if (!weakCategories.has(cat)) weakCategories.set(cat, { totalPct: 0, count: 0 });
+    if (!weakDifficulties.has(diff)) weakDifficulties.set(diff, { totalPct: 0, count: 0 });
+    const catStats = weakCategories.get(cat)!;
+    catStats.totalPct += c.pct;
+    catStats.count += 1;
+    const diffStats = weakDifficulties.get(diff)!;
+    diffStats.totalPct += c.pct;
+    diffStats.count += 1;
   }
 
   const avgByCategory = Array.from(weakCategories.entries())
-    .map(([cat, v]) => ({ category: cat, avg: Math.round(v.total / completed.length) }))
+    .map(([cat, v]) => ({ category: cat, avg: v.count > 0 ? Math.round(v.totalPct / v.count) : 0 }))
     .sort((a, b) => a.avg - b.avg);
 
   const avgByDifficulty = Array.from(weakDifficulties.entries())
-    .map(([diff, v]) => ({ difficulty: diff, avg: Math.round(v.total / completed.length) }))
+    .map(([diff, v]) => ({ difficulty: diff, avg: v.count > 0 ? Math.round(v.totalPct / v.count) : 0 }))
     .sort((a, b) => a.avg - b.avg);
 
   const weakestCategory = avgByCategory[0]?.category || 'General';

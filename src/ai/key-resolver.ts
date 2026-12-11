@@ -13,6 +13,7 @@
  */
 
 const DEFAULT_COOLDOWN_MS = 60_000;
+const MAX_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const MAX_WAIT_MS = 15_000;
 
 /** Env vars checked for a single legacy key (fallback order). */
@@ -220,10 +221,13 @@ export function parseRetryDelayMs(err: unknown): number | null {
 }
 
 export function markKeyCooldown(apiKey: string, retryDelayMs?: number | null): void {
-  const delay = retryDelayMs && retryDelayMs > 0 && retryDelayMs < 300_000 ? retryDelayMs : DEFAULT_COOLDOWN_MS;
+  const delay =
+    typeof retryDelayMs === 'number' && Number.isFinite(retryDelayMs) && retryDelayMs > 0
+      ? Math.min(retryDelayMs, MAX_COOLDOWN_MS)
+      : DEFAULT_COOLDOWN_MS;
   const expiry = Date.now() + delay;
   cooldowns.set(apiKey, expiry);
-  console.warn(`[KeyResolver] Key ${previewKey(apiKey)} hit quota — cooling down for ${Math.round(delay / 1000)}s`);
+  console.warn(`[KeyResolver] Key ${previewKey(apiKey)} cooling down for ${Math.round(delay / 1000)}s`);
 }
 
 function previewKey(key: string): string {

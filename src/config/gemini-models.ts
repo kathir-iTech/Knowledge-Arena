@@ -2,15 +2,6 @@
  * Gemini Model Configuration
  *
  * Central catalog of all Gemini models available in the application.
- *
- * ── How to add a new model ──────────────────────────────────────────
- * 1. Add a new entry to the MODELS array below with all required fields.
- * 2. Set `available: true` and `deprecated: false`.
- * 3. To make it the new default, set `recommended: true` on the new entry
- *    and set `recommended: false` on the old default.
- * 4. The rest of the application (UI, API, validation) will pick it up
- *    automatically — no application logic changes needed.
- * ────────────────────────────────────────────────────────────────────
  */
 
 export interface GeminiModel {
@@ -30,17 +21,45 @@ export interface GeminiModel {
 
 const MODELS: GeminiModel[] = [
   {
-    id: 'gemini-2.5-flash-lite',
-    displayName: 'Gemini 2.5 Flash-Lite',
-    description: 'Balanced speed for general use',
-    generation: 2.5,
-    category: 'flash-lite',
-    speed: 3,
-    reasoning: 3,
+    id: 'gemini-3.6-flash',
+    displayName: 'Gemini 3.6 Flash',
+    description: 'Latest GA workhorse model with fast multimodal reasoning',
+    generation: 3.6,
+    category: 'flash',
+    speed: 5,
+    reasoning: 4,
     recommended: true,
     deprecated: false,
     available: true,
-    bestFor: 'General-purpose question generation',
+    bestFor: 'AI PDF Forge, Copilot, Mind Maps & Explanations',
+    badges: ['Recommended'],
+  },
+  {
+    id: 'gemini-3.5-flash',
+    displayName: 'Gemini 3.5 Flash',
+    description: 'Reliable high-throughput fallback model',
+    generation: 3.5,
+    category: 'flash',
+    speed: 4,
+    reasoning: 4,
+    recommended: false,
+    deprecated: false,
+    available: true,
+    bestFor: 'High-volume fallback generation',
+    badges: [],
+  },
+  {
+    id: 'gemini-2.5-flash-lite',
+    displayName: 'Gemini 2.5 Flash-Lite',
+    description: 'Lightweight speed for simple tasks',
+    generation: 2.5,
+    category: 'flash-lite',
+    speed: 4,
+    reasoning: 3,
+    recommended: false,
+    deprecated: false,
+    available: true,
+    bestFor: 'Lightweight question generation',
     badges: [],
   },
   {
@@ -60,7 +79,7 @@ const MODELS: GeminiModel[] = [
   {
     id: 'gemini-2.5-pro',
     displayName: 'Gemini 2.5 Pro',
-    description: 'Highest quality reasoning',
+    description: 'Highest quality deep reasoning',
     generation: 2.5,
     category: 'pro',
     speed: 2,
@@ -69,7 +88,7 @@ const MODELS: GeminiModel[] = [
     deprecated: false,
     available: true,
     bestFor: 'Most challenging content, maximum accuracy',
-    badges: ['🧠 Best Reasoning'],
+    badges: ['Best Reasoning'],
   },
 ];
 

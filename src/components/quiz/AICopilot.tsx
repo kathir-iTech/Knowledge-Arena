@@ -159,7 +159,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
             <Sparkles className="w-3.5 h-3.5 text-primary" />
           </div>
           AI Copilot
-          <Badge variant="outline" className="text-[10px] ml-auto">Gemini 3.6 Flash</Badge>
+          <Badge variant="outline" className="text-[10px] ml-auto">Gemini AI</Badge>
           {compact && (
             <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => setExpanded(false)}>
               Minimize

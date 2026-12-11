@@ -135,7 +135,9 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
     setActiveStep(0);
     setFileStatuses(files.map(f => ({ name: f.name, status: 'pending' as const })));
 
+    let timedOut = false;
     const timerId = setTimeout(() => {
+      timedOut = true;
       setIsGenerating(false);
       setStage('error');
       setStepError(2);
@@ -149,33 +151,27 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       setExtractionDetail(null);
       setTruncationNote(null);
 
-      // Step 0: Client-side document preparation. Text extraction and
-      // scanned-page imaging happen in the browser; only the small derived
-      // payload is sent to the server, keeping the request well under
-      // Vercel's 4.5 MB Function body ceiling (the old raw-base64 approach
-      // overflowed it for 3-5 MB files and surfaced as a generic
-      // "unexpected response").
-      const documents: PreparedDocument[] = [];
-      for (let idx = 0; idx < files.length; idx++) {
-        setFileStatuses(prev => prev.map((s, i) => i === idx ? { ...s, status: 'reading' as const } : s));
-        const file = files[idx];
-        const prepared = await prepareDocuments([file], (msg) => {
-          if (mountedRef.current) setExtractionDetail(msg);
-        });
-        if (prepared.length > 0) documents.push(prepared[0]);
-        setFileStatuses(prev => prev.map((s, i) => i === idx ? { ...s, status: 'done' as const } : s));
+      // Step 0: Client-side document preparation across all files together so
+      // shared image limits and transport-split chunks stay coherent.
+      setFileStatuses(files.map(f => ({ name: f.name, status: 'reading' as const })));
+      const documents = await prepareDocuments(files, (msg) => {
+        if (mountedRef.current && !timedOut) setExtractionDetail(msg);
+      });
+      if (mountedRef.current && !timedOut) {
+        setFileStatuses(files.map(f => ({ name: f.name, status: 'done' as const })));
       }
 
       const hasContent = documents.some(d => d.text.trim().length > 0 || d.imageDataUris.length > 0);
       if (!hasContent) throw new Error("PDF_CONTENT_TOO_SHORT");
 
       const truncatedNotes = documents.map(d => d.truncatedNote).filter(Boolean) as string[];
-      if (truncatedNotes.length > 0 && mountedRef.current) {
-        setTruncationNote(truncatedNotes.join(' '));
+      const localTruncationNote = truncatedNotes.length > 0 ? truncatedNotes.join(' ') : null;
+      if (localTruncationNote && mountedRef.current && !timedOut) {
+        setTruncationNote(localTruncationNote);
       }
 
       // Step 1: Sending to AI
-      if (!mountedRef.current) { clearTimeout(timerId); return; }
+      if (!mountedRef.current || timedOut) { clearTimeout(timerId); return; }
       setActiveStep(1);
       const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : null;
       if (!idToken) throw new Error("UNAUTHORIZED");
@@ -197,26 +193,29 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       }
 
       let generated: GeneratedQuestion[] | null = null;
+      let forgeWarnings: string[] | undefined = created.warnings;
 
       if (created.status === 'done' && created.questions && created.questions.length > 0) {
         // Cache hit — identical source material was generated recently.
         generated = created.questions;
-        if (mountedRef.current) setExtractionDetail(`Loaded ${created.questionCount} questions from cache`);
+        if (mountedRef.current && !timedOut) setExtractionDetail(`Loaded ${created.questionCount} questions from cache`);
       } else if (created.jobId) {
         const jobId = created.jobId;
         let tick = null;
-        while (mountedRef.current) {
+        while (mountedRef.current && !timedOut) {
           tick = await runForgeTick({ jobId, idToken });
-          if (tick.status === 'done' || tick.status === 'failed') break;
-          if (!mountedRef.current) break;
+          if (tick.status === 'done' || tick.status === 'failed' || tick.status === 'not_found') break;
+          if (!mountedRef.current || timedOut) break;
           setExtractionDetail(tick.progressNote && tick.progressNote !== 'Working…'
             ? `AI Forge: ${tick.progressNote}`
             : `AI Forge: ${tick.generatedCount}/${tick.questionCount} questions`);
-          const delay = Math.min(Math.max(tick.retryAfterMs ?? 1500, 1000), 5000);
+          const delay = Math.min(Math.max(tick.retryAfterMs ?? 1500, 1000), 60000);
           await new Promise(r => setTimeout(r, delay));
         }
+        if (timedOut) { clearTimeout(timerId); return; }
         if (mountedRef.current && tick && tick.status === 'done' && tick.questions && tick.questions.length > 0) {
           generated = tick.questions;
+          forgeWarnings = tick.warnings ?? forgeWarnings;
         } else {
           throw new Error(tick?.error || "AI_FAILED");
         }
@@ -226,23 +225,24 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
 
       if (generated && generated.length > 0) {
         // Step 3: Reviewing answers (brief)
-        if (!mountedRef.current) { clearTimeout(timerId); return; }
+        if (!mountedRef.current || timedOut) { clearTimeout(timerId); return; }
         setActiveStep(3);
         await new Promise(r => setTimeout(r, 400));
         clearTimeout(timerId);
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || timedOut) return;
         setStage('complete');
         setActiveStep(-1);
         setFileStatuses([]);
-        const truncatedHint = truncationNote ? ` (${truncationNote})` : '';
-        toast({ title: "Generation Complete", description: `Created ${generated.length} questions from ${files.length} document(s).${truncatedHint}` });
+        const truncatedHint = localTruncationNote ? ` (${localTruncationNote})` : '';
+        const warningHint = forgeWarnings && forgeWarnings.length > 0 ? ` · ${forgeWarnings.length} quality note(s)` : '';
+        toast({ title: "Generation Complete", description: `Created ${generated.length} questions from ${files.length} document(s).${truncatedHint}${warningHint}` });
         onQuestionsGenerated(generated, difficulty, documents, questionCount, category, files.length > 1 ? `${files[0].name} +${files.length - 1} more` : files[0]?.name);
       } else {
         throw new Error("AI_FAILED");
       }
     } catch (err: unknown) {
       clearTimeout(timerId);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || timedOut) return;
       setStage('error');
       const raw = err instanceof Error ? err.message : "Unable to generate questions. Please retry.";
       let msg = raw;
@@ -301,9 +301,15 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
           msg = `AI generation quota temporarily exhausted.${retryHint} Please wait a few minutes before retrying.`;
         }
         failedStep = 2; guidance = 'Wait a few minutes — quota will reset. Adding multiple GEMINI_API_KEYS (one per Google account) increases capacity: each key has its own free-tier quota.';
-      } else if (raw.includes("GEMINI_API_KEY_MISSING") || raw.includes("API key")) {
+      } else if (raw.includes("GEMINI_API_KEY_MISSING")) {
         msg = "AI is not configured — Gemini API key missing. Contact your administrator.";
         failedStep = 1; guidance = 'Ask an admin to set GEMINI_API_KEYS in the environment.';
+      } else if (raw.includes("FORGE_AUTH") || raw.includes("invalid API key") || raw.includes("API key")) {
+        msg = "Gemini API key was rejected or invalid. Contact your administrator to rotate or verify keys.";
+        failedStep = 1; guidance = 'Check GEMINI_API_KEYS validity and Generative Language API permissions.';
+      } else if (raw.includes("AI_DISABLED")) {
+        msg = "AI quiz generation is currently disabled by an administrator.";
+        failedStep = 1; guidance = 'Enable AI features in Executive Workspace Settings.';
       } else if (raw.includes("PARSE_FAILED_")) {
         msg = "The AI returned unparseable output. Please retry.";
         failedStep = 3; guidance = 'Retry generation; the AI may succeed on a second attempt.';
@@ -311,8 +317,8 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
         msg = "This generation job is no longer available. Please retry.";
         failedStep = 1; guidance = 'Start a new generation.';
       } else if (raw.includes("FORGE_OTHER")) {
-        msg = "The AI could not produce questions this round. It will retry automatically — please keep this tab open.";
-        failedStep = 2; guidance = 'Leave the tab open; if it still fails, retry with fewer questions.';
+        msg = "The AI could not produce questions this round. Please retry in a moment.";
+        failedStep = 2; guidance = 'Retry generation; if it persists, try fewer questions or smaller files.';
       } else if (raw.includes("TIMEOUT:") || raw.includes("timed out") || raw.includes("timed out after") || raw.includes("FORGE_TIMEOUT")) {
         const timeoutMatch = raw.match(/exceeded\s*(\d+)ms/i);
         const secHint = timeoutMatch ? ` after ${Math.round(parseInt(timeoutMatch[1],10)/1000)}s` : '';
@@ -347,7 +353,7 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
         </div>
       </CardHeader>
       <CardContent className="space-y-8 pt-8">
-        {error && error.includes("API key") && (
+        {error && error.includes("API key missing") && (
             <div className="flex flex-col gap-4 bg-destructive/5 p-6 rounded-lg border border-destructive/10 animate-in">
                 <div className="flex items-center gap-3 text-destructive">
                     <Key className="w-8 h-8" />
@@ -370,7 +376,7 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
           {files.length === 0 ? (
             <div className={cn(
               "border-2 border-dashed border-border/30 rounded-lg p-12 transition-all hover:border-primary/30 cursor-pointer flex flex-col items-center justify-center gap-4 text-center relative focus-within:outline-none focus-within:ring-2 focus-within:ring-ring",
-              error && !error.includes("API key") && "border-destructive/30 bg-destructive/5"
+              error && !error.includes("API key missing") && "border-destructive/30 bg-destructive/5"
             )}>
               <input 
                 type="file" 

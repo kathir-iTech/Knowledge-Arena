@@ -251,9 +251,8 @@ export const forgeJobService = {
     questionCount: number;
     final: boolean;
   }): Promise<void> {
-    await updateJob(jobId, {
+    const patch: Record<string, unknown> = {
       status: opts.final ? AI_JOB_DONE : AI_JOB_QUEUED,
-      questions: FieldValue.arrayUnion(...opts.questions),
       engine: opts.engine,
       cursor: opts.cursor,
       generatedCount: opts.generatedCount,
@@ -265,7 +264,11 @@ export const forgeJobService = {
         : `${opts.generatedCount}/${opts.questionCount} questions generated`,
       leaseBy: null,
       leaseExpiresAt: 0,
-    });
+    };
+    if (opts.questions.length > 0) {
+      patch.questions = FieldValue.arrayUnion(...opts.questions);
+    }
+    await updateJob(jobId, patch);
   },
 
   async markTickFailed(jobId: string, opts: {
@@ -305,20 +308,25 @@ export const forgeJobService = {
     return { text: textParts.join(''), imageDataUris };
   },
 
-  async readCache(contentHash: string): Promise<{ questions: unknown[]; engine: string | null } | null> {
+  async readCache(contentHash: string): Promise<{ questions: unknown[]; engine: string | null; warnings?: string[] } | null> {
     const snap = await getAdminDb().collection(COLLECTIONS.FORGE_CACHE).doc(contentHash).get();
     if (!snap.exists) return null;
     const data = snap.data();
     if (!Array.isArray(data?.questions) || (typeof data.expiresAt === 'number' && data.expiresAt < Date.now())) {
       return null;
     }
-    return { questions: data.questions, engine: typeof data.engine === 'string' ? data.engine : null };
+    return {
+      questions: data.questions,
+      engine: typeof data.engine === 'string' ? data.engine : null,
+      warnings: Array.isArray(data.warnings) ? (data.warnings as string[]) : undefined,
+    };
   },
 
-  async writeCache(contentHash: string, questions: unknown[], engine: string): Promise<void> {
+  async writeCache(contentHash: string, questions: unknown[], engine: string, warnings?: string[]): Promise<void> {
     await getAdminDb().collection(COLLECTIONS.FORGE_CACHE).doc(contentHash).set({
       questions,
       engine,
+      ...(warnings && warnings.length > 0 ? { warnings } : {}),
       createdAt: Date.now(),
       expiresAt: Date.now() + FORGE_CACHE_TTL_MS,
     });
@@ -326,11 +334,20 @@ export const forgeJobService = {
 
   async listRunnableJobs(max: number): Promise<ForgeJobDoc[]> {
     const now = Date.now();
-    const snap = await getAdminDb()
+    const db = getAdminDb();
+    const snap = await db
       .collection(COLLECTIONS.AI_JOBS)
       .where('status', 'in', [AI_JOB_QUEUED, AI_JOB_RUNNING])
+      .orderBy('nextAttemptAt', 'asc')
       .limit(max * 4)
-      .get();
+      .get()
+      .catch(() =>
+        db
+          .collection(COLLECTIONS.AI_JOBS)
+          .where('status', 'in', [AI_JOB_QUEUED, AI_JOB_RUNNING])
+          .limit(max * 6)
+          .get()
+      );
     const jobs: ForgeJobDoc[] = [];
     for (const doc of snap.docs) {
       const job = toJobDoc(doc.id, doc.data());
@@ -338,9 +355,9 @@ export const forgeJobService = {
         (job.status === AI_JOB_QUEUED && (job.nextAttemptAt ?? 0) <= now) ||
         (job.status === AI_JOB_RUNNING && (job.leaseExpiresAt ?? 0) < now - FORGE_LEASE_STALE_MS);
       if (ready) jobs.push(job);
-      if (jobs.length >= max) break;
     }
-    return jobs;
+    jobs.sort((a, b) => (a.nextAttemptAt ?? 0) - (b.nextAttemptAt ?? 0) || a.createdAt - b.createdAt);
+    return jobs.slice(0, max);
   },
 
   async cleanupExpired(): Promise<number> {

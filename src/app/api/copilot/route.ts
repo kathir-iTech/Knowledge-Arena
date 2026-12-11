@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { copilotAssist } from '@/ai/flows/copilot-flow';
+import { runCopilotGeneration } from '@/ai/internal/ai-handlers';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
-import { verifyFirebaseToken } from '@/lib/verify-auth';
+import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
 
 export const runtime = 'nodejs';
 
@@ -11,19 +11,30 @@ export async function POST(req: NextRequest) {
     if (!body || typeof body.userMessage !== 'string' || !body.userMessage.trim()) {
       return NextResponse.json({ error: 'userMessage is required' }, { status: 400 });
     }
-    const authHeader = req.headers.get('authorization') || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : (body.idToken as string) || '';
-    if (!token) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    if (body.userMessage.length > 2000) {
+      return NextResponse.json({ error: 'userMessage must be <= 2000 characters' }, { status: 400 });
+    }
+    if (typeof body.questionContext === 'string' && body.questionContext.length > 4000) {
+      return NextResponse.json({ error: 'questionContext must be <= 4000 characters' }, { status: 400 });
+    }
+    if (typeof body.titleContext === 'string' && body.titleContext.length > 200) {
+      return NextResponse.json({ error: 'titleContext must be <= 200 characters' }, { status: 400 });
     }
 
-    // Verify token to get UID for per-user rate limiting (not per-IP, which
-    // throttles an entire college NAT behind a single shared IP).
-    const auth = await verifyFirebaseToken(token);
+    const authHeader = req.headers.get('authorization') || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const authTarget = bearer ? bearer : req;
+
+    const auth = await verifyFirebaseTokenWithAnyRole(authTarget, ['executive', 'commander']);
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
-    const uidRl = await enforceRateLimit(`ai:copilot:${auth.uid}`, Limits.AI_COPILOT_PER_USER);
+
+    const uidRl = await enforceRateLimit(`ai:copilot:${auth.uid}`, Limits.AI_COPILOT_PER_USER, {
+      actor: auth.uid,
+      actorRole: auth.role,
+      target: 'copilot',
+    });
     if (uidRl) return uidRl;
 
     const difficulty =
@@ -31,17 +42,20 @@ export async function POST(req: NextRequest) {
         ? body.difficulty
         : undefined;
     const domain = typeof body.domain === 'string' && body.domain.trim() ? body.domain.slice(0, 80) : undefined;
-    const result = await copilotAssist({
+
+    const result = await runCopilotGeneration({
       userMessage: body.userMessage,
       questionContext: typeof body.questionContext === 'string' ? body.questionContext : undefined,
       titleContext: typeof body.titleContext === 'string' ? body.titleContext : undefined,
       domain,
       difficulty,
-      idToken: token,
+      uid: auth.uid,
+      role: auth.role,
     });
 
-    if ((result as { error?: string }).error) {
-      const err = (result as { error?: string }).error!;
+    if (result.error) {
+      const err = result.error;
+      if (err.includes('AI_DISABLED')) return NextResponse.json({ error: 'AI features are currently disabled by an administrator.' }, { status: 403 });
       if (err === 'UNAUTHORIZED') return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
       if (err === 'COPILOT_RATE_LIMITED') return NextResponse.json({ error: 'Rate limited. Try again in a minute.', retryAfter: 60 }, { status: 429, headers: { 'Retry-After': '60', 'X-RateLimit-Remaining': '0' } });
       if (err === 'COPILOT_TIMEOUT') return NextResponse.json({ error: 'Copilot timed out. Please try again.' }, { status: 504 });

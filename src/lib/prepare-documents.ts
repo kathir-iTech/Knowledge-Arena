@@ -158,6 +158,7 @@ async function renderScannedPage(page: PdfPage, pageNumber: number): Promise<str
   try {
     const base = page.getViewport({ scale: 1 });
     const longest = Math.max(base.width, base.height);
+    if (!Number.isFinite(longest) || longest <= 0) return '';
     const scale = RENDER_LONG_SIDE / longest;
     const viewport = page.getViewport({ scale });
 
@@ -170,7 +171,7 @@ async function renderScannedPage(page: PdfPage, pageNumber: number): Promise<str
     // Pass the real pdfjs viewport object (not a width/height copy): the
     // renderer reads its transform matrix to place the page.
     await page.render({ canvasContext: context, viewport }).promise;
-    return canvas.toDataURL('image/jpeg', 0.8);
+    return canvas.toDataURL('image/jpeg', JPEG_QUALITY);
   } catch (e) {
     console.warn('[prepare] scanned page render failed', pageNumber, e);
     return '';
@@ -246,9 +247,8 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
         truncated = true;
         break;
       }
+      textByPage.push(pageText);
     }
-
-    textByPage.push(pageText);
   }
 
   try {
@@ -256,6 +256,7 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
   } catch {}
 
   if (pageCount > MAX_TEXT_PAGES) truncated = true;
+  const anyTruncated = truncated || scannedTruncated;
 
   const text = sliceTextByChars(textByPage.join('\n\n'), MAX_TEXT_CHARS);
 
@@ -265,7 +266,9 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
   } else if (truncated) {
     truncatedNote = `Only the first ~${MAX_TEXT_CHARS} characters of text were used.`;
   } else if (scannedTruncated) {
-    truncatedNote = `Only the first ${MAX_SCANNED_PAGE_IMAGES} scanned pages were analyzed as images.`;
+    truncatedNote = scannedPageCap > 0
+      ? `Only the first ${scannedPageCap} scanned page(s) were analyzed as images.`
+      : 'Image slot budget reached across uploaded documents.';
   }
 
   return {
@@ -274,7 +277,7 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
     text,
     imageDataUris,
     pageCount,
-    truncated,
+    truncated: anyTruncated,
     truncatedNote,
   };
 }
@@ -296,9 +299,16 @@ async function extractDocxFile(file: File): Promise<PreparedDocument> {
 }
 
 async function extractTxtOrMd(file: File, kind: 'txt' | 'md'): Promise<PreparedDocument> {
-  const text = await file.text().catch(() => '');
+  let text: string;
+  try {
+    text = await file.text();
+  } catch {
+    throw new PrepareError('CLIENT_EXTRACT', `Could not read ${file.name}.`);
+  }
   return { name: file.name, kind, text, imageDataUris: [], pageCount: 1, truncated: false };
 }
+
+const MAX_FALLBACK_IMAGE_BYTES = 1.5 * 1024 * 1024;
 
 /** Re-encodes an uploaded image as a bounded JPEG so it cannot blow the Function payload ceiling. */
 async function reencodeImageToJpeg(dataUri: string): Promise<string> {
@@ -312,7 +322,9 @@ async function reencodeImageToJpeg(dataUri: string): Promise<string> {
     });
     await loaded;
     const longest = Math.max(img.naturalWidth, img.naturalHeight);
-    if (longest === 0) return dataUri;
+    if (longest === 0) {
+      throw new Error('empty image dimensions');
+    }
     const scale = Math.min(1, IMAGE_LONG_SIDE / longest);
     const width = Math.max(1, Math.round(img.naturalWidth * scale));
     const height = Math.max(1, Math.round(img.naturalHeight * scale));
@@ -320,12 +332,21 @@ async function reencodeImageToJpeg(dataUri: string): Promise<string> {
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return dataUri;
+    if (!ctx) {
+      if (dataUri.length > MAX_FALLBACK_IMAGE_BYTES) {
+        throw new PrepareError('CLIENT_EXTRACT', 'Uploaded image could not be resized within upload limits.');
+      }
+      return dataUri;
+    }
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, width, height);
     ctx.drawImage(img, 0, 0, width, height);
     return canvas.toDataURL('image/jpeg', JPEG_QUALITY);
-  } catch {
+  } catch (err) {
+    if (err instanceof PrepareError) throw err;
+    if (dataUri.length > MAX_FALLBACK_IMAGE_BYTES) {
+      throw new PrepareError('CLIENT_EXTRACT', 'Uploaded image could not be decoded or compressed within upload limits.');
+    }
     return dataUri;
   }
 }

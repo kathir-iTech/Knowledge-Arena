@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { forgeJobService } from '@/services/forge-job.service';
 import { runForgeTick } from '@/ai/flows/generate-quiz-pdf-flow';
+import { AI_JOB_RUNNING } from '@/lib/constants';
 
 export const runtime = 'nodejs';
 
@@ -16,7 +17,7 @@ export const runtime = 'nodejs';
 // inside Vercel's 60s maxDuration ceiling — remaining jobs wait for the next
 // scheduled run (hourly GitHub Actions backstop, daily Vercel cron).
 const MAX_PER_RUN = 6;
-const RUN_WINDOW_MS = 30000;
+const RUN_WINDOW_MS = 20000;
 // Orphaned-lease threshold: a job stuck in processing/running with a lease
 // older than this is flagged (read-only) and surfaced to executives.
 const ORPHANED_LEASE_MS = 60 * 60 * 1000;
@@ -58,7 +59,7 @@ export async function GET(req: NextRequest) {
     const { COLLECTIONS } = await import('@/lib/constants');
     const snap = await getAdminDb()
       .collection(COLLECTIONS.AI_JOBS)
-      .where('status', 'in', ['processing', 'running'])
+      .where('status', '==', AI_JOB_RUNNING)
       .limit(20)
       .get();
     const now = Date.now();
@@ -86,7 +87,7 @@ export async function GET(req: NextRequest) {
                 userId: e.id,
                 link: '/executive/ai-logs',
                 metadata: { jobId },
-              } as never)
+              })
               .catch(() => {});
           }
         }

@@ -90,6 +90,7 @@ export default function EditArenaPage() {
         initialTitle={quiz.title}
         initialQuestions={questions}
         initialAnswerKeys={answerKeys}
+        initialUpdatedAt={quiz.questions_updated_at ?? quiz.created_at ?? null}
       />
     </div>
   );

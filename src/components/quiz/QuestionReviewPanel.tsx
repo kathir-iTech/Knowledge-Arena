@@ -8,7 +8,7 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import { Trash2, Edit3, ChevronDown, ChevronUp, Save, X, Sparkles, CheckCircle2, AlertTriangle, Loader2, RefreshCw, ArrowUp, ArrowDown, GripVertical, Wand2 } from 'lucide-react';
+import { Trash2, Edit3, ChevronDown, ChevronUp, Save, X, Sparkles, CheckCircle2, AlertTriangle, Loader2, RefreshCw, ArrowUp, ArrowDown, GripVertical, Wand2, History, RotateCcw } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { v4 as uuidv4 } from 'uuid';
 import { useAuth } from '@/hooks/useAuth';
@@ -21,6 +21,7 @@ import { arenaCreationService } from '@/services/arena-creation.service';
 import { validateQuiz, type QuizValidationIssue } from '@/lib/quiz-validator';
 import { AdvancedScoringSection, DEFAULT_ADVANCED_SCORING, toScoringConfig } from '@/components/quiz/AdvancedScoringSection';
 import { AdvancedGovernanceSection, DEFAULT_ADVANCED_GOVERNANCE, toGovernanceConfig } from '@/components/quiz/AdvancedGovernanceSection';
+import { MathText } from '@/components/quiz/MathFormula';
 
 interface Question {
   id: string;
@@ -47,27 +48,34 @@ interface QuestionReviewPanelProps {
   onArenaCreated?: () => void;
 }
 
-// ── Phase 2 Review Panel hardening (prompt/output layer ONLY) ───────
-// Lightweight LaTeX rendering: katex is NOT installed (checked package.json)
-// so we do NOT add a heavy dep — $$...$$ segments render as styled serif
-// spans via regex. Pure pass-through for non-math text.
-function renderLatexSegments(text: string): React.ReactNode[] {
-  const parts = text.split(/(\$\$[^$]+\$\$)/g);
-  return parts.map((part, i) => {
-    const m = part.match(/^\$\$([^$]+)\$\$$/);
-    if (m) {
-      return (
-        <span key={i} className="font-serif italic bg-primary/10 px-1.5 py-0.5 rounded" aria-label={`math: ${m[1]}`}>
-          {m[1]}
-        </span>
-      );
-    }
-    return <React.Fragment key={i}>{part}</React.Fragment>;
-  });
+function LatexText({ text }: { text: string }) {
+  return <MathText text={text} />;
 }
 
-function LatexText({ text }: { text: string }) {
-  return <>{renderLatexSegments(text)}</>;
+interface QuestionRevision {
+  id: string;
+  label: string;
+  createdAt: number;
+  questions: Question[];
+}
+
+function summarizeDiff(base: Question[], current: Question[]): { added: number; modified: number; removed: number } {
+  let modified = 0;
+  const minLen = Math.min(base.length, current.length);
+  for (let i = 0; i < minLen; i++) {
+    if (
+      base[i].text !== current[i].text ||
+      base[i].correctAnswerIndex !== current[i].correctAnswerIndex ||
+      JSON.stringify(base[i].options) !== JSON.stringify(current[i].options)
+    ) {
+      modified++;
+    }
+  }
+  return {
+    added: Math.max(0, current.length - base.length),
+    modified,
+    removed: Math.max(0, base.length - current.length),
+  };
 }
 
 // Batch actions as pure text transforms (no AI calls, no schema change).
@@ -124,6 +132,34 @@ export function QuestionReviewPanel({ initialQuestions, difficulty, onRegenerate
       timer: 30
     }))
   );
+  const [revisions, setRevisions] = useState<QuestionRevision[]>(() => [
+    {
+      id: uuidv4(),
+      label: 'Initial AI Forge Draft',
+      createdAt: Date.now(),
+      questions: initialQuestions.map((q) => ({
+        id: uuidv4(),
+        text: q.text,
+        options: [...q.options],
+        correctAnswerIndex: q.correctAnswerIndex,
+        explanation: q.explanation,
+        timer: 30,
+      })),
+    },
+  ]);
+  const [showHistory, setShowHistory] = useState(false);
+
+  const pushRevision = (label: string, snapshot: Question[]) => {
+    setRevisions((prev) => [
+      {
+        id: uuidv4(),
+        label,
+        createdAt: Date.now(),
+        questions: snapshot.map((q) => ({ ...q, options: [...q.options] })),
+      },
+      ...prev.slice(0, 9),
+    ]);
+  };
 
   const [validationIssues, setValidationIssues] = useState<QuizValidationIssue[]>([]);
 
@@ -159,17 +195,24 @@ export function QuestionReviewPanel({ initialQuestions, difficulty, onRegenerate
           }
           return q;
         });
+        if (changed) {
+          pushRevision('Question Regenerated', updated);
+        }
         return changed ? updated : prevQ;
       });
     } else {
-      setQuestions(initialQuestions.map(q => ({
-        id: uuidv4(),
-        text: q.text,
-        options: q.options,
-        correctAnswerIndex: q.correctAnswerIndex,
-        explanation: q.explanation,
-        timer: 30,
-      })));
+      setQuestions(prevQ => {
+        const nextQ = initialQuestions.map((q, idx) => ({
+          id: prevQ[idx]?.id ?? uuidv4(),
+          text: q.text,
+          options: q.options,
+          correctAnswerIndex: q.correctAnswerIndex,
+          explanation: q.explanation,
+          timer: prevQ[idx]?.timer ?? 30,
+        }));
+        pushRevision('Forge Set Updated', nextQ);
+        return nextQ;
+      });
     }
     prevInitialRef.current = initialQuestions;
   }, [initialQuestions]);
@@ -264,7 +307,9 @@ export function QuestionReviewPanel({ initialQuestions, difficulty, onRegenerate
 
   const saveEditing = () => {
     if (!editForm) return;
-    setQuestions(questions.map(q => q.id === editForm.id ? editForm : q));
+    const nextQ = questions.map(q => q.id === editForm.id ? editForm : q);
+    pushRevision(`Edited Q${questions.findIndex(q => q.id === editForm.id) + 1}`, nextQ);
+    setQuestions(nextQ);
     setEditingId(null);
     setEditForm(null);
   };
@@ -363,11 +408,56 @@ export function QuestionReviewPanel({ initialQuestions, difficulty, onRegenerate
             <Badge variant="outline" className="uppercase tracking-widest text-[10px]">Level: {difficulty}</Badge>
           </div>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" onClick={() => setShowHistory(v => !v)} className="gap-1.5">
+              <History className="w-3.5 h-3.5" /> History ({revisions.length})
+            </Button>
             <Button variant="ghost" size="sm" onClick={onEditSettings}>Edit Parameters</Button>
             <Button variant="outline" size="sm" onClick={onRegenerate} className="text-primary">Regenerate Questions</Button>
         </div>
       </div>
+
+      {showHistory && (
+        <div className="rounded-lg border border-border/50 bg-card p-4 space-y-2 animate-in">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+              <History className="w-3.5 h-3.5" /> Version History &amp; Diff
+            </span>
+            <button type="button" onClick={() => setShowHistory(false)} className="text-xs text-muted-foreground hover:text-foreground">
+              Close
+            </button>
+          </div>
+          <div className="space-y-1.5 max-h-48 overflow-y-auto">
+            {revisions.map((rev, ri) => {
+              const diff = summarizeDiff(rev.questions, questions);
+              const totalChanges = diff.added + diff.modified + diff.removed;
+              return (
+                <div key={rev.id} className="flex items-center justify-between gap-3 rounded-md border border-border/30 bg-muted/20 px-3 py-2 text-xs">
+                  <div className="min-w-0">
+                    <p className="font-medium truncate">{rev.label} {ri === 0 && <Badge variant="secondary" className="ml-1 text-[10px]">Latest</Badge>}</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      {rev.questions.length} Qs · {new Date(rev.createdAt).toLocaleTimeString()} · {totalChanges === 0 ? 'Matches current' : `+${diff.added} / ~${diff.modified} / -${diff.removed}`}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={totalChanges === 0}
+                    onClick={() => {
+                      setQuestions(rev.questions.map((q) => ({ ...q, options: [...q.options] })));
+                      toast({ title: 'Revision Restored', description: `Reverted to "${rev.label}".` });
+                    }}
+                    className="h-7 px-2 text-xs gap-1 shrink-0"
+                  >
+                    <RotateCcw className="w-3 h-3" /> Restore
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Phase 2 batch actions — pure text transforms, no AI calls */}
       <div className="flex flex-wrap items-center gap-2 p-3 bg-background border border-border/40 rounded-lg">
@@ -435,7 +525,7 @@ export function QuestionReviewPanel({ initialQuestions, difficulty, onRegenerate
                       onValueChange={val => setEditForm({...editForm, correctAnswerIndex: parseInt(val)})}
                       className="flex gap-4"
                     >
-                      {[0,1,2,3].map(i => (
+                      {editForm.options.map((_, i) => (
                         <div key={i} className="flex items-center space-x-2">
                           <RadioGroupItem value={String(i)} id={`edit-q-${q.id}-opt-${i}`} />
                           <Label htmlFor={`edit-q-${q.id}-opt-${i}`}>{String.fromCharCode(65 + i)}</Label>
