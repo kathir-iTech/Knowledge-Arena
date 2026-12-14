@@ -14,6 +14,12 @@ import { useToast } from '@/hooks/use-toast';
 const SPECIAL_PAGES = ['/kicked', '/cheating-detected'];
 const PUBLIC_IMMEDIATE_ROUTES = ['/', '/login', ...SPECIAL_PAGES];
 
+// Isolates Next.js lazy Flight `_payload` children inside a function component boundary so
+// synchronous Suspense replay (`iw`) cannot re-enter host `<div>` hydration and trigger #418.
+function RouteContent({ children }: { children: React.ReactNode }) {
+  return <>{children}</>;
+}
+
 export function ClientLayout({ children }: { children: React.ReactNode }) {
   const { user, isLoading, authError, clearAuthError, logout } = useAuth();
   const pathname = usePathname();
@@ -118,7 +124,9 @@ export function ClientLayout({ children }: { children: React.ReactNode }) {
       <OfflineDetector />
       {user && <SessionTimeout />}
       {skipNav}
-      <div key={pathname} className="animate-in-fast">{children}</div>
+      <div key={pathname} className="animate-in-fast">
+        <RouteContent>{children}</RouteContent>
+      </div>
     </>
   );
 }

@@ -73,7 +73,7 @@ try {
     fetch(`${BASE_URL}/api/rate-limit/check`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'login', identifier: 'warmup@test.local' }),
+      body: JSON.stringify({ type: 'warmup' }),
     }).catch(() => {}),
   ]);
 

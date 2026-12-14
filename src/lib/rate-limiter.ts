@@ -103,7 +103,7 @@ class FirestoreRateLimiter {
 export const rateLimiter = new FirestoreRateLimiter();
 
 export const Limits = {
-  LOGIN_PER_IP: { maxRequests: 5, windowMs: 60000, message: 'Too many login attempts. Please wait 1 minute.' },
+  LOGIN_PER_IP: { maxRequests: 25, windowMs: 60000, message: 'Too many login attempts from this network. Please wait 1 minute.' },
   LOGIN_PER_EMAIL: { maxRequests: 5, windowMs: 60000, message: 'Too many login attempts for this account. Please wait 1 minute.' },
   SIGNUP_PER_IP: { maxRequests: 5, windowMs: 60000, message: 'Too many signup attempts. Please wait 1 minute.' },
   AI_API_PER_USER: { maxRequests: 10, windowMs: 60000, message: 'AI request limit reached (10/min). Please wait.' },

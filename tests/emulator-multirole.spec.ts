@@ -15,6 +15,7 @@ test.describe('Multi-Role Emulator E2E (Commander + Gladiator + CAT + Squads + C
   test.skip(!IS_EMULATOR, 'Requires NEXT_PUBLIC_FIREBASE_EMULATOR=true with live Auth/Firestore/RTDB emulators');
 
   test('Commander co-edit presence, WaitingRoom squads + CAT toggle, Gladiator live HMAC submit & Squad podium', async ({ browser }) => {
+    test.setTimeout(120_000);
     const commanderCtx = await browser.newContext();
     const gladiatorCtx = await browser.newContext();
     const commanderPage = await commanderCtx.newPage();

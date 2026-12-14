@@ -1,16 +1,15 @@
-'use client';
-
 import Link from 'next/link';
-import { Suspense } from 'react';
-import { useSearchParams } from 'next/navigation';
 import { ArrowLeft, BrainCircuit, Sparkles } from 'lucide-react';
-import { Skeleton } from '@/components/ui/skeleton';
 import { LoginForm } from '@/components/auth/LoginForm';
 import { getDemoAccount } from '@/lib/demo-accounts';
 
-function LoginPageContent() {
-  const searchParams = useSearchParams();
-  const demoRole = (searchParams.get('demo') || '') as 'executive' | 'commander' | 'gladiator' | '';
+export default async function LoginPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ demo?: string }>;
+}) {
+  const resolved = await searchParams;
+  const demoRole = (resolved?.demo || '') as 'executive' | 'commander' | 'gladiator' | '';
   const demoAccount = demoRole ? getDemoAccount(demoRole) : undefined;
 
   return (
@@ -36,15 +35,7 @@ function LoginPageContent() {
           </div>
         )}
 
-        <Suspense fallback={
-          <div className="space-y-4">
-            <Skeleton className="h-11 w-full rounded-[12px]" />
-            <Skeleton className="h-11 w-full rounded-[12px]" />
-            <Skeleton className="h-11 w-28 mx-auto rounded-[12px]" />
-          </div>
-        }>
-          <LoginForm initialValues={{ email: demoAccount?.email, password: demoAccount?.password }} />
-        </Suspense>
+        <LoginForm initialValues={{ email: demoAccount?.email, password: demoAccount?.password }} />
 
         <div className="text-center">
           <Link href="/" className="inline-flex items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground">
@@ -54,13 +45,5 @@ function LoginPageContent() {
         </div>
       </div>
     </main>
-  );
-}
-
-export default function LoginPage() {
-  return (
-    <Suspense>
-      <LoginPageContent />
-    </Suspense>
   );
 }
