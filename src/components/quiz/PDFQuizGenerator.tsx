@@ -9,7 +9,7 @@ import { Slider } from '@/components/ui/slider';
 import { FileText, Loader2, Upload, X, Sparkles, AlertCircle, Key, RefreshCw, Check, Clock } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { createForgeJob, runForgeTick } from '@/ai/flows/generate-quiz-pdf-flow';
-import { prepareDocuments, type PreparedDocument } from '@/lib/prepare-documents';
+import { prepareDocuments, PrepareError, type PreparedDocument } from '@/lib/prepare-documents';
 import { useToast } from '@/hooks/use-toast';
 import { useFirebase } from '@/firebase';
 
@@ -245,6 +245,7 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       if (!mountedRef.current || timedOut) return;
       setStage('error');
       const raw = err instanceof Error ? err.message : "Unable to generate questions. Please retry.";
+      const errorCode = err instanceof PrepareError ? err.code : '';
       let msg = raw;
       let failedStep = 2;
       let guidance = 'Please retry. If it persists, try a different PDF or reduce the question count.';
@@ -255,9 +256,14 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       } else if (raw.includes("413") || raw.includes("FUNCTION_PAYLOAD_TOO_LARGE") || raw.includes("payload too large")) {
         msg = "The extracted content still exceeded the server's 4.5 MB data limit. This usually means a very large scanned document. Try a shorter document or fewer scanned/image pages.";
         failedStep = 1; guidance = 'Use a shorter document, or reduce the number of scanned/image pages.';
-      } else if (raw.includes("CLIENT_EXTRACT") || raw.includes("Could not unzip") || raw.includes("Could not load the PDF reader")) {
+      } else if (errorCode === 'PDF_READER_OFFLINE' || raw.toLowerCase().includes('appear to be offline')) {
         msg = raw;
-        failedStep = 0; guidance = 'Try a different file or re-export the document.';
+        failedStep = 0; guidance = 'Reconnect to the internet (and ensure DevTools Network throttling is not set to Offline), then click Retry.';
+      } else if (errorCode === 'PDF_READER_LOAD_FAILED' || errorCode === 'CLIENT_EXTRACT' || raw.includes("CLIENT_EXTRACT") || raw.includes("Could not unzip") || raw.includes("Could not load the PDF reader")) {
+        msg = raw;
+        failedStep = 0; guidance = errorCode === 'PDF_READER_LOAD_FAILED'
+          ? 'Check your connection or refresh the page, then click Retry.'
+          : 'Try a different file or re-export the document.';
       } else if (raw.includes("PDF_IMAGE_ONLY")) {
         msg = "This PDF appears to be scanned images with no text — try a text-based PDF or a different file.";
         failedStep = 0; guidance = 'This PDF has no selectable text layer (scanned images). Export the document as a text-based PDF or upload a different file.';

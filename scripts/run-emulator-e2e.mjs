@@ -8,6 +8,7 @@ const DEFAULT_SPECS = [
   'tests/landing.spec.ts',
   'tests/command-center.spec.ts',
   'tests/emulator-multirole.spec.ts',
+  'tests/pdf-forge-e2e.spec.ts',
 ];
 
 const extraArgs = process.argv.slice(2);

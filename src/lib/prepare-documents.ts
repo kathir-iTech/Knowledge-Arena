@@ -89,17 +89,31 @@ const MAX_TOTAL_IMAGES = 24;
 const IMAGE_CHUNK_BUDGET_BYTES = 700000;
 
 let pdfjsPromise: Promise<PdfJsModule> | null = null;
-async function getPdfJs(): Promise<PdfJsModule> {
+
+/**
+ * Lazily loads `pdfjs-dist` and configures its worker URL. Clears the cached
+ * promise on failure so clicking Retry after reconnecting can recover cleanly.
+ */
+export async function getPdfJs(
+  importer: () => Promise<PdfJsModule> = () => import('pdfjs-dist') as unknown as Promise<PdfJsModule>
+): Promise<PdfJsModule> {
   if (!pdfjsPromise) {
     pdfjsPromise = (async () => {
-      const mod = (await import('pdfjs-dist')) as unknown as PdfJsModule;
+      const mod = await importer();
       if (typeof window !== 'undefined') {
         mod.GlobalWorkerOptions.workerSrc = PDF_WORKER_SRC;
       }
       return mod;
-    })();
+    })().catch((err) => {
+      pdfjsPromise = null;
+      throw err;
+    });
   }
   return pdfjsPromise;
+}
+
+export function resetPdfJsCacheForTest(): void {
+  pdfjsPromise = null;
 }
 
 export function classifyFile(file: File): DocumentKind | null {
@@ -182,7 +196,20 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
   let pdfjs: PdfJsModule;
   try {
     pdfjs = await getPdfJs();
-  } catch {
+  } catch (err) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new PrepareError(
+        'PDF_READER_OFFLINE',
+        'You appear to be offline — could not load the PDF reader in this browser.'
+      );
+    }
+    const detail = err instanceof Error ? err.message : '';
+    if (/ChunkLoadError|Loading chunk|Failed to fetch dynamically imported module/i.test(detail)) {
+      throw new PrepareError(
+        'PDF_READER_LOAD_FAILED',
+        'Could not load the PDF reader in this browser (network or app update interrupted the download).'
+      );
+    }
     throw new PrepareError('CLIENT_EXTRACT', 'Could not load the PDF reader in this browser.');
   }
 
@@ -192,6 +219,7 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
   try {
     doc = await loadingTask.promise;
   } catch (e) {
+    await loadingTask.destroy().catch(() => {});
     const msg = e instanceof Error ? e.message : String(e);
     const lower = msg.toLowerCase();
     if (lower.includes('encrypt') || lower.includes('password') || lower.includes('permission')) {
@@ -199,6 +227,12 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
     }
     if (lower.includes('invalid') || lower.includes('corrupt') || lower.includes('format')) {
       throw new PrepareError('PDF_CORRUPTED', 'This PDF appears to be invalid or corrupt.');
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new PrepareError(
+        'PDF_READER_OFFLINE',
+        'You appear to be offline — could not load the PDF reader worker in this browser.'
+      );
     }
     throw new PrepareError('CLIENT_EXTRACT', `Unable to read the PDF: ${msg}`);
   }
