@@ -30,7 +30,12 @@ jobs:
 
       - run: npm run typecheck
 
-      - run: npm run build
+      - run: npm run lint
+
+      - run: npm run test:unit
+
+      - name: Verify production build
+        run: npm run build
         env:
           GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
 
@@ -40,5 +45,10 @@ jobs:
       - name: Install Firebase CLI
         run: npm install -g firebase-tools
 
-      - name: Run Playwright test suite (emulator, gating)
-        run: npx firebase emulators:exec --only firestore,auth --project demo-test "npx playwright test tests/phase114-responsive.spec.ts tests/landing.spec.ts tests/phase113-e2e.spec.ts tests/command-center.spec.ts --reporter=list"
+      - name: Build emulator bundle for Playwright
+        run: npm run build
+        env:
+          NEXT_PUBLIC_FIREBASE_EMULATOR: 'true'
+
+      - name: Run Playwright test suite (Auth + Firestore + RTDB emulators)
+        run: npx firebase emulators:exec --only auth,firestore,database --project demo-quorena "node scripts/run-emulator-e2e.mjs tests/battle-idempotency.spec.ts tests/phase114-responsive.spec.ts tests/phase113-e2e.spec.ts tests/landing.spec.ts tests/command-center.spec.ts tests/emulator-multirole.spec.ts --reporter=list"
