@@ -1,9 +1,9 @@
 
 "use client";
 
-import React, { useEffect, useRef, Suspense } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { useAuth } from '@/hooks/useAuth';
-import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import { LoadingScreen } from '@/components/LoadingScreen';
 import { SessionTimeout } from '@/components/session-timeout';
 import { OfflineDetector } from '@/components/offline-detector';
@@ -12,14 +12,16 @@ import { ROLE_HOME, isValidRole } from '@/lib/auth-redirect';
 import { useToast } from '@/hooks/use-toast';
 
 const SPECIAL_PAGES = ['/kicked', '/cheating-detected'];
+const PUBLIC_IMMEDIATE_ROUTES = ['/', '/login', ...SPECIAL_PAGES];
 
-function ClientLayoutInner({ children }: { children: React.ReactNode }) {
+export function ClientLayout({ children }: { children: React.ReactNode }) {
   const { user, isLoading, authError, clearAuthError, logout } = useAuth();
   const pathname = usePathname();
-  const searchParams = useSearchParams();
   const router = useRouter();
   const { toast } = useToast();
   const redirecting = useRef<string | null>(null);
+  const isImmediatePublicRoute =
+    PUBLIC_IMMEDIATE_ROUTES.includes(pathname) || pathname.startsWith('/battle');
 
   useEffect(() => {
     if (isLoading) return;
@@ -67,8 +69,8 @@ function ClientLayoutInner({ children }: { children: React.ReactNode }) {
 
     if (currentPath === '/') {
       const base = ROLE_HOME[user.role] || ROLE_HOME.gladiator;
-      const qs = searchParams.toString();
-      target = qs ? `${base}?${qs}` : base;
+      const rawSearch = typeof window !== 'undefined' ? window.location.search : '';
+      target = rawSearch ? `${base}${rawSearch}` : base;
     } else if (currentPath === '/login') {
       target = ROLE_HOME[user.role] || ROLE_HOME.gladiator;
     } else {
@@ -90,7 +92,7 @@ function ClientLayoutInner({ children }: { children: React.ReactNode }) {
     }
 
     redirecting.current = null;
-  }, [user, isLoading, pathname, searchParams, router, logout, toast]);
+  }, [user, isLoading, pathname, router, logout, toast]);
 
   if (authError) {
     return (
@@ -105,33 +107,18 @@ function ClientLayoutInner({ children }: { children: React.ReactNode }) {
     );
   }
 
-  if (isLoading) {
+  if (isLoading && !isImmediatePublicRoute) {
     return <LoadingScreen message="Authenticating..." />;
   }
 
   const skipNav = <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50 focus:bg-background focus:text-foreground focus:px-4 focus:py-2 focus:rounded-md focus:shadow-lg focus:outline-none focus:ring-2 focus:ring-primary">Skip to main content</a>;
 
-  const shared = (
+  return (
     <>
       <OfflineDetector />
       {user && <SessionTimeout />}
       {skipNav}
       <div key={pathname} className="animate-in-fast">{children}</div>
     </>
-  );
-
-  if (SPECIAL_PAGES.includes(pathname)) return shared;
-  if (!user && (pathname === '/' || pathname === '/login')) return shared;
-  if (user && pathname.startsWith('/battle')) return shared;
-  if (user) return shared;
-
-  return shared;
-}
-
-export function ClientLayout({ children }: { children: React.ReactNode }) {
-  return (
-    <Suspense>
-      <ClientLayoutInner>{children}</ClientLayoutInner>
-    </Suspense>
   );
 }
