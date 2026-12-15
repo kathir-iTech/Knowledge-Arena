@@ -10,6 +10,10 @@ import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { ExecutiveOnboarding } from '@/components/onboarding/ExecutiveOnboarding';
 import { GlobalSearch } from '@/components/GlobalSearch';
 
+function RouteContent({ children }: { children: React.ReactNode }) {
+  return <>{children}</>;
+}
+
 export default function ExecutiveLayout({ children }: { children: React.ReactNode }) {
   const { user, isLoading } = useAuth();
   const router = useRouter();
@@ -35,7 +39,7 @@ export default function ExecutiveLayout({ children }: { children: React.ReactNod
           <GlobalSearch />
           <main id="main-content" tabIndex={-1} className="flex-1 focus:outline-none">
             <ExecutiveOnboarding />
-            {children}
+            <RouteContent>{children}</RouteContent>
           </main>
         </SidebarInset>
       </SidebarProvider>

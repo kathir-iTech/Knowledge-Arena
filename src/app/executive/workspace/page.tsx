@@ -186,6 +186,7 @@ function formatDate(ts: number): string {
 const systemIcons: Record<string, React.ElementType> = {
   auth: Shield,
   firestore: Database,
+  rtdb: Activity,
   messaging: MessageSquare,
   ai: BrainCircuit,
   storage: HardDrive,
@@ -194,9 +195,10 @@ const systemIcons: Record<string, React.ElementType> = {
 const systemLabels: Record<string, string> = {
   auth: 'Authentication',
   firestore: 'Firestore',
+  rtdb: 'Realtime DB',
   messaging: 'Messaging',
   ai: 'AI Services',
-  storage: 'Storage',
+  storage: 'Storage (Spark BYOK)',
 };
 
 const systemStatusConfig = {
@@ -788,7 +790,7 @@ export default function ExecutiveWorkspacePage() {
                       <p className="text-[10px] font-mono text-muted-foreground max-w-[180px] truncate">{stats.storage.bucket}</p>
                     </>
                   ) : (
-                    <p className="text-xs font-medium text-warning">Not configured</p>
+                    <p className="text-xs font-medium text-muted-foreground">Spark BYOK (Optional)</p>
                   )}
                 </div>
               </div>

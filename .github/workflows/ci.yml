@@ -11,9 +11,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -51,4 +51,4 @@ jobs:
           NEXT_PUBLIC_FIREBASE_EMULATOR: 'true'
 
       - name: Run Playwright test suite (Auth + Firestore + RTDB emulators)
-        run: npx firebase emulators:exec --only auth,firestore,database --project demo-quorena "node scripts/run-emulator-e2e.mjs tests/battle-idempotency.spec.ts tests/phase114-responsive.spec.ts tests/phase113-e2e.spec.ts tests/landing.spec.ts tests/command-center.spec.ts tests/pdf-forge-e2e.spec.ts tests/emulator-multirole.spec.ts --reporter=list"
+        run: npx firebase emulators:exec --only auth,firestore,database --project demo-quorena "node scripts/run-emulator-e2e.mjs tests/battle-idempotency.spec.ts tests/phase114-responsive.spec.ts tests/phase113-e2e.spec.ts tests/landing.spec.ts tests/command-center.spec.ts tests/pdf-forge-e2e.spec.ts tests/diagnostic.spec.ts tests/emulator-multirole.spec.ts --reporter=list"

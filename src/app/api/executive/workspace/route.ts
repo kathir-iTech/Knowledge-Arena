@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
-import { getAdminDb, getAdminAuth } from '@/lib/firebase-admin';
+import { getAdminDb, getAdminAuth, getAdminRtdb } from '@/lib/firebase-admin';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getConfiguredKeys, getKeyHealth } from '@/ai/key-resolver';
 
@@ -53,9 +53,20 @@ async function getSystemHealth() {
     checks.ai = { status: 'warning' };
   }
 
-  // Storage — verify Firebase storage bucket is configured
-  const hasStorageBucket = !!process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET;
-  checks.storage = hasStorageBucket ? { status: 'healthy' } : { status: 'warning' };
+  // Realtime Database — lightweight presence read with bounded timeout
+  try {
+    const start = Date.now();
+    await Promise.race([
+      getAdminRtdb().ref('presence').limitToFirst(1).once('value'),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('RTDB probe timeout')), 4000)),
+    ]);
+    checks.rtdb = { status: 'healthy', latency: Date.now() - start };
+  } catch {
+    checks.rtdb = { status: 'offline' };
+  }
+
+  // Storage — Cloud Storage is optional/unused on Firebase Spark BYOK (zero runtime dependency)
+  checks.storage = { status: 'healthy' };
 
   return checks;
 }

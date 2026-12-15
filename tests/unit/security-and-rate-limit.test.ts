@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sanitizeRateLimitKey, getClientIp, buildRateLimitHeaders } from '@/lib/rate-limiter';
 import { isSecureRequest, isSameOriginRequest, cookieOptions } from '@/lib/session-cookie';
+import { mapAiRouteError } from '@/lib/ai-route-utils';
 import { NextRequest } from 'next/server';
 
 test('sanitizeRateLimitKey prevents Firestore path traversal and handles oversized keys', () => {
@@ -64,4 +65,37 @@ test('session-cookie enforces same-origin CSRF checks and protocol-aware secure 
 
   const localHttpReq = new NextRequest('http://127.0.0.1:3000/api/auth/session');
   assert.equal(isSecureRequest(localHttpReq), false);
+});
+
+test('mapAiRouteError maps missing key, quota exhaustion, rate limits, timeouts, and disabled errors consistently', async () => {
+  const opts = {
+    rateLimitCode: 'COPILOT_RATE_LIMITED',
+    rateLimitMessage: 'Rate limited. Try again in a minute.',
+    timeoutMessage: 'Copilot timed out. Please try again.',
+  };
+
+  const missing = mapAiRouteError('GEMINI_API_KEY_MISSING: No Gemini API keys configured.', opts);
+  assert.equal(missing.status, 503);
+  assert.deepEqual(await missing.json(), {
+    error: 'Gemini AI API key is not configured on the server.',
+    code: 'GEMINI_API_KEY_MISSING',
+  });
+
+  const disabled = mapAiRouteError('AI_DISABLED', opts);
+  assert.equal(disabled.status, 403);
+
+  const rl = mapAiRouteError('COPILOT_RATE_LIMITED', opts);
+  assert.equal(rl.status, 429);
+  assert.equal(rl.headers.get('Retry-After'), '60');
+
+  const quota = mapAiRouteError('ALL_GEMINI_KEYS_EXHAUSTED: Retry after ~42s.', opts);
+  assert.equal(quota.status, 429);
+  assert.equal(quota.headers.get('Retry-After'), '42');
+  assert.equal((await quota.json()).retryAfter, 42);
+
+  const timeout = mapAiRouteError('COPILOT_TIMEOUT', opts);
+  assert.equal(timeout.status, 504);
+
+  const unknown = mapAiRouteError('UNEXPECTED_FAILURE', opts);
+  assert.equal(unknown.status, 500);
 });

@@ -7,6 +7,7 @@ import {
   PS_BLOCKED,
 } from '@/lib/constants';
 import { runExplanationGeneration } from '@/ai/internal/ai-handlers';
+import { mapAiRouteError } from '@/lib/ai-route-utils';
 import { createHash } from 'crypto';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
@@ -141,16 +142,11 @@ export async function POST(req: NextRequest) {
     });
 
     if (result.error) {
-      if (result.error.includes('AI_DISABLED')) return NextResponse.json({ error: 'AI features are currently disabled by an administrator.' }, { status: 403 });
-      if (result.error === 'UNAUTHORIZED') return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-      if (result.error === 'EXPLANATION_RATE_LIMITED') return NextResponse.json({ error: Limits.AI_EXPLANATION_PER_USER.message, retryAfter: 60 }, { status: 429, headers: { 'Retry-After': '60', 'X-RateLimit-Remaining': '0' } });
-      if (result.error === 'EXPLANATION_TIMEOUT' || result.error.includes('TIMEOUT')) return NextResponse.json({ error: 'Explanation generation timed out. Please try again.' }, { status: 504 });
-      if (result.error.includes('GEMINI_QUOTA_EXCEEDED') || result.error.includes('ALL_GEMINI_KEYS_EXHAUSTED') || result.error.includes('quota_exceeded')) {
-        const m = result.error.match(/retry after ~?(\d+)s/i);
-        const retryAfter = m ? parseInt(m[1], 10) : 60;
-        return NextResponse.json({ error: 'AI quota exhausted. Please wait a few minutes before retrying.', retryAfter }, { status: 429, headers: { 'Retry-After': String(retryAfter), 'X-RateLimit-Remaining': '0' } });
-      }
-      return NextResponse.json({ error: result.error }, { status: 500 });
+      return mapAiRouteError(result.error, {
+        rateLimitCode: 'EXPLANATION_RATE_LIMITED',
+        rateLimitMessage: Limits.AI_EXPLANATION_PER_USER.message,
+        timeoutMessage: 'Explanation generation timed out. Please try again.',
+      });
     }
 
     const sources = result.sources ?? [];

@@ -9,7 +9,11 @@ function initDatabaseUrl(): string {
   if (process.env.FIREBASE_DATABASE_EMULATOR_HOST) {
     return `http://${process.env.FIREBASE_DATABASE_EMULATOR_HOST}/?ns=${EMULATOR_PROJECT_ID}-default-rtdb`;
   }
-  return process.env.FIREBASE_DATABASE_URL || firebaseConfig.databaseURL;
+  return (
+    process.env.FIREBASE_DATABASE_URL?.trim() ||
+    process.env.NEXT_PUBLIC_FIREBASE_DATABASE_URL?.trim() ||
+    firebaseConfig.databaseURL
+  );
 }
 
 function loadServiceAccountKey(): string | null {

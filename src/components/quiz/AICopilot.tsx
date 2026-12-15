@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
@@ -8,7 +8,8 @@ import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { useToast } from '@/hooks/use-toast';
 import { useFirebase } from '@/firebase';
-import { Sparkles, Send, Loader2, Lightbulb, Copy, Check, Wand2, MessageSquare, Undo2, Redo2 } from 'lucide-react';
+import { useAuth } from '@/hooks/useAuth';
+import { Sparkles, Send, Loader2, Lightbulb, Copy, Check, Wand2, MessageSquare, Undo2, Redo2, AlertCircle, ExternalLink } from 'lucide-react';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 
@@ -42,17 +43,49 @@ function estimateTokens(text: string): number {
 
 export function AICopilot({ titleContext, questionContext, domain: domainProp, difficulty: difficultyProp, onApplyQuestion, className, compact }: AICopilotProps) {
   const { auth } = useFirebase();
+  const { user } = useAuth();
   const { toast } = useToast();
   const [message, setMessage] = useState('');
   const [domain, setDomain] = useState(domainProp || '');
   const [difficulty, setDifficulty] = useState<'easy' | 'moderate' | 'hard' | ''>(difficultyProp || '');
   const [loading, setLoading] = useState(false);
+  const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
   const [result, setResult] = useState<{ suggestion: string; generatedQuestion: CopilotQuestion | null } | null>(null);
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(!compact);
   // Phase 2: local generation stack (undo/redo) — pure client state, no server change.
   const [generationStack, setGenerationStack] = useState<CopilotHistoryEntry[]>([]);
   const [stackIndex, setStackIndex] = useState(-1);
+
+  useEffect(() => {
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      setAiConfigured(null);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const token = await currentUser.getIdToken();
+        const res = await fetch('/api/copilot', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (!cancelled && typeof data?.configured === 'boolean') {
+          setAiConfigured(data.configured);
+        }
+      } catch {
+        // Ignore transient status probe failures
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [auth, user?.id]);
+
+  const isMissingKey = Boolean(auth.currentUser) && aiConfigured === false;
+  const isInputDisabled = loading || !auth.currentUser || isMissingKey;
 
   const handleAsk = async () => {
     const trimmed = message.trim();
@@ -80,7 +113,12 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Copilot failed');
+      if (!res.ok) {
+        if (res.status === 503 || data.code === 'GEMINI_API_KEY_MISSING') {
+          setAiConfigured(false);
+        }
+        throw new Error(data.error || 'Copilot failed');
+      }
       const entry: CopilotHistoryEntry = {
         userMessage: trimmed,
         suggestion: data.suggestion,
@@ -141,6 +179,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
   if (compact && !expanded) {
     return (
       <button
+        type="button"
         onClick={() => setExpanded(true)}
         className={cn('group flex items-center gap-2 w-full p-3 rounded-[12px] border border-primary/20 bg-primary/5 hover:bg-primary/10 transition-colors text-sm font-medium', className)}
       >
@@ -161,7 +200,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
           AI Copilot
           <Badge variant="outline" className="text-[10px] ml-auto">Gemini AI</Badge>
           {compact && (
-            <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => setExpanded(false)}>
+            <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => setExpanded(false)}>
               Minimize
             </Button>
           )}
@@ -185,7 +224,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
             onChange={(e) => setMessage(e.target.value)}
             placeholder="E.g. 'Rephrase this to be more challenging' or 'Generate a question about photosynthesis'"
             className="min-h-[72px] text-sm"
-            disabled={loading}
+            disabled={isInputDisabled}
           />
           {/* Phase 2: domain + difficulty few-shot templating controls */}
           <div className="flex gap-2">
@@ -195,14 +234,14 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
               placeholder="Domain (e.g. Biology)"
               maxLength={80}
               className="h-8 text-xs flex-1"
-              disabled={loading}
+              disabled={isInputDisabled}
               aria-label="Copilot domain"
             />
             <select
               value={difficulty}
               onChange={(e) => setDifficulty(e.target.value as 'easy' | 'moderate' | 'hard' | '')}
               className="h-8 text-xs rounded-md border border-input bg-background px-2"
-              disabled={loading}
+              disabled={isInputDisabled}
               aria-label="Copilot difficulty"
             >
               <option value="">Auto difficulty</option>
@@ -212,11 +251,11 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
             </select>
           </div>
           <div className="flex gap-2">
-            <Button onClick={handleAsk} disabled={loading || !message.trim()} size="sm" className="flex-1">
+            <Button type="button" onClick={handleAsk} disabled={isInputDisabled || !message.trim()} size="sm" className="flex-1">
               {loading ? <Loader2 className="w-3.5 h-3.5 mr-2 animate-spin" /> : <Send className="w-3.5 h-3.5 mr-2" />}
-              {loading ? 'Asking Copilot...' : 'Ask Copilot'}
+              {loading ? 'Asking Copilot...' : isMissingKey ? 'Copilot Disabled' : 'Ask Copilot'}
             </Button>
-            <Button variant="outline" size="sm" onClick={() => setMessage('')} disabled={loading || !message}>
+            <Button type="button" variant="outline" size="sm" onClick={() => setMessage('')} disabled={isInputDisabled || !message}>
               Clear
             </Button>
           </div>
@@ -224,8 +263,10 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
             {['Make it harder', 'Suggest 4 options', 'Simplify wording', 'Add explanation'].map((s) => (
               <button
                 key={s}
+                type="button"
+                disabled={isInputDisabled}
                 onClick={() => setMessage(s)}
-                className="text-[11px] px-2 py-1 rounded-full border border-border bg-background hover:bg-muted transition-colors"
+                className="text-[11px] px-2 py-1 rounded-full border border-border bg-background hover:bg-muted transition-colors disabled:opacity-50 disabled:pointer-events-none"
               >
                 {s}
               </button>
@@ -254,6 +295,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
             {/* Phase 2: local generation stack undo/redo + token estimate */}
             <div className="flex items-center gap-2">
               <Button
+                type="button"
                 variant="outline"
                 size="sm"
                 className="h-7 px-2 text-[11px]"
@@ -264,6 +306,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
                 <Undo2 className="w-3 h-3 mr-1" /> Undo
               </Button>
               <Button
+                type="button"
                 variant="outline"
                 size="sm"
                 className="h-7 px-2 text-[11px]"
@@ -280,7 +323,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
             <div className="flex items-start gap-2 p-3 rounded-[10px] bg-primary/5 border border-primary/15">
               <Lightbulb className="w-4 h-4 text-primary mt-0.5 shrink-0" />
               <p className="text-sm leading-relaxed">{result.suggestion}</p>
-              <Button variant="ghost" size="icon" className="h-6 w-6 shrink-0" onClick={() => handleCopy(result.suggestion)}>
+              <Button type="button" variant="ghost" size="icon" className="h-6 w-6 shrink-0" onClick={() => handleCopy(result.suggestion)}>
                 {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
               </Button>
             </div>
@@ -312,11 +355,11 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
                 )}
                 <div className="flex gap-2">
                   {onApplyQuestion && (
-                    <Button size="sm" onClick={() => onApplyQuestion(result.generatedQuestion!)} className="flex-1">
+                    <Button type="button" size="sm" onClick={() => onApplyQuestion(result.generatedQuestion!)} className="flex-1">
                       <Wand2 className="w-3.5 h-3.5 mr-1.5" /> Use this question
                     </Button>
                   )}
-                  <Button size="sm" variant="outline" onClick={() => handleCopy(JSON.stringify(result.generatedQuestion, null, 2))}>
+                  <Button type="button" size="sm" variant="outline" onClick={() => handleCopy(JSON.stringify(result.generatedQuestion, null, 2))}>
                     <Copy className="w-3.5 h-3.5 mr-1.5" /> Copy JSON
                   </Button>
                 </div>
@@ -325,9 +368,31 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
           </div>
         )}
 
-        {/* TODO if API key missing: show disabled state with docs link — no silent dead UI */}
         {!auth.currentUser && (
           <p className="text-[11px] text-muted-foreground">Sign in as Commander to use the Copilot (Gemini free-tier).</p>
+        )}
+        {isMissingKey && (
+          <div
+            role="status"
+            className="flex items-start gap-2.5 rounded-[10px] border border-warning/30 bg-warning/10 p-3 text-xs text-foreground"
+          >
+            <AlertCircle className="w-4 h-4 text-warning shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="space-y-1">
+              <p className="font-medium">Gemini API key missing on server</p>
+              <p className="text-[11px] text-muted-foreground leading-relaxed">
+                Configure <span className="font-mono">GEMINI_API_KEYS</span> or{' '}
+                <span className="font-mono">GOOGLE_GENERATIVE_AI_API_KEY</span> in your deployment environment to enable AI Copilot.
+              </p>
+              <a
+                href="https://aistudio.google.com/app/apikey"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+              >
+                Create Gemini API key <ExternalLink className="w-3 h-3" aria-hidden="true" />
+              </a>
+            </div>
+          </div>
         )}
       </CardContent>
     </Card>

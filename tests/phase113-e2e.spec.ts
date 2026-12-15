@@ -124,29 +124,26 @@ test.describe('Phase 113 — Full End-to-End Loop (Step 4)', () => {
     expect(res.status()).toBe(401);
   });
 
-  // ─── Live-only tests — skipped unless QA_BASE_URL is vercel.app or QA_LIVE=true ───
+  // ─── Live-only tests — run when QA_LIVE / vercel.app AND live Commander creds are set ───
   test.describe('Live deployed verification (requires QA_BASE_URL + credentials)', () => {
-    test.skip(!LIVE_QA, 'Skipped — not a live Vercel run (set QA_BASE_URL to vercel.app to enable)');
+    const cmdEmail = process.env.QA_COMMANDER_EMAIL || '';
+    const cmdPassword = process.env.QA_COMMANDER_PASSWORD || '';
+    test.skip(
+      !LIVE_QA || !cmdEmail || !cmdPassword,
+      'Skipped — requires live Vercel URL and QA_COMMANDER_EMAIL / QA_COMMANDER_PASSWORD'
+    );
 
-    test('Live: PDF Forge upload via UI (requires Commander auth)', async ({ page }) => {
-      // This would be a full UI flow: login as Commander, navigate to /create-quiz,
-      // upload a real PDF (multi-page), wait for generation, verify questions appear.
-      // Implemented as a manual checklist when credentials are available; automated
-      // run requires EXECUTIVE/COMMANDER test accounts.
-      // Steps:
-      // 1. Executive creates Commander via /api/admin/users
-      // 2. Commander logs in, goes to /create-quiz → AI Forge tab
-      // 3. Uploads tests/fixtures/sample-3page.pdf (text-only)
-      // 4. Waits for Gemini response (or mocked) and verifies at least 3 questions returned
-      // 5. Reviews/publishes as arena, captures room code
-      // 6. Gladiator joins via /battle/{roomCode}
-      // 7. Battle runs to completion (evaluate → advance cycle)
-      // 8. Leaderboard shows correct scores
-      // 9. Mind map generates (POST /api/quiz/mindmap) returns nodes
-      // 10. Wrong-answer explanation generates
-      // 11. Battle appears in Gladiator history
-      // Currently UNVERIFIED on production — see AUDIT.md §6.
-      expect(true).toBeTruthy();
+    test('Live: PDF Forge UI loads for authenticated Commander without worker errors', async ({ page }) => {
+      const consoleErrors: string[] = [];
+      page.on('pageerror', e => consoleErrors.push(e.message));
+      await page.goto(`${BASE_URL}/login`, { waitUntil: 'networkidle' });
+      await page.locator('input[name="email"]').fill(cmdEmail);
+      await page.locator('input[type="password"]').fill(cmdPassword);
+      await page.locator('button[type="submit"]').click();
+      await page.waitForURL(/\/commander/, { timeout: 30000 });
+      await page.goto(`${BASE_URL}/create-quiz?tab=forge`, { waitUntil: 'domcontentloaded' });
+      await expect(page.locator('text=Generate Questions')).toBeVisible({ timeout: 20000 });
+      expect(consoleErrors).toHaveLength(0);
     });
   });
 });

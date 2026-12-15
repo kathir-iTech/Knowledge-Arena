@@ -1,9 +1,30 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { runCopilotGeneration } from '@/ai/internal/ai-handlers';
+import { hasKeys } from '@/ai/key-resolver';
+import { mapAiRouteError } from '@/lib/ai-route-utils';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
 
 export const runtime = 'nodejs';
+
+export async function GET(req: NextRequest) {
+  try {
+    const authHeader = req.headers.get('authorization') || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const auth = await verifyFirebaseTokenWithAnyRole(bearer || req, ['executive', 'commander']);
+    if (!auth) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+    const configured = hasKeys();
+    return NextResponse.json(
+      { configured, status: configured ? 'ready' : 'missing_key' },
+      { headers: { 'Cache-Control': 'no-store' } }
+    );
+  } catch (err) {
+    console.error('[Copilot API GET] Error:', err);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+  }
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -54,18 +75,11 @@ export async function POST(req: NextRequest) {
     });
 
     if (result.error) {
-      const err = result.error;
-      if (err.includes('AI_DISABLED')) return NextResponse.json({ error: 'AI features are currently disabled by an administrator.' }, { status: 403 });
-      if (err === 'UNAUTHORIZED') return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-      if (err === 'COPILOT_RATE_LIMITED') return NextResponse.json({ error: 'Rate limited. Try again in a minute.', retryAfter: 60 }, { status: 429, headers: { 'Retry-After': '60', 'X-RateLimit-Remaining': '0' } });
-      if (err === 'COPILOT_TIMEOUT') return NextResponse.json({ error: 'Copilot timed out. Please try again.' }, { status: 504 });
-      if (err.includes('GEMINI_QUOTA_EXCEEDED') || err.includes('ALL_GEMINI_KEYS_EXHAUSTED') || err.includes('quota_exceeded')) {
-        const m = err.match(/retry after ~?(\d+)s/i);
-        const retryAfter = m ? parseInt(m[1], 10) : 60;
-        return NextResponse.json({ error: 'AI quota exhausted. Please wait a few minutes before retrying.', retryAfter }, { status: 429, headers: { 'Retry-After': String(retryAfter), 'X-RateLimit-Remaining': '0' } });
-      }
-      if (err.includes('TIMEOUT') || err.includes('timed out')) return NextResponse.json({ error: 'Copilot timed out. Please try again.' }, { status: 504 });
-      return NextResponse.json({ error: err }, { status: 500 });
+      return mapAiRouteError(result.error, {
+        rateLimitCode: 'COPILOT_RATE_LIMITED',
+        rateLimitMessage: 'Rate limited. Try again in a minute.',
+        timeoutMessage: 'Copilot timed out. Please try again.',
+      });
     }
 
     return NextResponse.json(result, {
