@@ -34,11 +34,11 @@ test.describe('Authentication Flow', () => {
     // Heading
     await expect(page.locator('h1')).toContainText('Quorena');
     // Subheading (matches live /login copy)
-    await expect(page.locator('p')).toContainText('Sign in to continue to the arena.');
+    await expect(page.getByText('Sign in to continue to the arena.')).toBeVisible();
     // Google Sign-In button
     await expect(page.locator('button:has-text("Continue with Google")')).toBeVisible();
-    // Staff Login separator
-    await expect(page.locator('span:has-text("Staff Login")')).toBeVisible();
+    // Staff Login section heading
+    await expect(page.locator('h2:has-text("Staff login")')).toBeVisible();
     // Email input
     await expect(page.locator('input[name="email"]')).toBeVisible();
     // Password input
@@ -167,9 +167,8 @@ test.describe('Special Pages', () => {
     await waitForApp(page);
 
     await page.locator('button:has-text("Return to Dashboard")').click();
-    await page.waitForTimeout(1000);
-    // Should redirect to gladiator/dashboard
-    expect(page.url()).toContain('/gladiator/dashboard');
+    await page.waitForURL(`${BASE_URL}/login`, { timeout: 10000 });
+    expect(page.url()).toBe(`${BASE_URL}/login`);
   });
 
   test('Cheating detected page renders correctly', async ({ page }) => {
@@ -177,8 +176,8 @@ test.describe('Special Pages', () => {
     await waitForApp(page);
 
     await expect(page.locator('h1')).toContainText('Access Denied');
-    await expect(page.locator('text=Your attempt to join was denied')).toBeVisible();
-    await expect(page.locator('text=Please contact your teacher')).toBeVisible();
+    await expect(page.getByText('Your attempt to enter the arena was denied')).toBeVisible();
+    await expect(page.getByText('Please contact your Commander')).toBeVisible();
     await expect(page.locator('button:has-text("Return to Dashboard")')).toBeVisible();
   });
 
@@ -187,16 +186,14 @@ test.describe('Special Pages', () => {
     await waitForApp(page);
 
     await page.locator('button:has-text("Return to Dashboard")').click();
-    await page.waitForTimeout(1000);
-    expect(page.url()).toContain('/gladiator/dashboard');
+    await page.waitForURL(`${BASE_URL}/login`, { timeout: 10000 });
+    expect(page.url()).toBe(`${BASE_URL}/login`);
   });
 
-  test('Force password change page — unauthenticated state', async ({ page }) => {
+  test('Force password change page — unauthenticated state redirects away', async ({ page }) => {
     await page.goto(`${BASE_URL}/force-password-change`);
-    await waitForApp(page);
-
-    // Should show message to sign in
-    await expect(page.locator('text=You must be signed in to change your password')).toBeVisible();
+    await page.waitForURL(url => url.toString() === `${BASE_URL}/` || url.toString() === `${BASE_URL}/login`, { timeout: 10000 });
+    expect([`${BASE_URL}/`, `${BASE_URL}/login`]).toContain(page.url());
   });
 
 });
@@ -206,27 +203,27 @@ test.describe('Portal Navigation (Unauthenticated)', () => {
 
   test('Executive portal redirects to login when unauthenticated', async ({ page }) => {
     await page.goto(`${BASE_URL}/executive/analytics`);
-    await waitForApp(page);
+    await page.waitForURL(`${BASE_URL}/login`, { timeout: 10000 });
 
-    // ClientLayout should redirect to /
-    expect(page.url()).toBe(BASE_URL + '/');
+    expect(page.url()).toBe(BASE_URL + '/login');
   });
 
   test('Commander portal redirects to login when unauthenticated', async ({ page }) => {
     await page.goto(`${BASE_URL}/commander/dashboard`);
-    await waitForApp(page);
+    await page.waitForURL(`${BASE_URL}/login`, { timeout: 10000 });
 
-    expect(page.url()).toBe(BASE_URL + '/');
+    expect(page.url()).toBe(BASE_URL + '/login');
   });
 
   test('Gladiator portal redirects to login when unauthenticated', async ({ page }) => {
     await page.goto(`${BASE_URL}/gladiator/dashboard`);
-    await waitForApp(page);
+    await page.waitForURL(`${BASE_URL}/login`, { timeout: 10000 });
 
-    expect(page.url()).toBe(BASE_URL + '/');
+    expect(page.url()).toBe(BASE_URL + '/login');
   });
 
   test('All executive subpages redirect to login', async ({ page }) => {
+    test.setTimeout(120_000);
     const pages = [
       '/executive/analytics',
       '/executive/audit-logs',
@@ -245,11 +242,8 @@ test.describe('Portal Navigation (Unauthenticated)', () => {
     ];
     for (const route of pages) {
       await page.goto(`${BASE_URL}${route}`);
-      await waitForApp(page);
-      const url = page.url();
-      if (!url.includes('/')) {
-        test.fail(true, `${route} did not redirect to login (stayed at ${url})`);
-      }
+      await page.waitForURL(`${BASE_URL}/login`, { timeout: 10000 });
+      expect(page.url()).toBe(`${BASE_URL}/login`);
     }
   });
 
@@ -263,8 +257,8 @@ test.describe('Portal Navigation (Unauthenticated)', () => {
     ];
     for (const route of pages) {
       await page.goto(`${BASE_URL}${route}`);
-      await waitForApp(page);
-      expect(page.url()).toBe(BASE_URL + '/');
+      await page.waitForURL(`${BASE_URL}/login`, { timeout: 10000 });
+      expect(page.url()).toBe(BASE_URL + '/login');
     }
   });
 
@@ -276,8 +270,8 @@ test.describe('Portal Navigation (Unauthenticated)', () => {
     ];
     for (const route of pages) {
       await page.goto(`${BASE_URL}${route}`);
-      await waitForApp(page);
-      expect(page.url()).toBe(BASE_URL + '/');
+      await page.waitForURL(`${BASE_URL}/login`, { timeout: 10000 });
+      expect(page.url()).toBe(BASE_URL + '/login');
     }
   });
 
@@ -288,8 +282,8 @@ test.describe('Create Quiz Page', () => {
 
   test('Create quiz page redirects to login when unauthenticated', async ({ page }) => {
     await page.goto(`${BASE_URL}/create-quiz`);
-    await waitForApp(page);
-    expect(page.url()).toBe(BASE_URL + '/');
+    await page.waitForURL(`${BASE_URL}/login`, { timeout: 10000 });
+    expect(page.url()).toBe(BASE_URL + '/login');
   });
 
 });
@@ -312,11 +306,9 @@ test.describe('Error Boundaries & 404', () => {
 
   test('404 page renders for non-existent portal route', async ({ page }) => {
     await page.goto(`${BASE_URL}/executive/nonexistent-page-xyz`);
-    await waitForApp(page);
+    await page.waitForURL(`${BASE_URL}/login`, { timeout: 10000 });
 
-    // ClientLayout redirects to / for unauthenticated users
-    // So we should be on the login page
-    expect(page.url()).toBe(BASE_URL + '/');
+    expect(page.url()).toBe(BASE_URL + '/login');
     await expect(page.locator('h1')).toContainText('Quorena');
   });
 
@@ -477,15 +469,10 @@ test.describe('Responsive Design', () => {
 test.describe('Loading States', () => {
 
   test('Loading screen shows while auth is initializing', async ({ page }) => {
-    // Navigate to a portal page that triggers auth check
+    // Navigate to a portal page blocked by SSR middleware for unauthenticated users
     await page.goto(`${BASE_URL}/gladiator/dashboard`);
-    // Immediately check for loading screen
-    const loadingText = page.locator('text=Preparing the arena');
-    // It might or might not be visible depending on timing
-    // But the app should not crash
-    await page.waitForTimeout(5000);
-    // Eventually should end up at login (redirected)
-    expect(page.url()).toBe(BASE_URL + '/');
+    await page.waitForURL(`${BASE_URL}/login`, { timeout: 10000 });
+    expect(page.url()).toBe(BASE_URL + '/login');
   });
 
 });
