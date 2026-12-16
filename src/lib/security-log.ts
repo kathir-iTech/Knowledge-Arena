@@ -135,9 +135,6 @@ export function withWriteTimeout<T>(
       settled = true;
       reject(new Error(`DEADLINE_EXCEEDED: security_log write timed out after ${boundedMs}ms`));
     }, boundedMs);
-    if (typeof (timer as { unref?: () => void }).unref === 'function') {
-      timer.unref();
-    }
 
     Promise.resolve(operation).then(
       (value) => {
