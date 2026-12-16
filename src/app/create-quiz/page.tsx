@@ -34,8 +34,10 @@ function CreateQuizContent() {
   const [activeTab, setActiveTab] = useState(initialTab);
 
   useEffect(() => {
-    if (initialTabParam === 'forge' || initialTabParam === 'manual') {
-      setActiveTab(initialTabParam);
+    if (initialTabParam === 'forge') {
+      setActiveTab('forge');
+    } else if (initialTabParam === 'manual' || initialTabParam === 'bank') {
+      setActiveTab('manual');
     }
   }, [initialTabParam]);
   const [generatedQuestions, setGeneratedQuestions] = useState<GeneratedQuestion[] | null>(null);
@@ -311,7 +313,10 @@ function CreateQuizContent() {
 
         <TabsContent value="manual" className="animate-in">
           <Suspense fallback={<div className="h-96 bg-secondary/10 rounded-xl animate-pulse" />}>
-             <QuizCreatorForm onDirtyChange={setManualDirty} />
+             <QuizCreatorForm
+               onDirtyChange={setManualDirty}
+               defaultOpenBank={initialTabParam === 'bank'}
+             />
           </Suspense>
         </TabsContent>
 

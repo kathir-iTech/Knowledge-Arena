@@ -12,6 +12,8 @@ import { createForgeJob, runForgeTick } from '@/ai/flows/generate-quiz-pdf-flow'
 import { prepareDocuments, PrepareError, type PreparedDocument } from '@/lib/prepare-documents';
 import { useToast } from '@/hooks/use-toast';
 import { useFirebase } from '@/firebase';
+import { useAuth } from '@/hooks/useAuth';
+import { useAiReadinessStatus } from '@/hooks/useAiReadinessStatus';
 
 interface GeneratedQuestion {
   text: string;
@@ -57,12 +59,14 @@ const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
 export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialCategory, showCategorySelector }: PDFQuizGeneratorProps) {
   const { toast } = useToast();
   const { auth } = useFirebase();
+  const { user } = useAuth();
   const [files, setFiles] = useState<File[]>([]);
   const [difficulty, setDifficulty] = useState<'easy' | 'moderate' | 'hard' | null>(null);
   const [questionCount, setQuestionCount] = useState(10);
   const [isGenerating, setIsGenerating] = useState(false);
   const [stage, setStage] = useState<GenerationStage>('idle');
   const [error, setError] = useState<string | null>(null);
+  const [aiStatus, setAiStatus] = useAiReadinessStatus(auth, user?.id);
   const [category, setCategory] = useState(initialCategory || 'General');
   const [activeStep, setActiveStep] = useState<number>(-1);
   const [stepError, setStepError] = useState<number | null>(null);
@@ -308,12 +312,14 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
         }
         failedStep = 2; guidance = 'Wait a few minutes — quota will reset. Adding multiple GEMINI_API_KEYS (one per Google account) increases capacity: each key has its own free-tier quota.';
       } else if (raw.includes("GEMINI_API_KEY_MISSING")) {
+        setAiStatus('missing_key');
         msg = "AI is not configured — Gemini API key missing. Contact your administrator.";
         failedStep = 1; guidance = 'Ask an admin to set GEMINI_API_KEYS in the environment.';
       } else if (raw.includes("FORGE_AUTH") || raw.includes("invalid API key") || raw.includes("API key")) {
         msg = "Gemini API key was rejected or invalid. Contact your administrator to rotate or verify keys.";
         failedStep = 1; guidance = 'Check GEMINI_API_KEYS validity and Generative Language API permissions.';
       } else if (raw.includes("AI_DISABLED")) {
+        setAiStatus('ai_disabled');
         msg = "AI quiz generation is currently disabled by an administrator.";
         failedStep = 1; guidance = 'Enable AI features in Executive Workspace Settings.';
       } else if (raw.includes("PARSE_FAILED_")) {
@@ -347,6 +353,11 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
     }
   };
 
+  const isMissingKeyError = Boolean(error && /API key missing|Gemini API key missing|GEMINI_API_KEY_MISSING/i.test(error));
+  const isAiDisabledError = Boolean(error && /AI_DISABLED|disabled by an administrator/i.test(error));
+  const showMissingKeyBanner = isMissingKeyError || (Boolean(auth.currentUser) && aiStatus === 'missing_key');
+  const showAiDisabledBanner = !showMissingKeyBanner && (isAiDisabledError || (Boolean(auth.currentUser) && aiStatus === 'ai_disabled'));
+
   return (
     <Card className="overflow-hidden">
       <CardHeader className="bg-primary/5 border-b border-primary/10">
@@ -359,21 +370,33 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
         </div>
       </CardHeader>
       <CardContent className="space-y-8 pt-8">
-        {error && error.includes("API key missing") && (
-            <div className="flex flex-col gap-4 bg-destructive/5 p-6 rounded-lg border border-destructive/10 animate-in">
+        {showMissingKeyBanner && (
+            <div className="flex flex-col gap-4 bg-destructive/5 p-6 rounded-lg border border-destructive/10 animate-in" role="status">
                 <div className="flex items-center gap-3 text-destructive">
                     <Key className="w-8 h-8" />
-                    <h3 className="text-lg font-bold uppercase tracking-tight">API Key Missing</h3>
+                    <h3 className="text-lg font-bold uppercase tracking-tight">Gemini API Key Missing</h3>
                 </div>
                 <p className="text-sm text-muted-foreground leading-relaxed">
-                    To use the AI Forge, you must add your <strong>Google AI API Key</strong> to the <code className="bg-background/50 px-1 rounded">.env</code> file in your project root.
+                    To use AI PDF Forge, configure <code className="bg-background/50 px-1 rounded">GEMINI_API_KEYS</code> or{' '}
+                    <code className="bg-background/50 px-1 rounded">GOOGLE_GENERATIVE_AI_API_KEY</code> in <code className="bg-background/50 px-1 rounded">.env.local</code> or your deployment environment variables.
                 </p>
                 <div className="bg-background/50 p-3 rounded font-mono text-xs border border-destructive/10 select-all">
-                    GOOGLE_GENERATIVE_AI_API_KEY=your_key_here
+                    GEMINI_API_KEYS=your_key_here
                 </div>
-                <Button variant="outline" size="sm" className="w-fit" onClick={() => window.open('https://aistudio.google.com/apikey', '_blank')}>
+                <Button type="button" variant="outline" size="sm" className="w-fit" onClick={() => window.open('https://aistudio.google.com/apikey', '_blank')}>
                     Get API Key
                 </Button>
+            </div>
+        )}
+        {showAiDisabledBanner && (
+            <div className="flex items-start gap-3 bg-warning/10 p-5 rounded-lg border border-warning/30 animate-in" role="status">
+                <AlertCircle className="w-6 h-6 text-warning shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                    <h3 className="text-base font-bold tracking-tight">AI Features Disabled</h3>
+                    <p className="text-sm text-muted-foreground leading-relaxed">
+                        AI quiz generation is currently disabled by an Executive administrator. Enable AI features in Executive Workspace Settings to use AI PDF Forge.
+                    </p>
+                </div>
             </div>
         )}
 
@@ -382,7 +405,7 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
           {files.length === 0 ? (
             <div className={cn(
               "border-2 border-dashed border-border/30 rounded-lg p-12 transition-all hover:border-primary/30 cursor-pointer flex flex-col items-center justify-center gap-4 text-center relative focus-within:outline-none focus-within:ring-2 focus-within:ring-ring",
-              error && !error.includes("API key missing") && "border-destructive/30 bg-destructive/5"
+              error && !isMissingKeyError && !isAiDisabledError && "border-destructive/30 bg-destructive/5"
             )}>
               <input 
                 type="file" 
@@ -561,7 +584,7 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
             </div>
           )}
 
-          {error && !error.includes("API key") && (
+          {error && !isMissingKeyError && !isAiDisabledError && (
             <div className="mt-4 flex flex-col gap-3 bg-destructive/5 p-4 rounded-lg border border-destructive/10 animate-in">
               <div className="flex items-center gap-2 text-destructive font-bold text-sm">
                 <AlertCircle className="w-4 h-4 shrink-0" />

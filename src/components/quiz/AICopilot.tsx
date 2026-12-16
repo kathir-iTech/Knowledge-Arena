@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
@@ -9,6 +9,7 @@ import { Badge } from '@/components/ui/badge';
 import { useToast } from '@/hooks/use-toast';
 import { useFirebase } from '@/firebase';
 import { useAuth } from '@/hooks/useAuth';
+import { useAiReadinessStatus } from '@/hooks/useAiReadinessStatus';
 import { Sparkles, Send, Loader2, Lightbulb, Copy, Check, Wand2, MessageSquare, Undo2, Redo2, AlertCircle, ExternalLink } from 'lucide-react';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
@@ -49,7 +50,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
   const [domain, setDomain] = useState(domainProp || '');
   const [difficulty, setDifficulty] = useState<'easy' | 'moderate' | 'hard' | ''>(difficultyProp || '');
   const [loading, setLoading] = useState(false);
-  const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
+  const [aiStatus, setAiStatus] = useAiReadinessStatus(auth, user?.id);
   const [result, setResult] = useState<{ suggestion: string; generatedQuestion: CopilotQuestion | null } | null>(null);
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(!compact);
@@ -57,35 +58,12 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
   const [generationStack, setGenerationStack] = useState<CopilotHistoryEntry[]>([]);
   const [stackIndex, setStackIndex] = useState(-1);
 
-  useEffect(() => {
-    const currentUser = auth.currentUser;
-    if (!currentUser) {
-      setAiConfigured(null);
-      return;
-    }
-    let cancelled = false;
-    (async () => {
-      try {
-        const token = await currentUser.getIdToken();
-        const res = await fetch('/api/copilot', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!res.ok) return;
-        const data = await res.json().catch(() => null);
-        if (!cancelled && typeof data?.configured === 'boolean') {
-          setAiConfigured(data.configured);
-        }
-      } catch {
-        // Ignore transient status probe failures
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [auth, user?.id]);
-
-  const isMissingKey = Boolean(auth.currentUser) && aiConfigured === false;
-  const isInputDisabled = loading || !auth.currentUser || isMissingKey;
+  const isSignedIn = Boolean(auth.currentUser);
+  const isMissingKey = isSignedIn && aiStatus === 'missing_key';
+  const isAiDisabled = isSignedIn && aiStatus === 'ai_disabled';
+  const isUnavailable = isMissingKey || isAiDisabled;
+  const isProbing = isSignedIn && aiStatus === null;
+  const isInputDisabled = loading || !isSignedIn || isProbing || isUnavailable;
 
   const handleAsk = async () => {
     const trimmed = message.trim();
@@ -112,10 +90,12 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
           difficulty: difficulty || undefined,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         if (res.status === 503 || data.code === 'GEMINI_API_KEY_MISSING') {
-          setAiConfigured(false);
+          setAiStatus('missing_key');
+        } else if (res.status === 403 || data.code === 'AI_DISABLED') {
+          setAiStatus('ai_disabled');
         }
         throw new Error(data.error || 'Copilot failed');
       }
@@ -206,7 +186,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
           )}
         </CardTitle>
         <p className="text-xs text-muted-foreground leading-relaxed">
-          You are an expert quiz question writer. Help the Commander improve, rephrase, or generate new questions for their arena.
+          Generate fresh questions or refine wording, options, and explanations for your arena.
         </p>
       </CardHeader>
       <CardContent className="space-y-3">
@@ -253,7 +233,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
           <div className="flex gap-2">
             <Button type="button" onClick={handleAsk} disabled={isInputDisabled || !message.trim()} size="sm" className="flex-1">
               {loading ? <Loader2 className="w-3.5 h-3.5 mr-2 animate-spin" /> : <Send className="w-3.5 h-3.5 mr-2" />}
-              {loading ? 'Asking Copilot...' : isMissingKey ? 'Copilot Disabled' : 'Ask Copilot'}
+              {loading ? 'Asking Copilot...' : isUnavailable ? 'Copilot Disabled' : 'Ask Copilot'}
             </Button>
             <Button type="button" variant="outline" size="sm" onClick={() => setMessage('')} disabled={isInputDisabled || !message}>
               Clear
@@ -368,8 +348,22 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
           </div>
         )}
 
-        {!auth.currentUser && (
+        {!isSignedIn && (
           <p className="text-[11px] text-muted-foreground">Sign in as Commander to use the Copilot (Gemini free-tier).</p>
+        )}
+        {isAiDisabled && (
+          <div
+            role="status"
+            className="flex items-start gap-2.5 rounded-[10px] border border-warning/30 bg-warning/10 p-3 text-xs text-foreground"
+          >
+            <AlertCircle className="w-4 h-4 text-warning shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="space-y-1">
+              <p className="font-medium">AI Copilot disabled</p>
+              <p className="text-[11px] text-muted-foreground leading-relaxed">
+                AI features are disabled by an Executive administrator in Settings.
+              </p>
+            </div>
+          </div>
         )}
         {isMissingKey && (
           <div

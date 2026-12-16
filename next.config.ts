@@ -6,6 +6,8 @@ const FIREBASE_AUTH_BACKEND = 'studio-4092189688-c74a7.firebaseapp.com';
 const nextConfig: NextConfig = {
   output: 'standalone',
   outputFileTracingRoot: __dirname,
+  allowedDevOrigins: ['127.0.0.1', 'localhost'],
+  turbopack: {},
   // Ensure Vercel standalone trace includes pdfjs worker & resources
   // which are loaded via `new URL('pdf.worker.mjs', import.meta.url)` and
   // `require('@napi-rs/canvas')` at runtime (not static imports).
@@ -24,12 +26,7 @@ const nextConfig: NextConfig = {
     ignoreBuildErrors: false,
   },
   eslint: {
-    // Kept true intentionally: the codebase carries pre-existing
-    // no-explicit-any debt in Firestore data-mapping layers (services/,
-    // AI flows) plus a few exhaustive-deps cases. `next lint --fix` cleared
-    // the auto-fixable subset (prefer-const). Flipping this to false would
-    // fail `npm run build` until the any-debt is typed out file by file.
-    ignoreDuringBuilds: true,
+    ignoreDuringBuilds: false,
   },
   experimental: {
     serverActions: {

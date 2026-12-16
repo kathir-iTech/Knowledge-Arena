@@ -1,25 +1,25 @@
 # Quorena — Long-Term Architecture Roadmap
 
-**Basis:** current architecture (Next.js App Router + Firebase Auth/Firestore/Storage + Genkit/Gemini). Every item below fits the existing structures (collections, route patterns, services, flows) — nothing requires a platform rewrite. This roadmap is forward-looking; the release gate for the current milestone is `FINAL_PROJECT_REPORT.md`.
+**Basis:** current architecture (Next.js App Router + Firebase Auth/Firestore/Storage + Genkit/Gemini). Every item below fits the existing structures (collections, route patterns, services, flows) — nothing requires a platform rewrite. This roadmap is forward-looking; the live audit baseline for the current milestone is `AUDIT.md` (superseding `FINAL_PROJECT_REPORT.md`).
 
 ---
 
-## Version 1.1 — Hardening & Integrity (next release)
+## Version 1.1 — Hardening & Integrity
 
-Small, low-risk improvements that close the gaps found in the final audit. No new user-facing features.
+Small, low-risk improvements that close the gaps found in the final audit. No new user-facing features. All 10 items have shipped.
 
-| Item | Why | Fit |
-|---|---|---|
+| Item | Why | Fit | Status |
+|---|---|---|---|
 | Server-side battle sweep (scheduler/CRON) | Independent-mode battles never auto-end when a participant disconnects (`endBattleIfAllFinished` requires all finished); dangling `live` arenas accumulate | Adds a periodic job over `quizzes` (created_at/status) — no schema change | **Shipped** — `/api/cron/sweep-battles` |
 | Distributed rate limiter | In-memory limiter is per-instance; limits multiply with serverless scale | Swap `SlidingWindowLimiter` store for a Firestore (or Redis) backend behind the same interface; all call sites unchanged | **Shipped** — `FirestoreRateLimiter` (`src/lib/rate-limiter.ts`) |
 | Server-side join validation + participant caps | `joinQuiz` is a client-side transaction; no server cap per arena | New route or rules upgrade using existing `participants` subcollection + quiz caps field | **Shipped** — `/api/battle/can-join` + `max_participants` enforcement |
 | Enforce presence (`PRESENCE_WINDOW_MS` / `COMMANDER_PRESENCE_WINDOW_MS`) | Constants exist but are unused — staleness never enforced; zombies stay in `waiting`/`ready` rooms | Sweeper uses the existing lastSeen field | **Shipped** — `isOnline()` uses `PRESENCE_WINDOW_MS` (command-center.ts, LiveQuiz/WaitingRoom) |
-| Session-cookie auth + token revocation on logout | ID tokens accepted until expiry after sign-out; no server-side logout | `verify-auth.ts` gains a cookie path alongside the Bearer path; AuthContext signOut revokes refresh tokens |
-| Logging completeness | `login_success/login_failed/logout`, `unauthorized_access`, `rate_limited` are declared but never written; insights pages count impossible events | Add server-side login-event capture (client posts to a new `security` log endpoint, or the existing audit route pattern); align insights queries |
-| Strict state-machine enforcement | `battle-machine.ts` helpers are dead code; routes check status inline; commander `end` can force `finished` from any state | Wire `assertQuizTransition` into the 11 battle routes (drop-in, behavior-identical for legal flows) |
-| Structured logging | 3 bare `console.log` calls in the messages route | Small refactor — logs stay in platform logs, structured payloads |
-| Idempotency regression tests | Scoring guards added at the final audit need coverage | Playwright/unit tests around `evaluateQuestionForUser`/`evaluateQuestionForAll` |
-| String-literal cleanup | `'ready'`/`'finished'` literals in a few places vs `QUIZ_*`/`PS_*` constants | Mechanical refactor |
+| Session-cookie auth + token revocation on logout | ID tokens accepted until expiry after sign-out; no server-side logout | `verify-auth.ts` gains a cookie path alongside the Bearer path; AuthContext signOut revokes refresh tokens | **Shipped** — `/api/auth/session` & `/api/auth/logout` (`__session` cookie, `revokeRefreshTokens` + `revoked_tokens/{uid}`), `src/lib/verify-auth.ts`, `src/middleware.ts`, and `AuthContext` |
+| Logging completeness | `login_success/login_failed/logout`, `unauthorized_access`, `rate_limited` are declared but never written; insights pages count impossible events | Add server-side login-event capture (client posts to a new `security` log endpoint, or the existing audit route pattern); align insights queries | **Shipped** — `login_success`, `login_failed`, `logout`, `unauthorized_access`, and `rate_limited` write to `security_logs` (`src/lib/security-log.ts`, `/api/auth/session`, `/api/auth/logout`, `/api/rate-limit/check`, `verify-auth.ts`, `rate-limiter.ts`) and feed executive insights |
+| Strict state-machine enforcement | `battle-machine.ts` helpers are dead code; routes check status inline; commander `end` can force `finished` from any state | Wire `assertQuizTransition` into the 11 battle routes (drop-in, behavior-identical for legal flows) | **Shipped** — `assertQuizTransition` / lifecycle helpers enforced across battle routes (`start`, `activate`, `pause`, `resume`, `skip`, `archive`, `join`, `can-join`, `submit`, `reconnect`, `transfer-ownership`) and `src/lib/battle-server.ts` (`finishBattle`, `abandonBattle`, `advanceQuestion`, `endBattleIfAllFinished`), tested in `tests/unit/battle-machine.test.ts` |
+| Structured logging | 3 bare `console.log` calls in the messages route | Small refactor — logs stay in platform logs, structured payloads | **Shipped** — 0 `console.log` calls remain in `src/app/api/` (including `src/app/api/messaging/conversations/[id]/messages/route.ts`, which uses `auditService.record` and structured `console.error`) |
+| Idempotency regression tests | Scoring guards added at the final audit need coverage | Playwright/unit tests around `evaluateQuestionForUser`/`evaluateQuestionForAll` | **Shipped** — pure-helper scoring determinism is covered in `tests/battle-idempotency.spec.ts` and direct transactional double-scoring/race guards in `evaluateQuestionForUser`/`evaluateQuestionForAll` are covered in `tests/unit/battle-server-idempotency.test.ts` |
+| String-literal cleanup | `'ready'`/`'finished'` literals in a few places vs `QUIZ_*`/`PS_*` constants | Mechanical refactor | **Shipped** — `QUIZ_*` and `PS_*` constants from `src/lib/constants.ts` are used across battle routes, `src/lib/battle-server.ts`, and dashboard/workspace/gladiator API routes (`commander/dashboard`, `executive/workspace`, `executive/battles`, `gladiator/dashboard`, `gladiator/personalization`) |
 
 ---
 

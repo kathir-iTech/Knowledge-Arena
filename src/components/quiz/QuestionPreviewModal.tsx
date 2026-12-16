@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Clock, CheckCircle2, XCircle, Eye, Trophy } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { MathText } from '@/components/quiz/MathFormula';
 
 export interface PreviewQuestion {
   text: string;
@@ -114,7 +115,7 @@ export function QuestionPreviewModal({ open, onOpenChange, question, questionInd
                   : null}
               </div>
             </div>
-            <h3 className="text-xl sm:text-2xl font-headline leading-snug tracking-tight">{question.text}</h3>
+            <h3 className="text-xl sm:text-2xl font-headline leading-snug tracking-tight"><MathText text={question.text} /></h3>
             {question.tags && (
               <p className="text-xs text-muted-foreground mt-2">Tags: {question.tags}</p>
             )}
@@ -164,7 +165,7 @@ export function QuestionPreviewModal({ open, onOpenChange, question, questionInd
                     >
                       {String.fromCharCode(65 + i)}
                     </span>
-                    <span className="flex-1 text-sm md:text-base font-medium leading-snug">{opt}</span>
+                    <span className="flex-1 text-sm md:text-base font-medium leading-snug"><MathText text={opt} /></span>
                     {isRevealedCorrect && <CheckCircle2 className="w-5 h-5 text-success shrink-0 animate-in" aria-label="Correct answer" />}
                     {isWrongPick && <XCircle className="w-5 h-5 text-destructive shrink-0 animate-in" aria-label="Your answer was incorrect" />}
                     {!showReveal && isSelected && <CheckCircle2 className="w-5 h-5 text-primary shrink-0" />}
@@ -177,7 +178,7 @@ export function QuestionPreviewModal({ open, onOpenChange, question, questionInd
           {showReveal && question.explanation && (
             <div className="p-3 rounded-[10px] bg-muted/30 border border-border/50 text-sm">
               <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1">Explanation</p>
-              <p className="text-muted-foreground">{question.explanation}</p>
+              <div className="text-muted-foreground"><MathText text={question.explanation} /></div>
             </div>
           )}
 

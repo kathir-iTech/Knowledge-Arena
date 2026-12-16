@@ -56,7 +56,7 @@ Gladiator search (`collectionGroup`) explicitly out of unified-search scope. `mi
 | 32 | SSO SAML/OIDC | PARK (blocked) | IdP metadata + test accounts |
 | 33 | RBAC masks `(Mask&Cap)==Cap` | LOCK | Additive `hasPermission`, server-side only |
 | 34 | BigQuery CDC | PARK | No BI reader; Blaze-gated functions |
-| 35 | i18n + quiz translate | CONDITIONAL (content) / PARK (chrome) | Glossary owner; `ai_translations/{hash}` cache |
+| 35 | i18n + quiz translate | SHIPPED (content) / PARK (chrome) | `ai_translations/{hash}` Gemini translation cache live; chrome i18n parked |
 | 36 | Spaced repetition `R=e^{-t/s}` | LOCK (budget-capped) | Max N/night + TTL + `getKeyHealth` gate |
 | 37 | Co-commanders LWW+presence | LOCK | Single `canEditQuiz` widening, audited; no CRDT |
 | 38 | Session revocation `¬Exists(revoked)` | LOCK (checker) / GATE (issuer) | Milestone matrix for cookies |
@@ -94,8 +94,8 @@ Additive only; `battle-server` tx blocks, `verify-auth` parsers, `firestore.rule
 
 **New routes/jobs/tests:**
 - `src/app/api/cron/search-df/route.ts` — `Bearer CRON_SECRET`, `question_bank` paginated scan (`1000`, `5000` cap, `RUN_WINDOW 30s`), `500/batch` DF writes; `src/lib/search.ts resolveDf` joins the table in exec/commander routes with per-collection in-memory fallback when terms are missing.
-- `src/app/api/cron/spaced-repetition/route.ts` — `Bearer CRON_SECRET`, `getKeyHealth` all-cooling skip, `MAX_PER_NIGHT 2`, `RUN_WINDOW 30s`, schedule-decision response (no quota burn by default).
-- `src/app/api/quiz/translate/route.ts` — `commander|executive`, per-uid limit, `stableId SHA256(questionId+text+lang)`, cache hit fast-path; model call deferred (410 parked signal) until glossary owner exists.
+- `src/app/api/cron/spaced-repetition/route.ts` — `Bearer CRON_SECRET`, `platform_settings` opt-out (`spacedRepetitionEnabled !== false`), `getKeyHealth` all-cooling skip, `MAX_PER_NIGHT 2`, `RUN_WINDOW 30s`; assembles up to 2 zero-AI practice quiz arenas per UTC night from `question_bank` (idempotent per UTC day + UID).
+- `src/app/api/quiz/translate/route.ts` — `commander|executive`, per-uid limit, `stableId SHA256(questionId+text+[options]+lang)`, cache hit fast-path in `ai_translations/{hash}` + Gemini translation via `runWithAiModelAndKeyRotation` and `mapAiRouteError` (source questions never mutated; chrome i18n parked).
 - `tests/battle-idempotency.spec.ts` — pure-logic suite (scoring determinism, CAT determinism, squad determinism, anomaly finiteness, RBAC + CEF) — no emulator needed, CI-safe.
 
 **Verification:** `node node_modules/typescript/bin/tsc --noEmit` clean (`0`). Build shape unchanged except additive routes (97/97 baseline + 3 cron/translate routes). No `battle-server`/`verify-auth` parser/`presence`/`rate-limiter`/`key-resolver`/`prepare-documents` diffs beyond the additive lines above.

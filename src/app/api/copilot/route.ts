@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { runCopilotGeneration } from '@/ai/internal/ai-handlers';
+import { getAiPlatformConfig } from '@/ai/runtime';
 import { hasKeys } from '@/ai/key-resolver';
 import { mapAiRouteError } from '@/lib/ai-route-utils';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
@@ -15,9 +16,21 @@ export async function GET(req: NextRequest) {
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
-    const configured = hasKeys();
+    if (!hasKeys()) {
+      return NextResponse.json(
+        { configured: false, status: 'missing_key' },
+        { headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    const aiConfig = await getAiPlatformConfig();
+    if (aiConfig.enabled === false) {
+      return NextResponse.json(
+        { configured: false, status: 'ai_disabled' },
+        { headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
     return NextResponse.json(
-      { configured, status: configured ? 'ready' : 'missing_key' },
+      { configured: true, status: 'ready' },
       { headers: { 'Cache-Control': 'no-store' } }
     );
   } catch (err) {

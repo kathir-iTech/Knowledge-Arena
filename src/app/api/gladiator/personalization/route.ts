@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { getAdminDb } from '@/lib/firebase-admin';
-import { COLLECTIONS } from '@/lib/constants';
+import { COLLECTIONS, QUIZ_WAITING, QUIZ_READY, QUIZ_FINISHED } from '@/lib/constants';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 
 export const runtime = 'nodejs';
@@ -41,7 +41,7 @@ export async function GET(req: NextRequest) {
           if (!s.exists) continue;
           const data = s.data()!;
           const status = data.status as string;
-          if (status === 'finished') finishedQuizIds.push(s.id);
+          if (status === QUIZ_FINISHED) finishedQuizIds.push(s.id);
           quizMap.set(s.id, data);
         }
       }
@@ -148,7 +148,7 @@ export async function GET(req: NextRequest) {
     // --- Upcoming arenas: waiting/ready that gladiator hasn't joined ---
     // Use status index — do NOT scan entire quizzes collection
     const upcomingSnap = await db.collection(COLLECTIONS.QUIZZES)
-      .where('status', 'in', ['waiting', 'ready'])
+      .where('status', 'in', [QUIZ_WAITING, QUIZ_READY])
       .orderBy('created_at', 'desc')
       .limit(20)
       .select('title', 'status', 'created_at', 'question_count', 'created_by')

@@ -3,6 +3,7 @@ import type { DocumentData } from 'firebase-admin/firestore';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
+import { QUIZ_WAITING, QUIZ_LIVE, QUIZ_FINISHED } from '@/lib/constants';
 
 export const runtime = 'nodejs';
 
@@ -31,17 +32,17 @@ export async function GET(req: NextRequest) {
     (doc): { id: string } & DocumentData => ({ id: doc.id, ...doc.data() })
   );
 
-    const activeBattles = allQuizzes.filter(q => q.status === 'live');
-    const upcomingBattles = allQuizzes.filter(q => q.status === 'waiting');
+    const activeBattles = allQuizzes.filter(q => q.status === QUIZ_LIVE);
+    const upcomingBattles = allQuizzes.filter(q => q.status === QUIZ_WAITING);
     const recentBattles = allQuizzes
-      .filter(q => q.status === 'finished')
+      .filter(q => q.status === QUIZ_FINISHED)
       .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
       .slice(0, 10);
 
     const totalParticipants = new Set<string>();
     const finishedScores: number[] = [];
     const participantPromises = allQuizzes
-      .filter(q => q.status === 'finished')
+      .filter(q => q.status === QUIZ_FINISHED)
       .map(q =>
         getAdminDb().collection('quizzes').doc(q.id).collection('participants').select('user_id', 'score').get()
           .then(snap => {
@@ -66,7 +67,7 @@ export async function GET(req: NextRequest) {
       stats: {
         totalBattles: allQuizzes.length,
         activeCount: activeBattles.length,
-        completedCount: allQuizzes.filter(q => q.status === 'finished').length,
+        completedCount: allQuizzes.filter(q => q.status === QUIZ_FINISHED).length,
         totalParticipants: totalParticipants.size,
         averageScore: avgScore,
       },

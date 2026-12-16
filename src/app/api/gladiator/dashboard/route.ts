@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
+import { QUIZ_LIVE, QUIZ_FINISHED, PS_FINISHED } from '@/lib/constants';
 
 export const runtime = 'nodejs';
 
@@ -53,7 +54,7 @@ export async function GET(req: NextRequest) {
       if (!quizData) continue;
 
       totalScore += (p.data.score as number) || 0;
-      const isFinished = p.data.status === 'finished' || quizData.status === 'finished';
+      const isFinished = p.data.status === PS_FINISHED || quizData.status === QUIZ_FINISHED;
       if (isFinished) finishedCount++;
       recentBattles.push({
         quizId,
@@ -62,14 +63,14 @@ export async function GET(req: NextRequest) {
         status: (quizData.status as string) || 'unknown',
         created_at: (quizData.created_at as number) || 0,
       });
-      if (!activeBattleId && quizData.status === 'live') {
+      if (!activeBattleId && quizData.status === QUIZ_LIVE) {
         activeBattleId = quizId;
         activeBattleTitle = (quizData.title as string) || 'Active Battle';
       }
     }
 
     const avgScore = finishedCount > 0 ? Math.round(totalScore / finishedCount) : 0;
-    const wins = recentBattles.filter(b => b.status === 'finished' && b.score > 0).length;
+    const wins = recentBattles.filter(b => b.status === QUIZ_FINISHED && b.score > 0).length;
     recentBattles.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
 
     return NextResponse.json({

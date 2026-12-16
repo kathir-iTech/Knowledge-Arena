@@ -3,6 +3,7 @@ import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { getAdminDb, getAdminAuth, getAdminRtdb } from '@/lib/firebase-admin';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getConfiguredKeys, getKeyHealth } from '@/ai/key-resolver';
+import { QUIZ_WAITING, QUIZ_READY, QUIZ_LIVE, QUIZ_PAUSED, QUIZ_FINISHED, PS_BLOCKED } from '@/lib/constants';
 
 export const runtime = 'nodejs';
 
@@ -122,10 +123,10 @@ export async function GET(req: NextRequest) {
     const disabledGladiators = totalGladiators - activeGladiators;
 
     const totalBattles = quizzesSnap.docs.length;
-    const completedBattles = quizzesSnap.docs.filter(d => d.data().status === 'finished').length;
-    const activeBattles = quizzesSnap.docs.filter(d => d.data().status === 'live').length;
-    const waitingBattles = quizzesSnap.docs.filter(d => d.data().status === 'waiting' || d.data().status === 'ready').length;
-    const pausedBattles = quizzesSnap.docs.filter(d => d.data().status === 'paused').length;
+    const completedBattles = quizzesSnap.docs.filter(d => d.data().status === QUIZ_FINISHED).length;
+    const activeBattles = quizzesSnap.docs.filter(d => d.data().status === QUIZ_LIVE).length;
+    const waitingBattles = quizzesSnap.docs.filter(d => d.data().status === QUIZ_WAITING || d.data().status === QUIZ_READY).length;
+    const pausedBattles = quizzesSnap.docs.filter(d => d.data().status === QUIZ_PAUSED).length;
 
     const battlesToday = quizzesSnap.docs.filter(d => (d.data().created_at || 0) >= dayStart.getTime()).length;
     const battlesThisWeek = quizzesSnap.docs.filter(d => (d.data().created_at || 0) >= weekStart.getTime()).length;
@@ -167,7 +168,7 @@ export async function GET(req: NextRequest) {
     let totalScore = 0;
     let scoredParticipants = 0;
     const finishedQuizIds = quizzesSnap.docs
-      .filter(d => d.data().status === 'finished')
+      .filter(d => d.data().status === QUIZ_FINISHED)
       .map(d => d.id);
 
     if (finishedQuizIds.length > 0) {
@@ -198,7 +199,7 @@ export async function GET(req: NextRequest) {
     let durationCount = 0;
     quizzesSnap.docs.forEach(d => {
       const data = d.data();
-      if (data.status === 'finished' && data.created_at && data.finished_at) {
+      if (data.status === QUIZ_FINISHED && data.created_at && data.finished_at) {
         totalDuration += (data.finished_at - data.created_at);
         durationCount++;
       }
@@ -331,7 +332,7 @@ export async function GET(req: NextRequest) {
 
     // Realtime: playing participants across live quizzes
     const liveQuizIds = quizzesSnap.docs
-      .filter(d => d.data().status === 'live')
+      .filter(d => d.data().status === QUIZ_LIVE)
       .map(d => d.id);
     let realtimeConnections = 0;
     if (liveQuizIds.length > 0) {
@@ -343,7 +344,7 @@ export async function GET(req: NextRequest) {
       );
       partResults.forEach(result => {
         if (result.status === 'fulfilled') {
-          realtimeConnections += result.value.docs.filter(p => p.data().status !== 'blocked').length;
+          realtimeConnections += result.value.docs.filter(p => p.data().status !== PS_BLOCKED).length;
         }
       });
     }

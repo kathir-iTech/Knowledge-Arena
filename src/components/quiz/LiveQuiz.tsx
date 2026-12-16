@@ -27,6 +27,7 @@ import { getServerOffset } from '@/lib/client-clock';
 import { scoreAnomaly } from '@/lib/anomaly';
 import { SquadStandings } from '@/components/quiz/SquadStandings';
 import type { SquadDefinition } from '@/lib/squads';
+import { MathText } from '@/components/quiz/MathFormula';
 
 interface LiveQuizQuestion {
   id: string;
@@ -1516,7 +1517,7 @@ const tryAutoAdvance = useCallback(() => {
                   ))}
                 </div>
               </div>
-              <CardTitle className="text-xl sm:text-3xl md:text-4xl font-headline leading-snug md:leading-tight tracking-tight">{displayQuestion.text}</CardTitle>
+              <CardTitle className="text-xl sm:text-3xl md:text-4xl font-headline leading-snug md:leading-tight tracking-tight"><MathText text={displayQuestion.text} /></CardTitle>
               {isTeacher && !independent && (
                 <div className="flex items-center justify-center gap-2 mt-4">
                   <Clock className="w-4 h-4 text-muted-foreground" />
@@ -1573,7 +1574,7 @@ const tryAutoAdvance = useCallback(() => {
                   )}>
                     {String.fromCharCode(65 + i)}
                   </span>
-                  <span className="flex-1 text-sm md:text-base font-medium leading-snug">{opt}</span>
+                  <span className="flex-1 text-sm md:text-base font-medium leading-snug"><MathText text={opt} /></span>
                   {isRevealedCorrect && (
                     <CheckCircle2 className="w-5 h-5 text-success shrink-0 animate-in" aria-label="Correct answer" />
                   )}

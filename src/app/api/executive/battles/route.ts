@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
+import { QUIZ_FINISHED } from '@/lib/constants';
 
 export const runtime = 'nodejs';
 
@@ -36,7 +37,7 @@ export async function GET(req: NextRequest) {
     });
 
     let finished = quizzesSnap.docs
-      .filter(d => d.data().status === 'finished' && !d.data().archived)
+      .filter(d => d.data().status === QUIZ_FINISHED && !d.data().archived)
       .sort((a, b) => (b.data().created_at || 0) - (a.data().created_at || 0));
 
     if (q) {

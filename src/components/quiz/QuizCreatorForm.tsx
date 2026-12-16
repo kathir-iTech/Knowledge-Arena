@@ -19,9 +19,10 @@ import { Textarea } from '../ui/textarea';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage, FormDescription } from '@/components/ui/form';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Trash2, PlusCircle, Loader2, Sparkles, Info, PencilRuler } from 'lucide-react';
+import { Trash2, PlusCircle, Loader2, Sparkles, Info, PencilRuler, Download } from 'lucide-react';
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogAction, AlertDialogCancel } from '@/components/ui/alert-dialog';
 import { AICopilot } from '@/components/quiz/AICopilot';
+import { QuestionBankImportModal, type BankQuestion } from '@/components/quiz/QuestionBankImportModal';
 import { AdvancedScoringSection } from '@/components/quiz/AdvancedScoringSection';
 import { AdvancedGovernanceSection, DEFAULT_ADVANCED_GOVERNANCE, toGovernanceConfig } from '@/components/quiz/AdvancedGovernanceSection';
 
@@ -61,9 +62,10 @@ interface InitialQuestion {
 interface QuizCreatorFormProps {
   initialQuestions?: InitialQuestion[];
   onDirtyChange?: (dirty: boolean) => void;
+  defaultOpenBank?: boolean;
 }
 
-export function QuizCreatorForm({ initialQuestions, onDirtyChange }: QuizCreatorFormProps) {
+export function QuizCreatorForm({ initialQuestions, onDirtyChange, defaultOpenBank = false }: QuizCreatorFormProps) {
   const router = useRouter();
   const { user } = useAuth();
   const { auth } = useFirebase();
@@ -71,6 +73,15 @@ export function QuizCreatorForm({ initialQuestions, onDirtyChange }: QuizCreator
   const [isSubmitting, setIsSubmitting] = useState(false);
   const submittedRef = useRef(false);
   const [deleteConfirmIdx, setDeleteConfirmIdx] = useState<number | null>(null);
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const bankAutoOpenedRef = useRef(false);
+
+  useEffect(() => {
+    if (defaultOpenBank && !bankAutoOpenedRef.current) {
+      bankAutoOpenedRef.current = true;
+      setImportModalOpen(true);
+    }
+  }, [defaultOpenBank]);
 
   const form = useForm<QuizFormData>({
     resolver: zodResolver(quizSchema),
@@ -157,10 +168,39 @@ export function QuizCreatorForm({ initialQuestions, onDirtyChange }: QuizCreator
     return () => clearTimeout(t);
   }, [manualDraftKey, isDirty, watchedAll]);
 
-  const { fields, append, remove } = useFieldArray({
+  const { fields, append, remove, replace } = useFieldArray({
     control: form.control,
     name: 'questions',
   });
+
+  const handleBankImport = (bankQuestions: BankQuestion[]) => {
+    if (bankQuestions.length === 0) return;
+    const converted = bankQuestions.map((q) => ({
+      id: uuidv4(),
+      text: q.text,
+      options: [...q.options],
+      correctAnswerIndex: q.correct_option_index,
+      timer: 30,
+    }));
+    const current = form.getValues('questions');
+    const isSingleBlankStarter =
+      current.length === 1 &&
+      !current[0].text.trim() &&
+      current[0].options.every((opt) => !opt.trim()) &&
+      Number(current[0].correctAnswerIndex) < 0 &&
+      Number(current[0].timer) === 30 &&
+      !current[0].explanation?.trim();
+
+    if (isSingleBlankStarter) {
+      replace(converted);
+    } else {
+      append(converted);
+    }
+    toast({
+      title: 'Questions Imported',
+      description: `${converted.length} question${converted.length !== 1 ? 's' : ''} added from the question bank.`,
+    });
+  };
 
   const onSubmit = async (data: QuizFormData) => {
     if (!user || (user.role !== 'commander' && user.role !== 'executive')) {
@@ -448,6 +488,15 @@ export function QuizCreatorForm({ initialQuestions, onDirtyChange }: QuizCreator
                 <PlusCircle className="mr-2 h-4 w-4" /> 
                 Add Question
             </Button>
+            <Button
+                type="button"
+                variant="outline"
+                onClick={() => setImportModalOpen(true)}
+                className="w-full md:w-auto h-14 px-8"
+            >
+                <Download className="mr-2 h-4 w-4" />
+                Import from Bank
+            </Button>
             <Button 
                 type="submit" 
                 className="w-full md:flex-1 h-14 text-xl font-headline" 
@@ -473,5 +522,11 @@ export function QuizCreatorForm({ initialQuestions, onDirtyChange }: QuizCreator
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
+
+    <QuestionBankImportModal
+      open={importModalOpen}
+      onOpenChange={setImportModalOpen}
+      onImport={handleBankImport}
+    />
   </>);
 }
