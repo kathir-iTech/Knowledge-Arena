@@ -7,6 +7,7 @@ import { COLLECTIONS } from '@/lib/constants';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { runWithAiModelAndKeyRotation } from '@/ai/runtime';
 import { mapAiRouteError } from '@/lib/ai-route-utils';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 import { repairJson, sanitizePromptField } from '@/ai/json-repair';
 import { aiLogService } from '@/services/ai-log.service';
 
@@ -79,6 +80,9 @@ function buildTranslationPrompt(input: {
 
 export async function POST(req: NextRequest) {
   try {
+    const originErr = assertTrustedOrigin(req);
+    if (originErr) return originErr;
+
     const auth = await verifyFirebaseTokenWithAnyRole(req, ['commander', 'executive']);
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 

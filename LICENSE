@@ -1,0 +1,37 @@
+PROPRIETARY SOFTWARE LICENSE — ALL RIGHTS RESERVED
+
+Copyright (c) 2026 Kathir / Quorena. All rights reserved.
+
+This repository ("Knowledge-Arena" / "Quorena") is made publicly visible solely
+for transparency, portfolio review, security inspection, and authorized
+evaluation. Public visibility of this source code does NOT grant an open-source
+license (such as MIT, Apache, BSD, or GPL) and does NOT place this software in
+the public domain.
+
+WITHOUT PRIOR WRITTEN PERMISSION FROM KATHIR / QUORENA, YOU MAY NOT:
+
+1. Copy, reproduce, mirror, or redistribute this software, its source code,
+   compiled artifacts, Firestore/RTDB rules, prompts, UI assets, or
+   documentation, in whole or in part.
+2. Modify, adapt, translate, or create derivative works based on this software.
+3. Reverse-brand, re-skin, or remove or alter any copyright notices, Quorena
+   trademarks, attribution notices, or proprietary legends to present the
+   software as your own product or service.
+4. Deploy, host, sublicense, lease, sell, or operate this software (or any
+   modified or derivative version) as a turnkey clone, commercial product,
+   hosted Software-as-a-Service (SaaS), or external institutional deployment.
+
+PERMITTED INSPECTION
+
+You may read and inspect the repository contents for personal evaluation,
+security auditing, or educational review only. Any institutional, commercial,
+or hosted BYOK deployment requires a separate written license agreement signed
+by Kathir / Quorena.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING
+FROM OR IN CONNECTION WITH THE SOFTWARE.

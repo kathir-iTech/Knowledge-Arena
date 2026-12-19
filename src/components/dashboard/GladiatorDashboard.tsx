@@ -19,7 +19,7 @@ import { WeakAreas } from '@/components/dashboard/WeakAreas';
 import { UpcomingArenas } from '@/components/dashboard/UpcomingArenas';
 import { GladiatorOnboarding } from '@/components/onboarding/GladiatorOnboarding';
 import { AchievementsShelf } from '@/components/profile/AchievementsShelf';
-import { Loader2, Swords, UserCircle, History, Trophy, Star, TrendingUp, Zap, ChevronRight, Sparkles } from 'lucide-react';
+import { Loader2, Swords, UserCircle, History, Trophy, Star, TrendingUp, Zap, ChevronRight, Sparkles, Repeat, BookOpen } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 const STATUS_VARIANT: Record<string, 'default' | 'secondary' | 'success' | 'warning'> = {
@@ -65,6 +65,16 @@ interface RecentBattle {
   score: number;
 }
 
+interface PracticeArena {
+  quizId: string;
+  title: string;
+  category: string;
+  difficulty: string;
+  questionCount: number;
+  practiceDate?: string;
+  createdAt?: number;
+}
+
 export default function GladiatorDashboard({ initialRoomCode }: { initialRoomCode?: string }) {
   const { user } = useAuth();
   const { auth } = useFirebase();
@@ -80,7 +90,12 @@ export default function GladiatorDashboard({ initialRoomCode }: { initialRoomCod
     return '';
   });
   const [isLoading, setIsLoading] = useState(false);
-  const [dashboardData, setDashboardData] = useState<{ stats: DashboardStats; recentBattles: RecentBattle[]; activeBattle: { id: string; title: string } | null } | null>(null);
+  const [dashboardData, setDashboardData] = useState<{
+    stats: DashboardStats;
+    recentBattles: RecentBattle[];
+    activeBattle: { id: string; title: string } | null;
+    practiceArenas?: PracticeArena[];
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const autoJoinTriggered = useRef(false);
@@ -189,6 +204,7 @@ export default function GladiatorDashboard({ initialRoomCode }: { initialRoomCod
   if (error) return <PageError title="Failed to Load Dashboard" onRetry={() => window.location.reload()} />;
 
   const stats = dashboardData?.stats;
+  const practiceArenas = dashboardData?.practiceArenas ?? [];
 
   // Personalized time-of-day greeting — Phase 99 D
   const greeting = (() => {
@@ -319,6 +335,71 @@ export default function GladiatorDashboard({ initialRoomCode }: { initialRoomCod
       <section className="page-section grid grid-cols-1 lg:grid-cols-2 gap-6">
         <WeakAreas />
         <UpcomingArenas />
+      </section>
+
+      {/* Daily Spaced-Repetition Practice */}
+      <section className="page-section" aria-label="Daily Spaced-Repetition Practice">
+        <Card className="card-hover border-primary/15">
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 border-b border-border/30 pb-4">
+            <CardTitle className="text-base flex items-center gap-2">
+              <Repeat className="w-4 h-4 text-primary shrink-0" />
+              Daily Spaced-Repetition Practice
+            </CardTitle>
+            <Badge variant="outline" className="text-[10px] h-5 bg-primary/5 text-primary border-primary/20">
+              Zero-Quota Practice
+            </Badge>
+          </CardHeader>
+          <CardContent className="pt-4">
+            {practiceArenas.length > 0 ? (
+              <div className="space-y-3">
+                {practiceArenas.map((p) => (
+                  <div
+                    key={p.quizId}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-[12px] bg-muted/20 border border-border/40 hover:border-primary/25 transition-colors"
+                  >
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-[10px] bg-primary/10 flex items-center justify-center shrink-0 mt-0.5">
+                        <BookOpen className="w-4 h-4 text-primary" />
+                      </div>
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-sm font-semibold truncate">{p.title}</p>
+                          <Badge variant="secondary" className="text-[10px] h-5 capitalize">
+                            {p.category || 'General'}
+                          </Badge>
+                          {p.difficulty && (
+                            <Badge variant="outline" className="text-[10px] h-5 capitalize">
+                              {p.difficulty}
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                          <span>{p.questionCount} question{p.questionCount !== 1 ? 's' : ''}</span>
+                          {p.practiceDate && <span>· {p.practiceDate}</span>}
+                          <Badge variant="outline" className="text-[10px] h-4 px-1.5 border-success/30 text-success bg-success/5">
+                            Zero-Quota Practice
+                          </Badge>
+                        </div>
+                      </div>
+                    </div>
+                    <Button size="sm" asChild className="w-full sm:w-auto shrink-0">
+                      <Link href={`/battle/${p.quizId}`}>
+                        Start Practice
+                        <ChevronRight className="w-3.5 h-3.5 ml-1" />
+                      </Link>
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <EmptyState
+                icon={Repeat}
+                title="No Daily Practice Ready Yet"
+                description="Targeted zero-quota practice drills appear here after nightly spaced-repetition runs."
+              />
+            )}
+          </CardContent>
+        </Card>
       </section>
 
       {/* AI Recommendations */}

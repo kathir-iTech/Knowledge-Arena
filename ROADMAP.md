@@ -1,12 +1,12 @@
 # Quorena — Long-Term Architecture Roadmap
 
-**Basis:** current architecture (Next.js App Router + Firebase Auth/Firestore/Storage + Genkit/Gemini). Every item below fits the existing structures (collections, route patterns, services, flows) — nothing requires a platform rewrite. This roadmap is forward-looking; the live audit baseline for the current milestone is `AUDIT.md` (superseding `FINAL_PROJECT_REPORT.md`).
+**Basis:** current architecture (Next.js App Router + Firebase Auth/Firestore/RTDB + Genkit/Gemini). Every item below fits the existing structures (collections, route patterns, services, flows) — nothing requires a platform rewrite. This roadmap is forward-looking; the live audit baseline is [`AUDIT.md`](./AUDIT.md) (superseding `FINAL_PROJECT_REPORT.md`), and the current security model lives in [`SECURITY.md`](./SECURITY.md).
 
 ---
 
 ## Version 1.1 — Hardening & Integrity
 
-Small, low-risk improvements that close the gaps found in the final audit. No new user-facing features. All 10 items have shipped.
+Small, low-risk improvements that close the gaps found in the final audit. All 10 items have shipped.
 
 | Item | Why | Fit | Status |
 |---|---|---|---|
@@ -23,21 +23,34 @@ Small, low-risk improvements that close the gaps found in the final audit. No ne
 
 ---
 
+## Version 1.1.5 — Dedicated Credentials, IP Hardening, & AI Feature Activation
+
+Recent milestone shipping `#1` (Spaced Repetition + Quiz Translation UI), `#2` (Re-enabled Cached AI Summary Engines), Dedicated Credentials Provisioning, and Anti-Clone / IP Protection at `$0`.
+
+| Item | Why | Implementation | Status |
+|---|---|---|---|
+| Dedicated-credentials access & provisioning | Eliminate open Google self-signup, spam accounts, and exposed production demo creds | `firestore.rules` `users/{uid}` `allow create: if false`; `AuthContext` rejects unprovisioned sign-ins; `/login` unified on Email/Staff ID + Password (`?demo=` gated to `NEXT_PUBLIC_FIREBASE_EMULATOR === 'true'`); `POST /api/admin/users` supports Executive (`commander`/`gladiator`) and domain-locked Commander (`gladiator`) single/bulk provisioning + `<ProvisionAccountDialog />` in `/executive/students` & `CommanderDashboard`; `allowGladiatorRegistration` defaults `false`; `scripts/purge-test-users.mjs` | **Shipped** |
+| Legal & anti-clone IP hardening | Keep repo public while blocking turnkey cloning, DevTools source reconstruction, and API quota hijacking | Proprietary `LICENSE` (`Copyright (c) 2026 Kathir / Quorena`); `package.json` `"private": true` + `"license": "UNLICENSED"`; `next.config.ts` `productionBrowserSourceMaps: false`; `src/lib/origin-guard.ts` (`isTrustedAppOrigin` / `assertTrustedOrigin` + `ALLOWED_APP_ORIGINS`) enforced on AI & summary routes | **Shipped** |
+| Re-enabled cached AI engines (`#2`) | Replace shelved `410` summary endpoints with `$0` 15-minute cached Gemini insights | Upgraded `decision-support-engine.ts`, `knowledge-engine.ts`, and `prediction-engine.ts` (`getPredictionSummary`) to `runWithAiModelAndKeyRotation` + real Firestore metrics + `ai_summaries` 15m cache + deterministic fallbacks; re-enabled `GET` on `/api/decision-support/summary`, `/api/knowledge/summary`, `/api/predictions/summary`; wired `<AiInsightsSummaryPanel />` into `CommanderDashboard` & `AnalyticsDashboard` | **Shipped** |
+| Quiz translation UI & nightly spaced repetition (`#1`) | Complete user-facing translation and automated daily practice arenas | `POST /api/quiz/translate` (`ai_translations/{hash}`) + `<QuestionTranslator />` in `QuestionPreviewModal` & `QuestionReviewPanel`; `GET /api/cron/spaced-repetition` (`MAX_PER_NIGHT = 2`, zero-AI bank assembly) + `ai.spacedRepetitionEnabled` setting (`/api/executive/settings`, `/executive/settings`) + `practiceArenas` in `/api/gladiator/dashboard` & `GladiatorDashboard` | **Shipped** |
+
+---
+
 ## Version 1.2 — Product & Experience
 
 User-visible features that slot into existing pages, collections, and services.
 
-| Item | Why / notes | Architecture fit |
-|---|---|---|
-| Notifications (realtime) | `notifications` collection + API + page already exist; add live listener + unread badge (offline-aware) | New subscription in an existing service; reuse `NOTIFICATION_TYPES` |
-| AI version history | Review panel already regenerates questions; keep prior generations per quiz (diff view, revert) | New `quiz_generations` subcollection + UI in existing review panel; `ai_logs` already records each run |
-| Multiple AI providers | Genkit supports providers; catalog (`gemini-models.ts`) already models model choice; `platform_settings.ai.defaultModel` exists | Add `@genkit-ai/*` provider plugin + catalog entries; route through `resolveModel` (currently bypassed) |
-| Replay | `battle_logs` already records the full event stream (join/start/advance/score/finish) | Read-only replay UI replaying logs on a timeline; no new writes |
-| Spectator mode | Finished arenas are already readable by participants; add a read-only "view battle" for executives/commanders | Existing `canReadArena` + participants read; new page in commander/executive portals |
-| Achievements | Users/profile already central; add `achievements` subcollection + earned flags in battle flows | Write paths in `battle-server.ts` + a profile page section |
-| Offline support | Firestore persistent cache + `offline-detector` exist; enable offline read caching and a submission queue | `initializeFirestore` cache settings + queue service |
-| Internationalization | All strings are inline; introduce a locale layer (next-intl or lightweight dictionary) | Wraps existing pages; no data model change |
-| Tournaments | Built on `quizzes` + `battle_logs`; a bracket needs a parent entity | New `tournaments` collection + bracket subcollection; reuses the battle lifecycle |
+| Item | Why / notes | Architecture fit | Status |
+|---|---|---|---|
+| Notifications (realtime) | `notifications` collection + API + page already exist; add live listener + unread badge (offline-aware) | New subscription in an existing service; reuse `NOTIFICATION_TYPES` | Planned |
+| AI version history | Review panel already regenerates questions; keep prior generations per quiz (diff view, revert) | `quiz_generations` collection support + UI in existing review panel; `ai_logs` records each run | Planned |
+| Multiple AI providers | Genkit supports providers; catalog (`gemini-models.ts`) already models model choice; `platform_settings.ai.defaultModel` exists | Add `@genkit-ai/*` provider plugin + catalog entries; route through `resolveModel` | Planned |
+| Replay | `battle_logs` already records the full event stream (join/start/advance/score/finish) | Read-only replay UI replaying logs on a timeline; no new writes | Planned |
+| Spectator mode | Finished arenas are already readable by participants; add a read-only "view battle" for executives/commanders | Existing `canReadArena` + participants read; Command Center live spectator view | Partial (Command Center live spectator shipped) |
+| Achievements | Users/profile already central; `achievements` subcollection + earned flags in battle flows | Write paths in `battle-server.ts` + profile shelf (`AchievementsShelf.tsx`) | **Shipped** |
+| Offline support | Firestore persistent cache + `offline-detector` exist; enable offline read caching and a submission queue | `initializeFirestore` cache settings + queue service | Planned |
+| Internationalization | Quiz question/option translation (`POST /api/quiz/translate` + `<QuestionTranslator />`, `ai_translations/{hash}`) shipped; app chrome strings remain inline English | Wraps existing pages with a locale dictionary (`next-intl` or lightweight dictionary) for chrome | **Partial** (`quiz_content` shipped / app chrome planned) |
+| Tournaments | Built on `quizzes` + `battle_logs`; a bracket needs a parent entity | New `tournaments` collection + bracket subcollection; reuses the battle lifecycle | Planned |
 
 ---
 
@@ -49,8 +62,8 @@ Structural growth; each item still fits the current core (no rewrite), but chang
 |---|---|
 | Organization / multi-tenant management | Executives manage orgs of commanders/arenas; add `orgId` to users/quizzes, tenant-scoped rules + workspace queries (index additions; rules `getOrgRole` helper) |
 | Plugin architecture | AI Forge flows as pluggable engines (PDF, engines, providers) behind stable interfaces; enables third-party question sources |
-| AI scheduler | Automated arena scheduling / question-bank refresh jobs using the sweeper infra from V1.1; cron → Cloud Tasks for scale |
-| Team battles | Participant group model (team docs, per-team scoring) — the biggest schema change; requires participant/scoring rework in `battle-server.ts` |
+| AI scheduler | Automated AI arena scheduling / question-bank refresh jobs at scale via Cloud Tasks (nightly zero-AI bank spaced-repetition bot `/api/cron/spaced-repetition` already shipped in V1.1.5) |
+| Team battles | Participant group model (team docs, per-team scoring) — the biggest schema change; requires participant/scoring rework in `battle-server.ts` (derived waiting-room `squads` already shipped) |
 | Analytics warehouse export | Move heavy analytics (currently in-executive reads) to scheduled BigQuery sync; dashboards read aggregates |
 | PWA / mobile app | Next standalone + service worker; push via FCM (sender id already configured) |
 | Multi-region Firestore | Enable for global latency; evaluate consistency implications of transactions |
@@ -62,5 +75,5 @@ Structural growth; each item still fits the current core (no rewrite), but chang
 - Replacing Firestore or the Firebase Auth identity layer
 - Rewriting the battle state machine or scoring model
 - Introducing a second app framework (client or server)
-- Public staff self-signup (security boundary, by design)
-- Direct client writes to log collections (server-only by design)
+- Open public self-signup (dedicated-credentials provisioning only — security boundary by design)
+- Direct client writes to log collections or `users/{uid}` creation (server-only by design)

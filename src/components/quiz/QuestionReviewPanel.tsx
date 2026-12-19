@@ -8,7 +8,7 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import { Trash2, Edit3, ChevronDown, ChevronUp, Save, X, Sparkles, CheckCircle2, AlertTriangle, Loader2, RefreshCw, ArrowUp, ArrowDown, GripVertical, Wand2, History, RotateCcw } from 'lucide-react';
+import { Trash2, Edit3, ChevronDown, ChevronUp, Save, X, Sparkles, CheckCircle2, AlertTriangle, Loader2, RefreshCw, ArrowUp, ArrowDown, GripVertical, Wand2, History, RotateCcw, Languages } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { v4 as uuidv4 } from 'uuid';
 import { useAuth } from '@/hooks/useAuth';
@@ -22,6 +22,7 @@ import { validateQuiz, type QuizValidationIssue } from '@/lib/quiz-validator';
 import { AdvancedScoringSection, DEFAULT_ADVANCED_SCORING, toScoringConfig } from '@/components/quiz/AdvancedScoringSection';
 import { AdvancedGovernanceSection, DEFAULT_ADVANCED_GOVERNANCE, toGovernanceConfig } from '@/components/quiz/AdvancedGovernanceSection';
 import { MathText } from '@/components/quiz/MathFormula';
+import { QuestionTranslator } from '@/components/quiz/QuestionTranslator';
 
 interface Question {
   id: string;
@@ -273,6 +274,7 @@ export function QuestionReviewPanel({ initialQuestions, difficulty, onRegenerate
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editForm, setEditForm] = useState<Question | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [translatingIds, setTranslatingIds] = useState<Record<string, boolean>>({});
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
@@ -596,17 +598,41 @@ export function QuestionReviewPanel({ initialQuestions, difficulty, onRegenerate
                       </div>
                     );
                   })()}
-                  <button 
-                    onClick={() => setExpandedId(expandedId === q.id ? null : q.id)}
-                    className="flex items-center gap-2 text-xs text-muted-foreground hover:text-primary transition-colors rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    {expandedId === q.id ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-                    {expandedId === q.id ? "Hide notes" : "Show notes"}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-4">
+                    <button
+                      type="button"
+                      onClick={() => setExpandedId(expandedId === q.id ? null : q.id)}
+                      className="flex items-center gap-2 text-xs text-muted-foreground hover:text-primary transition-colors rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      {expandedId === q.id ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                      {expandedId === q.id ? "Hide notes" : "Show notes"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTranslatingIds(prev => ({ ...prev, [q.id]: !prev[q.id] }))}
+                      aria-expanded={!!translatingIds[q.id]}
+                      className={cn(
+                        "flex items-center gap-1.5 text-xs transition-colors rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        translatingIds[q.id] ? "text-primary font-medium" : "text-muted-foreground hover:text-primary"
+                      )}
+                    >
+                      <Languages className="w-3.5 h-3.5" />
+                      {translatingIds[q.id] ? "Hide translation" : "Translate"}
+                    </button>
+                  </div>
                   {expandedId === q.id && (
                     <div className="p-3 bg-primary/5 rounded-lg border border-primary/10 text-xs text-muted-foreground italic leading-relaxed">
                       <LatexText text={q.explanation} />
                     </div>
+                  )}
+                  {translatingIds[q.id] && (
+                    <QuestionTranslator
+                      questionId={q.id}
+                      text={q.text}
+                      options={q.options}
+                      compact
+                      onClose={() => setTranslatingIds(prev => ({ ...prev, [q.id]: false }))}
+                    />
                   )}
                 </CardContent>
               </>

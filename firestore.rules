@@ -23,10 +23,11 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
-    // --- Gladiator email-domain lock (signup is OPEN — no domain restriction) ---
-    // Sign-up for gladiator role is unrestricted; any authenticated Google account
-    // may create a profile. Domain restriction is enforced at arena-join time
-    // instead, tied to the creating Commander's institution domain.
+    // --- Dedicated credentials & per-arena domain lock ---
+    // Public self-signup is disabled: all accounts (Executives, Commanders, and
+    // Gladiators) are provisioned server-side via the Admin SDK. Domain
+    // restriction is enforced at provisioning and at arena-join time, tied to
+    // the creating Commander's institution domain.
     //
     // Per-arena domain: each arena document has an optional
     // allowed_gladiator_domain field set at creation time (copied from the
@@ -200,13 +201,9 @@ service cloud.firestore {
       // executive workspace/search/analytics) go through the Admin SDK, so
       // commanders have no client-side read need — preventing roster enumeration.
       allow read: if isOwner(userId) || isExecutive();
-      // Self-signup: only gladiator role allowed (no privilege escalation).
-      // Part 5A: signup is open — any authenticated Google account may create a
-      // gladiator profile. Domain restriction is enforced at arena-join time
-      // (participants create rule) via the arena's allowed_gladiator_domain.
-      allow create: if isOwner(userId)
-        && request.resource.data.role == 'gladiator'
-        && request.resource.data.keys().hasOnly(['name', 'email', 'avatar', 'role', 'onboarding_complete']);
+      // User provisioning is server-only (Admin SDK via /api/admin/users or
+      // admin scripts); clients can never self-create accounts.
+      allow create: if false;
       // Owners may only update their display name and avatar, and mark onboarding complete. Role, email,
       // mustChangePassword, disabled and all other fields are server-only.
       allow update: if isOwner(userId)

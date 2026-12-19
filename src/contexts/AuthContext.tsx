@@ -3,11 +3,9 @@
 import React, { createContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import type { User } from '@/lib/types';
 import { useToast } from '@/hooks/use-toast';
-import { doc, updateDoc, runTransaction, getDoc } from 'firebase/firestore';
+import { doc, updateDoc, getDoc } from 'firebase/firestore';
 import {
   signInWithEmailAndPassword,
-  signInWithPopup,
-  GoogleAuthProvider,
   signOut,
   onIdTokenChanged,
 } from 'firebase/auth';
@@ -16,7 +14,6 @@ import { errorEmitter } from '@/firebase/error-emitter';
 import { FirestorePermissionError } from '@/firebase/errors';
 import { mapFirebaseAuthError } from '@/lib/firebase-auth-errors';
 import { mapStaffIdToEmail } from '@/lib/staff-login';
-import { getDemoAccount } from '@/lib/demo-accounts';
 
 interface AuthContextType {
   user: User | null;
@@ -25,7 +22,6 @@ interface AuthContextType {
   authError: string | null;
   clearAuthError: () => void;
   login: (credentials: { email: string; password: string }) => Promise<void>;
-  signInWithGoogle: () => Promise<void>;
   logout: () => Promise<void>;
   updateAvatar: (avatar: string) => Promise<void>;
   updateProfile: (data: { name?: string; avatar?: string }) => Promise<void>;
@@ -34,14 +30,10 @@ interface AuthContextType {
 
 export const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-// Part 5A: Gladiator signup is OPEN — any Google account may create a
-// gladiator profile. Domain restriction is now per-arena at join time
-// (arena.allowed_gladiator_domain snapshot of Commander institution_domain).
-// The old global ALLOWED_GLADIATOR_DOMAIN env var is no longer used for
-// signup enforcement; it remains only for reference / legacy.
-
 const PROFILE_TIMEOUT_MS = 15000;
 const AUTH_OP_TIMEOUT_MS = 15000;
+const UNRECOGNIZED_ACCOUNT_MSG = 'Account not recognized — contact your Executive or Commander';
+const DISABLED_ACCOUNT_MSG = 'This account has been disabled. Contact your Executive or Commander.';
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -88,8 +80,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const authTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { toast } = useToast();
 
-  const signupInProgress = useRef(false);
-  const signupUserId = useRef<string | null>(null);
   const lastFetchedUid = useRef<string | null>(null);
   const fetchInProgress = useRef(false);
   const fetchInProgressUid = useRef<string | null>(null);
@@ -109,123 +99,92 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return null;
   }, []);
 
-  const buildFallbackProfile = useCallback((uid: string, defaults?: { name?: string; email?: string; photoURL?: string }): User => ({
-    id: uid,
-    name: defaults?.name || auth?.currentUser?.displayName || 'Gladiator',
-    email: defaults?.email || auth?.currentUser?.email || '',
-    avatar: defaults?.photoURL || auth?.currentUser?.photoURL || getRandomAvatar(),
-    role: 'gladiator' as const,
-  }), [auth, getRandomAvatar]);
+  const rejectProvisionedAccount = useCallback((message: string, title = 'Account Error') => {
+    if (auth) { void signOut(auth).catch(() => {}); }
+    setUser(null);
+    setIsLoading(false);
+    setAuthError(message);
+    toast({
+      variant: 'destructive',
+      title,
+      description: message,
+    });
+  }, [auth, toast]);
 
-  const ensureGladiatorProfile = useCallback(async (uid: string, defaults?: { name?: string; email?: string; photoURL?: string }): Promise<User> => {
-    if (!firestore || !auth) return buildFallbackProfile(uid, defaults);
+  const loadProvisionedProfile = useCallback(async (uid: string): Promise<User> => {
+    if (!firestore || !auth) {
+      throw new Error('Auth service not available.');
+    }
     const userRef = doc(firestore, 'users', uid);
     try {
-      const result = await withTimeout(
-        runTransaction(firestore, async (transaction) => {
-          const existing = await transaction.get(userRef);
-          if (existing.exists()) {
-            const data = existing.data() as Record<string, unknown>;
-            const role = normalizeRole(data.role as string | undefined);
-            if (!role) {
-              console.warn('[Profile] Invalid role for user', uid, data.role);
-              throw new Error('Account not recognized — contact your Executive');
-            }
-            const storedAvatar = (data.avatar as string) || '';
-            const googlePhotoURL = defaults?.photoURL || auth.currentUser?.photoURL || undefined;
-            let finalAvatar = storedAvatar;
-            if (storedAvatar.startsWith('http') && googlePhotoURL && googlePhotoURL !== storedAvatar) {
-              finalAvatar = googlePhotoURL;
-              transaction.update(userRef, { avatar: finalAvatar });
-            }
-            return {
-              id: existing.id,
-              name: (data.name as string) || 'Gladiator',
-              email: (data.email as string) || '',
-              avatar: finalAvatar || getRandomAvatar(),
-              role,
-              mustChangePassword: data.mustChangePassword === true,
-            } as User;
-          }
-          const displayName = defaults?.name || auth.currentUser?.displayName || 'Gladiator';
-          const email = defaults?.email || auth.currentUser?.email || '';
-          const photoURL = defaults?.photoURL || auth.currentUser?.photoURL || undefined;
-          const avatar = photoURL || getRandomAvatar();
-
-          const newUser: User = {
-            id: uid,
-            name: displayName,
-            email,
-            avatar,
-            role: 'gladiator',
-          };
-          transaction.set(userRef, {
-            name: newUser.name,
-            email: newUser.email,
-            avatar: newUser.avatar,
-            role: 'gladiator',
-          });
-          return newUser;
-        }),
+      const existing = await withTimeout(
+        getDoc(userRef),
         PROFILE_TIMEOUT_MS,
-        'Profile creation'
+        'Profile read'
       );
-      return result;
+
+      if (!existing.exists()) {
+        console.warn('[Profile] Unprovisioned user rejected:', uid);
+        rejectProvisionedAccount(UNRECOGNIZED_ACCOUNT_MSG);
+        throw new Error(UNRECOGNIZED_ACCOUNT_MSG);
+      }
+
+      const data = existing.data() as Record<string, unknown>;
+      if (data.disabled === true || data.deleted === true) {
+        rejectProvisionedAccount(DISABLED_ACCOUNT_MSG, 'Account Disabled');
+        throw new Error(DISABLED_ACCOUNT_MSG);
+      }
+
+      const role = normalizeRole(data.role as string | undefined);
+      if (!role) {
+        console.warn('[Profile] Invalid role for user', uid, data.role);
+        rejectProvisionedAccount(UNRECOGNIZED_ACCOUNT_MSG);
+        throw new Error(UNRECOGNIZED_ACCOUNT_MSG);
+      }
+
+      const storedAvatar = (data.avatar as string) || '';
+      const resolvedName =
+        (data.name as string) ||
+        (data.displayName as string) ||
+        auth.currentUser?.displayName ||
+        (role === 'executive' ? 'Executive' : role === 'commander' ? 'Commander' : 'Gladiator');
+
+      return {
+        id: existing.id,
+        name: resolvedName,
+        email: (data.email as string) || auth.currentUser?.email || '',
+        avatar: storedAvatar || getRandomAvatar(),
+        role,
+        mustChangePassword: data.mustChangePassword === true,
+        institution_domain: (data.institution_domain as string | null | undefined) ?? null,
+      };
     } catch (err) {
       const msg = getErrorMessage(err);
-      const permissionDenied = isPermissionDenied(err);
-      const timeout = isTimeoutError(err);
-      const unknownRole = msg.includes('Account not recognized');
-      if (unknownRole) {
-        if (auth) { void signOut(auth).catch(() => {}); }
-        setUser(null);
-        setIsLoading(false);
-        setAuthError('Account not recognized — contact your Executive');
-        toast({
-          variant: 'destructive',
-          title: 'Account Error',
-          description: 'Account not recognized — contact your Executive',
-        });
+      if (msg.includes('Account not recognized') || msg.includes('has been disabled')) {
         throw err;
       }
-      if (permissionDenied) {
+      if (isPermissionDenied(err)) {
         console.error('[Profile] Firestore permission denied for', uid, err);
-        if (auth) { void signOut(auth).catch(() => {}); }
-        setUser(null);
-        setIsLoading(false);
-        const friendly = 'Sign-in failed — please try again';
-        setAuthError(friendly);
-        toast({ variant: "destructive", title: "Sign-in failed", description: friendly });
+        rejectProvisionedAccount('Sign-in failed — please try again', 'Sign-in failed');
         throw err;
       }
-      if (timeout) {
+      if (isTimeoutError(err)) {
         console.error('[Profile] Firestore operation timed out for', uid, err);
         if (auth) { void signOut(auth).catch(() => {}); }
         setUser(null);
         setIsLoading(false);
-        const friendly = 'Sign-in failed — please try again';
-        setAuthError(friendly);
+        setAuthError('Sign-in failed — please try again');
         toast({ variant: "destructive", title: "Sign-in failed", description: "Request timed out. Please try again." });
         throw err;
       }
-      // Any other error during Gladiator profile creation must sign out — do not leave half-authenticated
-      console.error('[Profile] Firestore profile creation failed for', uid, err);
-      if (auth) { void signOut(auth).catch(() => {}); }
-      setUser(null);
-      setIsLoading(false);
-      const friendly = 'Sign-in failed — please try again';
-      setAuthError(friendly);
-      toast({ variant: "destructive", title: "Sign-in failed", description: friendly });
+      console.error('[Profile] Firestore profile load failed for', uid, err);
+      rejectProvisionedAccount('Sign-in failed — please try again', 'Sign-in failed');
       throw err;
     }
-  }, [firestore, auth, getRandomAvatar, normalizeRole, buildFallbackProfile, toast]);
+  }, [firestore, auth, getRandomAvatar, normalizeRole, rejectProvisionedAccount, toast]);
 
   const clearAuthError = useCallback(() => setAuthError(null), []);
 
-  // 10-second timeout: if profile resolution doesn't complete after onAuthStateChanged
-  // fires with a user, break the infinite "Authenticating..." spinner and surface
-  // a visible error with reload action. This guards against hung Firestore
-  // transactions/gets (e.g. permission-denied that was previously swallowed).
   useEffect(() => {
     if (!isLoading || !firebaseUser) {
       if (authTimeoutRef.current) {
@@ -237,7 +196,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (authTimeoutRef.current) clearTimeout(authTimeoutRef.current);
     authTimeoutRef.current = setTimeout(() => {
       if (isLoading) {
-        console.error('[Auth] Profile resolution timed out after 10s for', firebaseUser.uid);
+        console.error('[Auth] Profile resolution timed out after 15s for', firebaseUser.uid);
         setAuthError("Sign-in failed — please try again");
         setIsLoading(false);
         setUser(null);
@@ -296,59 +255,44 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     fetchInProgress.current = true;
     fetchInProgressUid.current = uid;
     lastFetchedUid.current = uid;
-    // Clear any prior auth error when starting a fresh profile fetch
     setAuthError(null);
     if (authTimeoutRef.current) {
       clearTimeout(authTimeoutRef.current);
       authTimeoutRef.current = null;
     }
     try {
-        const googleUser = auth?.currentUser;
-        const profile = await ensureGladiatorProfile(uid, {
-          name: googleUser?.displayName || undefined,
-          email: googleUser?.email || undefined,
-          photoURL: googleUser?.photoURL || undefined,
-        });
-        // Post-fetch unknown role guard: ensure role is valid, otherwise sign out
-        if (!profile.role || !['executive', 'commander', 'gladiator'].includes(profile.role)) {
-          throw new Error('Account not recognized — contact your Executive');
-        }
-        // Wait for the server HTTP-only __session cookie before exposing `user` so
-        // ClientLayout's portal redirect never hits Next middleware before the cookie commits.
-        await syncSessionCookie(false);
-        setUser(profile);
-        setAuthError(null);
+      const profile = await loadProvisionedProfile(uid);
+      if (!profile.role || !['executive', 'commander', 'gladiator'].includes(profile.role)) {
+        throw new Error(UNRECOGNIZED_ACCOUNT_MSG);
+      }
+      // Wait for the server HTTP-only __session cookie before exposing `user` so
+      // ClientLayout's portal redirect never hits Next middleware before the cookie commits.
+      await syncSessionCookie(false);
+      setUser(profile);
+      setAuthError(null);
     } catch (err) {
-        const msg = getErrorMessage(err);
-        const permissionDenied = isPermissionDenied(err);
-        const timeout = isTimeoutError(err);
-        const unknownRole = msg.includes('Account not recognized');
-        // Permission, timeout and unknown-role errors already surfaced with authError + toast in
-        // ensureGladiatorProfile; don't silently fall back.
-        if (permissionDenied || timeout || unknownRole) {
-          console.error('AuthContext: fetchUserDocument permission/domain/timeout/role error', err);
-          // authError and isLoading already set by ensureGladiatorProfile; ensure we don't overwrite
-          // But ensure loading is false if not already
-          setIsLoading(false);
-          return;
-        }
-        // Any other error: ensureGladiatorProfile already signed out and set error; just ensure loading false
-        console.error('AuthContext: fetchUserDocument error', err);
+      const msg = getErrorMessage(err);
+      const permissionDenied = isPermissionDenied(err);
+      const timeout = isTimeoutError(err);
+      const unknownAccount = msg.includes('Account not recognized') || msg.includes('has been disabled');
+      if (permissionDenied || timeout || unknownAccount) {
+        console.error('AuthContext: fetchUserDocument rejected/failed', err);
         setIsLoading(false);
-        // Do not create fallback — leave signed out
         return;
+      }
+      console.error('AuthContext: fetchUserDocument error', err);
+      setIsLoading(false);
+      return;
     } finally {
-        // Only clear loading if not already cleared by timeout/error path
-        // (timeout already sets isLoading false; this is idempotent)
-        setIsLoading(false);
-        fetchInProgress.current = false;
-        fetchInProgressUid.current = null;
-        if (authTimeoutRef.current) {
-          clearTimeout(authTimeoutRef.current);
-          authTimeoutRef.current = null;
-        }
+      setIsLoading(false);
+      fetchInProgress.current = false;
+      fetchInProgressUid.current = null;
+      if (authTimeoutRef.current) {
+        clearTimeout(authTimeoutRef.current);
+        authTimeoutRef.current = null;
+      }
     }
-  }, [firestore, auth, user, ensureGladiatorProfile, syncSessionCookie]);
+  }, [firestore, user, loadProvisionedProfile, syncSessionCookie]);
 
   useEffect(() => {
     if (!auth) return;
@@ -366,7 +310,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     if (isUserLoading) { setIsLoading(true); return; }
     if (firebaseUser) {
-      if (signupInProgress.current && signupUserId.current === firebaseUser.uid) { return; }
       fetchUserDocument(firebaseUser.uid);
       if (!migrationDone.current) {
         migrationDone.current = true;
@@ -375,12 +318,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } else {
       migrationDone.current = false;
       lastSyncedTokenRef.current = null;
+      lastFetchedUid.current = null;
       setUser(null);
       fetchInProgress.current = false;
       fetchInProgressUid.current = null;
       setIsLoading(false);
     }
-  }, [firebaseUser, isUserLoading, fetchUserDocument, syncSessionCookie, firestore, auth, toast]);
+  }, [firebaseUser, isUserLoading, fetchUserDocument, syncSessionCookie]);
 
   const checkRateLimit = async (type: 'login' | 'signup', identifier?: string) => {
     try {
@@ -400,19 +344,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const login = async (credentials: { email: string, password?: string }) => {
+  const login = async (credentials: { email: string; password?: string }) => {
     setAuthError(null);
     if (!auth) throw new Error("Auth service not available");
     if (!credentials.password) {
-        toast({
-            variant: "destructive",
-            title: "Sign In Failed",
-            description: "Password is required.",
-        });
-        throw new Error("Password is required.");
+      toast({
+        variant: "destructive",
+        title: "Sign In Failed",
+        description: "Password is required.",
+      });
+      throw new Error("Password is required.");
     }
+    const normalizedInput = credentials.email.trim();
+    const email = mapStaffIdToEmail(normalizedInput);
     try {
-      const email = mapStaffIdToEmail(credentials.email);
       await withTimeout(checkRateLimit('login', email), AUTH_OP_TIMEOUT_MS, 'Rate limit check');
       await withTimeout(signInWithEmailAndPassword(auth, email, credentials.password), AUTH_OP_TIMEOUT_MS, 'Sign in');
 
@@ -450,31 +395,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (!userDoc.exists()) {
         await signOut(auth);
-        setAuthError("Account not recognized — contact your Executive");
-        toast({ variant: "destructive", title: "Access Denied", description: "Staff account not found. Contact your Executive." });
-        throw new Error("Staff account not found.");
+        setAuthError(UNRECOGNIZED_ACCOUNT_MSG);
+        toast({ variant: "destructive", title: "Access Denied", description: UNRECOGNIZED_ACCOUNT_MSG });
+        throw new Error(UNRECOGNIZED_ACCOUNT_MSG);
       }
 
-      const role = userDoc.data()?.role;
-      const normalized = normalizeRole(role);
-      if (!normalized || !['executive', 'commander'].includes(normalized)) {
-        const isDemoGladiator =
-          normalized === 'gladiator' &&
-          process.env.NEXT_PUBLIC_FIREBASE_EMULATOR === 'true' &&
-          email === getDemoAccount('gladiator')?.email;
-        if (!isDemoGladiator) {
-          // Unknown or gladiator trying staff login
-          if (!normalized) {
-            await signOut(auth);
-            setAuthError("Account not recognized — contact your Executive");
-            toast({ variant: "destructive", title: "Access Denied", description: "Account not recognized — contact your Executive" });
-            throw new Error("Account not recognized — contact your Executive");
-          }
-          await signOut(auth);
-          toast({ variant: "destructive", title: "Access Denied", description: "Staff login is not available for this account. Gladiators must use Google Sign-In." });
-          throw new Error("Staff login is not available for this account.");
-        }
+      const data = userDoc.data();
+      if (data?.disabled === true || data?.deleted === true) {
+        await signOut(auth);
+        setAuthError(DISABLED_ACCOUNT_MSG);
+        toast({ variant: "destructive", title: "Access Denied", description: DISABLED_ACCOUNT_MSG });
+        throw new Error(DISABLED_ACCOUNT_MSG);
       }
+
+      const normalized = normalizeRole(data?.role as string | undefined);
+      if (!normalized) {
+        await signOut(auth);
+        setAuthError(UNRECOGNIZED_ACCOUNT_MSG);
+        toast({ variant: "destructive", title: "Access Denied", description: UNRECOGNIZED_ACCOUNT_MSG });
+        throw new Error(UNRECOGNIZED_ACCOUNT_MSG);
+      }
+
       await syncSessionCookie(false);
     } catch (error: unknown) {
       const errCode = (error as { code?: string })?.code || '';
@@ -482,24 +423,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         void fetch('/api/rate-limit/check', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ type: 'login_failed', identifier: mapStaffIdToEmail(credentials.email) }),
+          body: JSON.stringify({ type: 'login_failed', identifier: email }),
         }).catch(() => {});
       }
       if (error instanceof Error && (error.message.includes('Too many') || error.message.includes('Please wait'))) {
         toast({ variant: "destructive", title: "Too Many Attempts", description: "Too many attempts. Please wait a moment and try again." });
-        // Ensure loading is not stuck
         setIsLoading(false);
         throw error;
       }
       if (error instanceof Error && (
         error.message.includes('Access Denied') ||
-        error.message.includes('Staff account not found') ||
-        error.message.includes('Staff login is not available') ||
         error.message.includes('Account not recognized') ||
+        error.message.includes('has been disabled') ||
         error.message.includes('Sign-in failed') ||
         error.message.includes('Request timed out')
       )) {
-        // Already handled with toast/authError above
         setIsLoading(false);
         throw error;
       }
@@ -525,54 +463,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error(mapped.message);
     }
   };
-
-  const signInWithGoogle = useCallback(async () => {
-    if (!auth) {
-      toast({ variant: "destructive", title: "Google Sign-In Failed", description: "Auth service not available." });
-      return;
-    }
-    setAuthError(null);
-    setIsLoading(true);
-    const provider = new GoogleAuthProvider();
-    provider.setCustomParameters({
-      prompt: 'select_account',
-    });
-    try {
-      await withTimeout(signInWithPopup(auth, provider), 120000, 'Google redirect');
-      // onAuthStateChanged will fire and fetchUserDocument will handle profile creation.
-      // Part 5A: domain is enforced at arena-join, not at Google sign-in.
-    } catch (error: unknown) {
-      console.error('[Auth] signInWithPopup error', error);
-      setIsLoading(false);
-      const code = (error as { code?: string })?.code || '';
-      const msg = getErrorMessage(error).toLowerCase();
-      if (code === 'auth/popup-blocked' || msg.includes('popup was blocked') || msg.includes('popup_blocked')) {
-        const friendly = 'Popup was blocked. Please allow popups for this site and try again.';
-        setAuthError(friendly);
-        toast({ variant: "destructive", title: "Popup Blocked", description: friendly });
-        return;
-      }
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        // User closed popup — silently reset loading, no error toast
-        return;
-      }
-      if (isTimeoutError(error)) {
-        setAuthError("Sign-in failed — please try again");
-        toast({ variant: "destructive", title: "Google Sign-In Failed", description: "Request timed out. Please try again." });
-        return;
-      }
-      if (isPermissionDenied(error)) {
-        setAuthError("Sign-in failed — please try again");
-        toast({ variant: "destructive", title: "Sign-in failed", description: "Please try again" });
-        return;
-      }
-      const mapped = mapFirebaseAuthError(error, 'google');
-      if (!mapped.isSilent) {
-        setAuthError(mapped.message);
-        toast({ variant: "destructive", title: mapped.title, description: mapped.message });
-      }
-    }
-  }, [auth, toast]);
 
   const logout = async () => {
     if (!auth) return;
@@ -639,12 +529,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     await fetchUserDocument(uid);
   }, [auth, firestore, fetchUserDocument]);
 
-  // NOTE on the dep array below: login/logout/updateAvatar/updateProfile are
-  // intentionally excluded. They are recreated every render, so depending on
-  // them would defeat this memo (new value object every render, re-rendering
-  // all consumers) with zero staleness benefit — they only close over stable
-  // singletons (auth, firestore, toast) and React state setters, so they can
-  // never go stale.
   const contextValue = useMemo(() => ({
     user,
     isAuthenticated: !!user,
@@ -652,13 +536,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     authError,
     clearAuthError,
     login,
-    signInWithGoogle,
     logout,
     updateAvatar,
     updateProfile,
     refreshUser,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [user, isLoading, authError, clearAuthError, signInWithGoogle, refreshUser]);
+  }), [user, isLoading, authError, clearAuthError, refreshUser]);
 
   return (
     <AuthContext.Provider value={contextValue}>

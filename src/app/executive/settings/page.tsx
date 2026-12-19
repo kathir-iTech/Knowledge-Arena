@@ -51,6 +51,7 @@ interface PlatformSettings {
   };
   ai: {
     enabled: boolean;
+    spacedRepetitionEnabled: boolean;
     defaultModel: string;
     maxPdfSize: number;
   };
@@ -72,7 +73,7 @@ const defaultSettings: PlatformSettings = {
   workspaceName: 'Quorena',
   auth: {
     allowCommanderSelfRegistration: false,
-    allowGladiatorRegistration: true,
+    allowGladiatorRegistration: false,
   },
   battle: {
     questionTimerDefault: 30,
@@ -82,6 +83,7 @@ const defaultSettings: PlatformSettings = {
   },
   ai: {
     enabled: true,
+    spacedRepetitionEnabled: true,
     defaultModel: getRecommendedModel().id,
     maxPdfSize: 10,
   },
@@ -129,12 +131,41 @@ export default function ExecutiveSettingsPage() {
       if (!res.ok) throw new Error('Failed to fetch');
       const data = await res.json();
       if (data.settings) {
-        if (data.settings.ai) {
-          data.settings.ai.defaultModel = resolveModel(data.settings.ai?.defaultModel);
-        }
-        setSettings(data.settings);
-        if (isValidThemeMode(data.settings.theme)) {
-          setTheme(data.settings.theme);
+        const fetched = data.settings;
+        const resolvedTheme = typeof fetched.theme === 'string' ? fetched.theme : defaultSettings.theme;
+        setSettings({
+          institutionName: typeof fetched.institutionName === 'string' ? fetched.institutionName : defaultSettings.institutionName,
+          institutionLogo: typeof fetched.institutionLogo === 'string' ? fetched.institutionLogo : defaultSettings.institutionLogo,
+          theme: resolvedTheme,
+          workspaceName: typeof fetched.workspaceName === 'string' ? fetched.workspaceName : defaultSettings.workspaceName,
+          auth: {
+            allowCommanderSelfRegistration: fetched.auth?.allowCommanderSelfRegistration ?? defaultSettings.auth.allowCommanderSelfRegistration,
+            allowGladiatorRegistration: fetched.auth?.allowGladiatorRegistration ?? defaultSettings.auth.allowGladiatorRegistration,
+          },
+          battle: {
+            questionTimerDefault: fetched.battle?.questionTimerDefault ?? defaultSettings.battle.questionTimerDefault,
+            maxQuestions: fetched.battle?.maxQuestions ?? defaultSettings.battle.maxQuestions,
+            defaultDifficulty: fetched.battle?.defaultDifficulty ?? defaultSettings.battle.defaultDifficulty,
+            autoEndBattle: fetched.battle?.autoEndBattle ?? defaultSettings.battle.autoEndBattle,
+          },
+          ai: {
+            enabled: fetched.ai?.enabled ?? defaultSettings.ai.enabled,
+            spacedRepetitionEnabled: fetched.ai?.spacedRepetitionEnabled ?? defaultSettings.ai.spacedRepetitionEnabled,
+            defaultModel: resolveModel(fetched.ai?.defaultModel),
+            maxPdfSize: fetched.ai?.maxPdfSize ?? defaultSettings.ai.maxPdfSize,
+          },
+          messaging: {
+            enableAnnouncements: fetched.messaging?.enableAnnouncements ?? defaultSettings.messaging.enableAnnouncements,
+            enableChat: fetched.messaging?.enableChat ?? defaultSettings.messaging.enableChat,
+          },
+          exportPreferences: {
+            includeStudentNames: fetched.exportPreferences?.includeStudentNames ?? defaultSettings.exportPreferences.includeStudentNames,
+            includeScores: fetched.exportPreferences?.includeScores ?? defaultSettings.exportPreferences.includeScores,
+            includeTimestamps: fetched.exportPreferences?.includeTimestamps ?? defaultSettings.exportPreferences.includeTimestamps,
+          },
+        });
+        if (isValidThemeMode(resolvedTheme)) {
+          setTheme(resolvedTheme);
         }
       }
     } catch {
@@ -272,9 +303,18 @@ export default function ExecutiveSettingsPage() {
                 <div><Label>Allow Commander Self-Registration</Label><p className="text-xs text-muted-foreground">Commanders can create their own accounts.</p></div>
                 <Switch checked={settings.auth.allowCommanderSelfRegistration} onCheckedChange={c => setSettings({ ...settings, auth: { ...settings.auth, allowCommanderSelfRegistration: c } })} />
               </div>
-              <div className="flex items-center justify-between p-2.5 -mx-2.5 rounded-[10px] hover:bg-muted/30 transition-colors duration-300 ease-out">
-                <div><Label>Allow Gladiator Registration</Label><p className="text-xs text-muted-foreground">Students can sign up with Google.</p></div>
-                <Switch checked={settings.auth.allowGladiatorRegistration} onCheckedChange={c => setSettings({ ...settings, auth: { ...settings.auth, allowGladiatorRegistration: c } })} />
+              <div className="flex items-center justify-between gap-4 p-2.5 -mx-2.5 rounded-[10px] hover:bg-muted/30 transition-colors duration-300 ease-out">
+                <div>
+                  <Label htmlFor="allowGladiatorRegistration">Allow Gladiator Self-Registration</Label>
+                  <p className="text-xs text-muted-foreground">
+                    Disabled by default for Dedicated Credentials provisioning. Executives and Commanders provision student accounts directly.
+                  </p>
+                </div>
+                <Switch
+                  id="allowGladiatorRegistration"
+                  checked={settings.auth.allowGladiatorRegistration}
+                  onCheckedChange={c => setSettings({ ...settings, auth: { ...settings.auth, allowGladiatorRegistration: c } })}
+                />
               </div>
             </CardContent>
           </Card>
@@ -327,9 +367,23 @@ export default function ExecutiveSettingsPage() {
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="flex items-center justify-between p-2.5 -mx-2.5 rounded-[10px] hover:bg-muted/30 transition-colors duration-300 ease-out">
-                <div><Label>Enable AI</Label><p className="text-xs text-muted-foreground">Allow AI-powered question generation and analysis.</p></div>
-                <Switch checked={settings.ai.enabled} onCheckedChange={c => setSettings({ ...settings, ai: { ...settings.ai, enabled: c } })} />
+              <div className="flex items-center justify-between gap-4 p-2.5 -mx-2.5 rounded-[10px] hover:bg-muted/30 transition-colors duration-300 ease-out">
+                <div>
+                  <Label htmlFor="aiEnabled">Enable AI</Label>
+                  <p className="text-xs text-muted-foreground">Allow AI-powered question generation and analysis.</p>
+                </div>
+                <Switch id="aiEnabled" checked={settings.ai.enabled} onCheckedChange={c => setSettings({ ...settings, ai: { ...settings.ai, enabled: c } })} />
+              </div>
+              <div className="flex items-center justify-between gap-4 p-2.5 -mx-2.5 rounded-[10px] hover:bg-muted/30 transition-colors duration-300 ease-out">
+                <div>
+                  <Label htmlFor="spacedRepetitionEnabled">Nightly Spaced-Repetition Practice Bot</Label>
+                  <p className="text-xs text-muted-foreground">Automatically generate zero-AI-quota daily practice arenas from the question bank targeting recent gladiator weak areas.</p>
+                </div>
+                <Switch
+                  id="spacedRepetitionEnabled"
+                  checked={settings.ai.spacedRepetitionEnabled}
+                  onCheckedChange={c => setSettings({ ...settings, ai: { ...settings.ai, spacedRepetitionEnabled: c } })}
+                />
               </div>
               <div className="space-y-2">
                 <div className="flex items-center gap-2">

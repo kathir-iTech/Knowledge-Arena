@@ -6,6 +6,7 @@ import { COLLECTIONS } from '@/lib/constants';
 import { auditService } from '@/services/audit.service';
 import { getRecommendedModel, resolveModel } from '@/config/gemini-models';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
+import { clearAiPlatformConfigCache } from '@/ai/runtime';
 
 export const runtime = 'nodejs';
 
@@ -18,7 +19,7 @@ const defaultSettings = {
   workspaceName: 'Quorena',
   auth: {
     allowCommanderSelfRegistration: false,
-    allowGladiatorRegistration: true,
+    allowGladiatorRegistration: false,
   },
   battle: {
     questionTimerDefault: 30,
@@ -30,6 +31,7 @@ const defaultSettings = {
     enabled: true,
     defaultModel: getRecommendedModel().id,
     maxPdfSize: 10,
+    spacedRepetitionEnabled: true,
   },
   messaging: {
     enableAnnouncements: true,
@@ -73,6 +75,7 @@ const PlatformSettingsPatchSchema = z.object({
     enabled: z.boolean().optional(),
     defaultModel: z.string().min(1).max(120).optional(),
     maxPdfSize: z.number().int().min(1).max(50).optional(),
+    spacedRepetitionEnabled: z.boolean().optional(),
   }).optional(),
   messaging: z.object({
     enableAnnouncements: z.boolean().optional(),
@@ -102,6 +105,12 @@ export async function GET(req: NextRequest) {
     }
 
     const data = docSnap.data()!;
+    const resolvedSpacedRepetition =
+      typeof data.ai?.spacedRepetitionEnabled === 'boolean'
+        ? data.ai.spacedRepetitionEnabled
+        : typeof data.spacedRepetitionEnabled === 'boolean'
+          ? data.spacedRepetitionEnabled
+          : defaultSettings.ai.spacedRepetitionEnabled;
     const merged = {
       ...defaultSettings,
       ...data,
@@ -111,6 +120,7 @@ export async function GET(req: NextRequest) {
         ...defaultSettings.ai,
         ...(data.ai || {}),
         defaultModel: resolveModel(data.ai?.defaultModel),
+        spacedRepetitionEnabled: resolvedSpacedRepetition,
       },
       messaging: { ...defaultSettings.messaging, ...(data.messaging || {}) },
       exportPreferences: { ...defaultSettings.exportPreferences, ...(data.exportPreferences || {}) },
@@ -158,10 +168,17 @@ export async function PUT(req: NextRequest) {
       sanitized.ai.defaultModel = resolveModel(sanitized.ai.defaultModel);
     }
 
+    const writePayload: Record<string, unknown> = { ...sanitized };
+    if (typeof sanitized.ai?.spacedRepetitionEnabled === 'boolean') {
+      writePayload.spacedRepetitionEnabled = sanitized.ai.spacedRepetitionEnabled;
+    }
+
     await getAdminDb()
       .collection(COLLECTIONS.PLATFORM_SETTINGS)
       .doc(SETTINGS_DOC_ID)
-      .set(sanitized, { merge: true });
+      .set(writePayload, { merge: true });
+
+    clearAiPlatformConfigCache();
 
     await auditService.record({
       timestamp: Date.now(),
@@ -178,4 +195,8 @@ export async function PUT(req: NextRequest) {
     console.error('[Settings PUT] Error:', e?.name, e?.message);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
+}
+
+export async function PATCH(req: NextRequest) {
+  return PUT(req);
 }

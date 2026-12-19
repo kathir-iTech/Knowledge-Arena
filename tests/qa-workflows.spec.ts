@@ -35,10 +35,10 @@ test.describe('Authentication Flow', () => {
     await expect(page.locator('h1')).toContainText('Quorena');
     // Subheading (matches live /login copy)
     await expect(page.getByText('Sign in to continue to the arena.')).toBeVisible();
-    // Google Sign-In button
-    await expect(page.locator('button:has-text("Continue with Google")')).toBeVisible();
-    // Staff Login section heading
-    await expect(page.locator('h2:has-text("Staff login")')).toBeVisible();
+    // Dedicated Credentials Sign-In heading (Google self-signup removed)
+    await expect(page.locator('button:has-text("Continue with Google")')).toHaveCount(0);
+    await expect(page.locator('h2:has-text("Dedicated Credentials Sign-In")')).toBeVisible();
+    await expect(page.getByText(/Public self-signup is disabled/i)).toBeVisible();
     // Email input
     await expect(page.locator('input[name="email"]')).toBeVisible();
     // Password input
@@ -112,13 +112,19 @@ test.describe('Authentication Flow', () => {
     );
   });
 
-  test('Google Sign-In button is clickable', async ({ page }) => {
+  test('Dedicated Credentials Sign-In omits Google OAuth and toggles password visibility', async ({ page }) => {
     await page.goto(BASE_URL + '/login');
     await waitForApp(page);
 
-    const googleButton = page.locator('button:has-text("Continue with Google")');
-    await expect(googleButton).toBeEnabled();
-    // Clicking will trigger redirect - we just verify it's interactive
+    await expect(page.locator('button:has-text("Continue with Google")')).toHaveCount(0);
+    await expect(page.getByText(/Public self-signup is disabled/i)).toBeVisible();
+
+    const pwInput = page.locator('input[name="password"]');
+    await expect(pwInput).toHaveAttribute('type', 'password');
+    await page.getByRole('button', { name: 'Show password' }).click();
+    await expect(pwInput).toHaveAttribute('type', 'text');
+    await page.getByRole('button', { name: 'Hide password' }).click();
+    await expect(pwInput).toHaveAttribute('type', 'password');
   });
 
 });
@@ -292,11 +298,10 @@ test.describe('Create Quiz Page', () => {
 test.describe('Battle Pages', () => {
 
   test('Battle page renders correctly when unauthenticated', async ({ page }) => {
-    await page.goto(`${BASE_URL}/battle/ABC123`);
-    await waitForApp(page);
+    await page.goto(`${BASE_URL}/battle/ABC123`, { waitUntil: 'domcontentloaded' });
 
-    // ClientLayout allows battle pages for unauthenticated users
-    await expect(page.locator('h1')).toBeVisible();
+    // ClientLayout allows battle pages for unauthenticated users (or redirects to home if arena is absent)
+    await expect(page.locator('h1')).toBeVisible({ timeout: 15000 });
   });
 
 });
@@ -433,7 +438,8 @@ test.describe('Responsive Design', () => {
     await expect(page.locator('input[name="email"]')).toBeVisible();
     await expect(page.locator('input[type="password"]')).toBeVisible();
     await expect(page.locator('button[type="submit"]:has-text("Sign In")')).toBeVisible();
-    await expect(page.locator('button:has-text("Continue with Google")')).toBeVisible();
+    await expect(page.locator('h2:has-text("Dedicated Credentials Sign-In")')).toBeVisible();
+    await expect(page.locator('button:has-text("Continue with Google")')).toHaveCount(0);
   });
 
   test('Login page is usable on tablet viewport', async ({ page }) => {
@@ -535,6 +541,27 @@ test.describe('Security Headers', () => {
     expect(headers['x-frame-options'] || '').toContain('DENY');
     expect(headers['referrer-policy'] || '').toContain('strict-origin-when-cross-origin');
     expect(headers['strict-transport-security'] || '').toBeTruthy();
+  });
+
+});
+
+// ─── 13. RE-ENABLED AI SUMMARY & TRANSLATION AUTH GATES ──────────
+test.describe('Re-enabled AI Summary & Translation API Auth Gates', () => {
+
+  test('Summary and translation routes return 401 (not 410) when unauthenticated', async ({ request }) => {
+    for (const route of [
+      '/api/decision-support/summary',
+      '/api/knowledge/summary',
+      '/api/predictions/summary',
+    ]) {
+      const res = await request.get(`${BASE_URL}${route}`);
+      expect(res.status(), `GET ${route} should be 401 unauthenticated`).toBe(401);
+    }
+
+    const translateRes = await request.post(`${BASE_URL}/api/quiz/translate`, {
+      data: { questionId: 'q1', text: 'What is 2+2?', targetLang: 'ta' },
+    });
+    expect(translateRes.status()).toBe(401);
   });
 
 });

@@ -64,6 +64,9 @@ test.describe('Login page', () => {
     await page.goto(BASE_URL + '/login?demo=executive');
     await page.waitForLoadState('networkidle');
 
+    await expect(page.locator('button:has-text("Continue with Google")')).toHaveCount(0);
+    await expect(page.locator('h2:has-text("Dedicated Credentials Sign-In")')).toBeVisible();
+
     const email = page.locator('input[name="email"]');
     await expect(email).toHaveValue('exec@test.local', { timeout: 20000 });
     await expect(page.locator('input[type="password"]')).toHaveValue('Test123456!');

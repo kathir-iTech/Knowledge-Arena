@@ -118,6 +118,7 @@ const nextConfig: NextConfig = {
     return config;
   },
   poweredByHeader: false,
+  productionBrowserSourceMaps: false,
 };
 
 export default nextConfig;

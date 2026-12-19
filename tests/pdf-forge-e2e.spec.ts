@@ -52,7 +52,7 @@ test.describe('PDF Forge client extraction & Retry recovery', () => {
     });
 
     await signInCommander(page);
-    await page.goto(`${BASE_URL}/create-quiz?tab=forge`, { waitUntil: 'networkidle' });
+    await page.goto(`${BASE_URL}/create-quiz?tab=forge`, { waitUntil: 'domcontentloaded' });
 
     const fileInput = page.locator('input[type="file"]');
     await fileInput.waitFor({ state: 'attached', timeout: 20000 });

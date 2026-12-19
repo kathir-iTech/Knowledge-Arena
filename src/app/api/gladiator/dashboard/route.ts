@@ -2,9 +2,25 @@ import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
-import { QUIZ_LIVE, QUIZ_FINISHED, PS_FINISHED } from '@/lib/constants';
+import {
+  COLLECTIONS,
+  QUIZ_WAITING,
+  QUIZ_LIVE,
+  QUIZ_FINISHED,
+  PS_FINISHED,
+} from '@/lib/constants';
 
 export const runtime = 'nodejs';
+
+interface PracticeArenaSummary {
+  quizId: string;
+  title: string;
+  category: string;
+  difficulty: string;
+  questionCount: number;
+  practiceDate: string;
+  createdAt: number;
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -15,10 +31,38 @@ export async function GET(req: NextRequest) {
     const _rl = await enforceRateLimit(`gladiator:dashboard:${auth.uid}`, Limits.READ_PER_USER);
     if (_rl) return _rl;
 
-    const participantsSnap = await getAdminDb().collectionGroup('participants')
-      .where('user_id', '==', auth.uid)
-      .select('user_id', 'score', 'status')
-      .get();
+    const db = getAdminDb();
+    const [participantsSnap, practiceSnap] = await Promise.all([
+      db.collectionGroup(COLLECTIONS.PARTICIPANTS)
+        .where('user_id', '==', auth.uid)
+        .select('user_id', 'score', 'status')
+        .get(),
+      db.collection(COLLECTIONS.QUIZZES)
+        .where('target_uid', '==', auth.uid)
+        .limit(100)
+        .get()
+        .catch(() => null),
+    ]);
+
+    const practiceArenas: PracticeArenaSummary[] = (practiceSnap?.docs ?? [])
+      .filter((d) => {
+        const data = d.data();
+        return data.source === 'spaced_repetition' && data.status === QUIZ_WAITING;
+      })
+      .map((d) => {
+        const data = d.data();
+        return {
+          quizId: d.id,
+          title: typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'Practice Arena',
+          category: typeof data.category === 'string' && data.category.trim() ? data.category.trim() : 'General',
+          difficulty: typeof data.difficulty === 'string' && data.difficulty.trim() ? data.difficulty.trim() : 'medium',
+          questionCount: Number(data.question_count || 0),
+          practiceDate: typeof data.practice_date === 'string' ? data.practice_date : '',
+          createdAt: Number(data.created_at || 0),
+        };
+      })
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 3);
 
     const totalBattles = participantsSnap.docs.length;
     if (totalBattles === 0) {
@@ -26,6 +70,7 @@ export async function GET(req: NextRequest) {
         stats: { totalBattles: 0, finishedCount: 0, wins: 0, averageScore: 0, accuracy: 0 },
         recentBattles: [],
         activeBattle: null,
+        practiceArenas,
       }, { headers: { 'Cache-Control': 'private, max-age=10, stale-while-revalidate=60' } });
     }
 
@@ -35,7 +80,7 @@ export async function GET(req: NextRequest) {
     const quizMap = new Map<string, Record<string, unknown>>();
     for (let i = 0; i < quizIds.length; i += 30) {
       const chunk = quizIds.slice(i, i + 30);
-      const snap = await getAdminDb().getAll(...chunk.map(id => getAdminDb().collection('quizzes').doc(id)));
+      const snap = await db.getAll(...chunk.map(id => db.collection(COLLECTIONS.QUIZZES).doc(id)));
       for (const d of snap) {
         if (d.exists) quizMap.set(d.id, d.data()!);
       }
@@ -83,6 +128,7 @@ export async function GET(req: NextRequest) {
       },
       recentBattles: recentBattles.slice(0, 10),
       activeBattle: activeBattleId ? { id: activeBattleId, title: activeBattleTitle } : null,
+      practiceArenas,
     }, { headers: { 'Cache-Control': 'private, max-age=10, stale-while-revalidate=60' } });
   } catch (err) {
     const e = err as { message?: string; name?: string };

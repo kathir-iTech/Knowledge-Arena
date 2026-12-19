@@ -3,6 +3,7 @@ import { runCopilotGeneration } from '@/ai/internal/ai-handlers';
 import { getAiPlatformConfig } from '@/ai/runtime';
 import { hasKeys } from '@/ai/key-resolver';
 import { mapAiRouteError } from '@/lib/ai-route-utils';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
 
@@ -41,6 +42,9 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const originErr = assertTrustedOrigin(req);
+    if (originErr) return originErr;
+
     const body = await req.json().catch(() => null);
     if (!body || typeof body.userMessage !== 'string' || !body.userMessage.trim()) {
       return NextResponse.json({ error: 'userMessage is required' }, { status: 400 });

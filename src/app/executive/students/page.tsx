@@ -4,7 +4,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
-import { Search, Users, User, Ban, Check, Swords, Star, Clock, Trash2, ChevronRight } from 'lucide-react';
+import { Search, Users, User, UserPlus, Ban, Check, Swords, Star, Clock, Trash2, ChevronRight } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/hooks/useAuth';
 import { useFirebase } from '@/firebase';
@@ -30,6 +30,7 @@ import {
   AlertDialogCancel,
 } from '@/components/ui/alert-dialog';
 import { BulkSelection, BulkSelectionCheckbox } from '@/components/ui/bulk-selection';
+import { ProvisionAccountDialog } from '@/components/auth/ProvisionAccountDialog';
 
 interface Gladiator {
   uid: string;
@@ -58,6 +59,7 @@ export default function StudentManagementPage() {
   const [processingToggle, setProcessingToggle] = useState(false);
   const [processingDelete, setProcessingDelete] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [showProvisionDialog, setShowProvisionDialog] = useState(false);
 
   const getToken = useCallback(async (): Promise<string> => {
     if (auth?.currentUser) {
@@ -174,8 +176,10 @@ export default function StudentManagementPage() {
   };
 
   const filtered = gladiators.filter(g => {
-    const matchesSearch = g.email.toLowerCase().includes(search.toLowerCase()) ||
-      g.displayName.toLowerCase().includes(search.toLowerCase());
+    const emailStr = (g.email ?? '').toLowerCase();
+    const nameStr = (g.displayName ?? '').toLowerCase();
+    const q = search.toLowerCase();
+    const matchesSearch = emailStr.includes(q) || nameStr.includes(q);
     const matchesStatus = statusFilter === 'all' ||
       (statusFilter === 'active' && !g.disabled) ||
       (statusFilter === 'disabled' && g.disabled);
@@ -211,9 +215,15 @@ export default function StudentManagementPage() {
 
   return (
     <div className="page-container animate-in">
-      <div className="space-y-1.5 mb-6">
-        <h1 className="text-page-title font-headline tracking-tight">Gladiators</h1>
-        <p className="text-base text-muted-foreground">Manage gladiator accounts and view activity stats.</p>
+      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 mb-6">
+        <div className="space-y-1.5">
+          <h1 className="text-page-title font-headline tracking-tight">Gladiators</h1>
+          <p className="text-base text-muted-foreground">Manage gladiator accounts and view activity stats.</p>
+        </div>
+        <Button onClick={() => setShowProvisionDialog(true)} className="w-full sm:w-auto">
+          <UserPlus className="w-4 h-4 mr-2" />
+          Add Gladiators
+        </Button>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
@@ -287,6 +297,12 @@ export default function StudentManagementPage() {
             <p className="text-base text-muted-foreground">
               {search ? 'No gladiators match your search.' : 'No gladiators registered yet.'}
             </p>
+            {!search && statusFilter === 'all' && (
+              <Button className="mt-4" onClick={() => setShowProvisionDialog(true)}>
+                <UserPlus className="w-4 h-4 mr-2" />
+                Add Gladiators
+              </Button>
+            )}
           </CardContent>
         </Card>
       ) : (
@@ -298,7 +314,7 @@ export default function StudentManagementPage() {
                   <BulkSelectionCheckbox id={g.uid} selectedIds={selectedIds} onSelectionChange={setSelectedIds} />
                   <Avatar className="h-10 w-10 shrink-0">
                     <AvatarFallback className="bg-primary/10 text-sm font-medium">
-                      {g.displayName.charAt(0).toUpperCase()}
+                      {(g.displayName || g.email || '?').charAt(0).toUpperCase()}
                     </AvatarFallback>
                   </Avatar>
                   <div className="min-w-0">
@@ -307,7 +323,7 @@ export default function StudentManagementPage() {
                       className="font-medium truncate group-hover:text-primary transition-colors duration-300 hover:text-primary hover:underline underline-offset-2 text-left rounded-[6px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                       title="View full profile"
                     >
-                      {g.displayName}
+                      {g.displayName || g.email || g.uid}
                     </button>
                     <p className="text-sm text-muted-foreground truncate">{g.email}</p>
                   </div>
@@ -370,6 +386,14 @@ export default function StudentManagementPage() {
           ))}
         </div>
       )}
+
+      <ProvisionAccountDialog
+        open={showProvisionDialog}
+        onOpenChange={setShowProvisionDialog}
+        defaultRole="gladiator"
+        allowRoleSwitch={false}
+        onProvisioned={fetchGladiators}
+      />
 
       <Dialog open={!!selectedGladiator} onOpenChange={(open) => { if (!open) setSelectedGladiator(null); }}>
         <DialogContent className="sm:max-w-md">

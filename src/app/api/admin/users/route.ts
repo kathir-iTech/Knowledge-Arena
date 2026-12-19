@@ -1,6 +1,11 @@
+import { randomInt } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import type { WriteResult } from 'firebase-admin/firestore';
-import { verifyFirebaseTokenWithRole, markUidRevokedInCache } from '@/lib/verify-auth';
+import {
+  verifyFirebaseTokenWithAnyRole,
+  verifyFirebaseTokenWithRole,
+  markUidRevokedInCache,
+} from '@/lib/verify-auth';
 import { getAdminAuth, getAdminDb } from '@/lib/firebase-admin';
 import { rateLimiter, getClientIp, buildRateLimitHeaders, Limits, enforceRateLimit } from '@/lib/rate-limiter';
 import { auditService } from '@/services/audit.service';
@@ -10,12 +15,183 @@ import { revokeUserTokens } from '@/lib/session-cookie';
 
 export const runtime = 'nodejs';
 
+type ProvisionableRole = 'commander' | 'gladiator';
+
+const MAX_BULK_PROVISION = 100;
+const DOMAIN_REGEX = /^[a-z0-9.-]+\.[a-z]{2,}$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const TEMP_LOWER = 'abcdefghjkmnpqrstuvwxyz';
+const TEMP_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+const TEMP_DIGIT = '23456789';
+const TEMP_SPECIAL = '!@#$%&*';
+const TEMP_ALL = TEMP_LOWER + TEMP_UPPER + TEMP_DIGIT + TEMP_SPECIAL;
+
+function generateStrongTempPassword(length = 12): string {
+  const chars = [
+    TEMP_LOWER[randomInt(TEMP_LOWER.length)],
+    TEMP_UPPER[randomInt(TEMP_UPPER.length)],
+    TEMP_DIGIT[randomInt(TEMP_DIGIT.length)],
+    TEMP_SPECIAL[randomInt(TEMP_SPECIAL.length)],
+  ];
+  for (let i = chars.length; i < length; i++) {
+    chars.push(TEMP_ALL[randomInt(TEMP_ALL.length)]);
+  }
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  return chars.join('');
+}
+
+function normalizeInstitutionDomain(raw: unknown): { valid: boolean; value: string | null; error?: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { valid: true, value: null };
+  }
+  if (typeof raw !== 'string') {
+    return {
+      valid: false,
+      value: null,
+      error: 'Invalid institution_domain. Use a domain like psgitech.ac.in or leave blank for open.',
+    };
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) {
+    return { valid: true, value: null };
+  }
+  if (!DOMAIN_REGEX.test(trimmed)) {
+    return {
+      valid: false,
+      value: null,
+      error: 'Invalid institution_domain. Use a domain like psgitech.ac.in or leave blank for open.',
+    };
+  }
+  return { valid: true, value: trimmed };
+}
+
+function mapFirebaseCreateError(err: unknown): { status: number; message: string } {
+  const e = err as { message?: string; code?: string };
+  const code = e?.code || '';
+  const message = e?.message || '';
+  if (code === 'auth/email-already-exists' || message.includes('EMAIL_EXISTS')) {
+    return { status: 409, message: 'A user with this email already exists' };
+  }
+  if (code === 'auth/invalid-password' || message.includes('WEAK_PASSWORD') || message.includes('password')) {
+    return { status: 400, message: 'Password does not meet security requirements.' };
+  }
+  if (code === 'auth/invalid-email' || message.includes('INVALID_EMAIL') || message.includes('invalid email')) {
+    return { status: 400, message: 'Invalid email format. Use a valid email address.' };
+  }
+  return { status: 500, message: 'Internal server error' };
+}
+
 async function authenticateExecutive(req: NextRequest) {
   try {
     return await verifyFirebaseTokenWithRole(req, 'executive');
   } catch {
     return null;
   }
+}
+
+async function authenticateProvisioner(req: NextRequest) {
+  try {
+    return await verifyFirebaseTokenWithAnyRole(req, ['executive', 'commander']);
+  } catch {
+    return null;
+  }
+}
+
+interface ProvisionedUserResult {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: ProvisionableRole;
+  institution_domain: string | null;
+  mustChangePassword: boolean;
+  password?: string;
+}
+
+interface ProvisionUserInput {
+  actorUid: string;
+  actorRole: 'executive' | 'commander';
+  targetRole: ProvisionableRole;
+  email: string;
+  displayName: string;
+  password: string;
+  passwordGenerated: boolean;
+  mustChangePassword: boolean;
+  institutionDomain: string | null;
+  recordSideEffects: boolean;
+}
+
+async function provisionUserAccount(input: ProvisionUserInput): Promise<ProvisionedUserResult> {
+  const authApi = getAdminAuth();
+  const db = getAdminDb();
+
+  const userRecord = await authApi.createUser({
+    email: input.email,
+    password: input.password,
+    displayName: input.displayName,
+  });
+
+  try {
+    await authApi.setCustomUserClaims(userRecord.uid, { role: input.targetRole });
+    await db.collection('users').doc(userRecord.uid).set({
+      email: input.email,
+      name: input.displayName,
+      displayName: input.displayName,
+      avatar: input.targetRole === 'commander' ? '🎖️' : '⚔️',
+      role: input.targetRole,
+      institution_domain: input.institutionDomain,
+      mustChangePassword: input.mustChangePassword,
+      createdAt: Date.now(),
+      createdBy: input.actorUid,
+      disabled: false,
+    });
+
+    if (input.recordSideEffects) {
+      await auditService.record({
+        timestamp: Date.now(),
+        actor: input.actorUid,
+        actorRole: input.actorRole,
+        action: input.targetRole === 'commander' ? 'commander_created' : 'gladiator_created',
+        target: userRecord.uid,
+        metadata: {
+          email: input.email,
+          displayName: input.displayName,
+          role: input.targetRole,
+          institution_domain: input.institutionDomain,
+        },
+      });
+      if (input.targetRole === 'commander') {
+        await notificationService.create({
+          type: 'commander_request',
+          title: 'Commander Created',
+          description: `${input.displayName} has been added as a commander.`,
+          createdAt: Date.now(),
+          userId: input.actorUid,
+          link: '/executive/commanders',
+          metadata: { commanderId: userRecord.uid },
+        });
+      }
+    }
+  } catch (err) {
+    console.error('[AdminUsers][POST] Firestore/claims setup failed, cleaning up Auth user', err);
+    await authApi.deleteUser(userRecord.uid).catch(() => {});
+    throw err;
+  }
+
+  return {
+    uid: userRecord.uid,
+    email: userRecord.email || input.email,
+    displayName: userRecord.displayName || input.displayName,
+    role: input.targetRole,
+    institution_domain: input.institutionDomain,
+    mustChangePassword: input.mustChangePassword,
+    ...(input.passwordGenerated ? { password: input.password } : {}),
+  };
 }
 
 export async function POST(req: NextRequest) {
@@ -26,97 +202,261 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: Limits.ADMIN_WRITE_PER_IP.message }, { status: 429, headers: buildRateLimitHeaders(rl) });
     }
 
-    const auth = await authenticateExecutive(req);
+    const auth = await authenticateProvisioner(req);
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const { email, password, displayName, institution_domain, institutionDomain } = await req.json();
-    // institution_domain: per-Commander allowed gladiator email domain (e.g. psgitech.ac.in).
-    // Blank/null = open (no restriction) — fail-open is safer than failing closed. Default new commanders to psgitech.ac.in.
-    let rawInstDomain = (institution_domain ?? institutionDomain ?? 'psgitech.ac.in') as string | null;
-    if (typeof rawInstDomain === 'string') rawInstDomain = rawInstDomain.trim().toLowerCase();
-    else rawInstDomain = null;
-    // Normalize blank to null (open) but keep explicit empty as open; validate if non-empty.
-    if (rawInstDomain === '') rawInstDomain = null;
-    if (rawInstDomain && !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(rawInstDomain)) {
-      return NextResponse.json({ error: 'Invalid institution_domain. Use a domain like psgitech.ac.in or leave blank for open.' }, { status: 400 });
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== 'object') {
+      return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
     }
-    const institutionDomainToStore = rawInstDomain || null; // null = open
 
-    if (!email || !password) {
+    const rawBody = body as Record<string, unknown>;
+    const actorRole = auth.role as 'executive' | 'commander';
+    const isCommanderActor = actorRole === 'commander';
+
+    // Default role remains 'commander' for backwards compatibility with existing callers.
+    const rawRole = rawBody.role === undefined ? 'commander' : rawBody.role;
+    if (isCommanderActor && rawRole !== 'gladiator') {
+      return NextResponse.json({ error: 'Commanders can only provision gladiator accounts.' }, { status: 403 });
+    }
+    if (rawRole !== 'commander' && rawRole !== 'gladiator') {
+      return NextResponse.json({ error: 'Invalid role. Must be commander or gladiator.' }, { status: 400 });
+    }
+    const targetRole: ProvisionableRole = rawRole;
+
+    // Resolve authoritative institution_domain:
+    // - Commanders are strictly locked to their own profile's institution_domain.
+    // - Executives default commanders to 'psgitech.ac.in' (legacy compat) and gladiators to null unless specified.
+    let institutionDomainToStore: string | null = null;
+    if (isCommanderActor) {
+      const cmdSnap = await getAdminDb().collection('users').doc(auth.uid).get();
+      if (!cmdSnap.exists) {
+        return NextResponse.json({ error: 'Commander profile not found.' }, { status: 403 });
+      }
+      const parsedCmdDomain = normalizeInstitutionDomain(cmdSnap.data()?.institution_domain);
+      institutionDomainToStore = parsedCmdDomain.valid ? parsedCmdDomain.value : null;
+    } else {
+      const hasExplicitDomain =
+        rawBody.institution_domain !== undefined || rawBody.institutionDomain !== undefined;
+      const candidateDomain = hasExplicitDomain
+        ? (rawBody.institution_domain ?? rawBody.institutionDomain)
+        : (targetRole === 'commander' ? 'psgitech.ac.in' : null);
+      const parsedDomain = normalizeInstitutionDomain(candidateDomain);
+      if (!parsedDomain.valid) {
+        return NextResponse.json({ error: parsedDomain.error }, { status: 400 });
+      }
+      institutionDomainToStore = parsedDomain.value;
+    }
+
+    const explicitMustChange = typeof rawBody.mustChangePassword === 'boolean' ? rawBody.mustChangePassword : undefined;
+
+    // ── Bulk Gladiator Provisioning ──────────────────────────────────────────
+    if (rawBody.users !== undefined) {
+      if (targetRole !== 'gladiator') {
+        return NextResponse.json({ error: 'Bulk provisioning is only supported for gladiator accounts.' }, { status: 400 });
+      }
+      if (!Array.isArray(rawBody.users) || rawBody.users.length === 0) {
+        return NextResponse.json({ error: 'At least one user is required for bulk provisioning.' }, { status: 400 });
+      }
+      if (rawBody.users.length > MAX_BULK_PROVISION) {
+        return NextResponse.json(
+          { error: `Bulk provisioning supports up to ${MAX_BULK_PROVISION} users per request.` },
+          { status: 400 }
+        );
+      }
+
+      const created: ProvisionedUserResult[] = [];
+      const failed: Array<{ email: string; displayName?: string; error: string; status?: number }> = [];
+      const seenEmails = new Set<string>();
+
+      for (const item of rawBody.users) {
+        if (!item || typeof item !== 'object') {
+          failed.push({ email: '', error: 'Invalid user entry', status: 400 });
+          continue;
+        }
+        const entry = item as Record<string, unknown>;
+        const email = typeof entry.email === 'string' ? entry.email.trim().toLowerCase() : '';
+        const rawName = typeof entry.displayName === 'string' ? entry.displayName.trim() : '';
+        const displayName = rawName || (email.includes('@') ? email.split('@')[0] : 'Gladiator');
+
+        if (!email || !EMAIL_REGEX.test(email)) {
+          failed.push({ email, displayName, error: 'Invalid email format.', status: 400 });
+          continue;
+        }
+        if (seenEmails.has(email)) {
+          failed.push({ email, displayName, error: 'Duplicate email in batch.', status: 400 });
+          continue;
+        }
+        seenEmails.add(email);
+
+        if (isCommanderActor && institutionDomainToStore) {
+          const emailDomain = email.split('@')[1] || '';
+          if (emailDomain !== institutionDomainToStore) {
+            failed.push({
+              email,
+              displayName,
+              error: `Commanders for @${institutionDomainToStore} can only provision @${institutionDomainToStore} gladiator accounts.`,
+              status: 403,
+            });
+            continue;
+          }
+        }
+
+        const hasProvidedPassword = entry.password !== undefined;
+        let effectivePassword: string;
+        let passwordGenerated = false;
+        if (hasProvidedPassword) {
+          if (typeof entry.password !== 'string') {
+            failed.push({ email, displayName, error: 'Password must be a string.', status: 400 });
+            continue;
+          }
+          const check = validatePasswordStrength(entry.password);
+          if (!check.valid) {
+            failed.push({ email, displayName, error: check.errors.join(' '), status: 400 });
+            continue;
+          }
+          effectivePassword = entry.password;
+        } else {
+          effectivePassword = generateStrongTempPassword();
+          passwordGenerated = true;
+        }
+
+        const mustChangePassword = explicitMustChange ?? passwordGenerated;
+        try {
+          const provisioned = await provisionUserAccount({
+            actorUid: auth.uid,
+            actorRole,
+            targetRole: 'gladiator',
+            email,
+            displayName,
+            password: effectivePassword,
+            passwordGenerated,
+            mustChangePassword,
+            institutionDomain: institutionDomainToStore,
+            recordSideEffects: false,
+          });
+          created.push(provisioned);
+        } catch (err) {
+          const mapped = mapFirebaseCreateError(err);
+          failed.push({ email, displayName, error: mapped.message, status: mapped.status });
+        }
+      }
+
+      if (created.length > 0) {
+        await auditService.record({
+          timestamp: Date.now(),
+          actor: auth.uid,
+          actorRole,
+          action: 'gladiators_bulk_created',
+          target: 'bulk',
+          metadata: {
+            createdCount: created.length,
+            failedCount: failed.length,
+            institution_domain: institutionDomainToStore,
+          },
+        });
+      }
+
+      const strippedFailed = failed.map(({ email, displayName, error }) => ({
+        email,
+        ...(displayName ? { displayName } : {}),
+        error,
+      }));
+
+      if (created.length === 0 && failed.length > 0) {
+        const firstStatus = failed[0]?.status ?? 400;
+        const status = failed.some(f => f.status === 403)
+          ? 403
+          : failed.every(f => f.status === 409)
+            ? 409
+            : firstStatus;
+        return NextResponse.json(
+          {
+            error: failed[0].error,
+            created: [],
+            failed: strippedFailed,
+            summary: { requested: rawBody.users.length, created: 0, failed: strippedFailed.length },
+          },
+          { status }
+        );
+      }
+
+      return NextResponse.json({
+        created,
+        failed: strippedFailed,
+        summary: {
+          requested: rawBody.users.length,
+          created: created.length,
+          failed: strippedFailed.length,
+        },
+      });
+    }
+
+    // ── Single User Provisioning ─────────────────────────────────────────────
+    const email = typeof rawBody.email === 'string' ? rawBody.email.trim().toLowerCase() : '';
+    const rawDisplayName = typeof rawBody.displayName === 'string' ? rawBody.displayName.trim() : '';
+    const hasPasswordField = rawBody.password !== undefined;
+
+    if (!email || (targetRole === 'commander' && !rawBody.password)) {
       return NextResponse.json({ error: 'Email and password are required' }, { status: 400 });
     }
-
-    if (!email.includes('@') || !email.includes('.')) {
-      return NextResponse.json({ error: 'Invalid email format. Use a valid email address or a username (will be converted to email format).' }, { status: 400 });
+    if (!EMAIL_REGEX.test(email)) {
+      return NextResponse.json(
+        { error: 'Invalid email format. Use a valid email address or a username (will be converted to email format).' },
+        { status: 400 }
+      );
     }
 
-    const passwordCheck = validatePasswordStrength(password);
-    if (!passwordCheck.valid) {
-      return NextResponse.json({ error: passwordCheck.errors.join(' ') }, { status: 400 });
+    if (isCommanderActor && institutionDomainToStore) {
+      const emailDomain = email.split('@')[1] || '';
+      if (emailDomain !== institutionDomainToStore) {
+        return NextResponse.json(
+          { error: `Commanders for @${institutionDomainToStore} can only provision @${institutionDomainToStore} gladiator accounts.` },
+          { status: 403 }
+        );
+      }
     }
 
-    const userRecord = await getAdminAuth().createUser({
+    let effectivePassword: string;
+    let passwordGenerated = false;
+    if (targetRole === 'gladiator' && !hasPasswordField) {
+      effectivePassword = generateStrongTempPassword();
+      passwordGenerated = true;
+    } else {
+      if (typeof rawBody.password !== 'string') {
+        return NextResponse.json({ error: 'Password must be a string.' }, { status: 400 });
+      }
+      const passwordCheck = validatePasswordStrength(rawBody.password);
+      if (!passwordCheck.valid) {
+        return NextResponse.json({ error: passwordCheck.errors.join(' ') }, { status: 400 });
+      }
+      effectivePassword = rawBody.password;
+    }
+
+    const displayName = rawDisplayName || email.split('@')[0];
+    const mustChangePassword = explicitMustChange ?? passwordGenerated;
+
+    const provisioned = await provisionUserAccount({
+      actorUid: auth.uid,
+      actorRole,
+      targetRole,
       email,
-      password,
-      displayName: displayName || email.split('@')[0],
+      displayName,
+      password: effectivePassword,
+      passwordGenerated,
+      mustChangePassword,
+      institutionDomain: institutionDomainToStore,
+      recordSideEffects: true,
     });
-    await getAdminAuth().setCustomUserClaims(userRecord.uid, { role: 'commander' });
 
-    try {
-      await getAdminDb().collection('users').doc(userRecord.uid).set({
-        email,
-        displayName: displayName || email.split('@')[0],
-        role: 'commander',
-        institution_domain: institutionDomainToStore, // per-Commander domain (Part 5A)
-        createdAt: Date.now(),
-        createdBy: auth.uid,
-        disabled: false,
-      });
-
-      await auditService.record({
-        timestamp: Date.now(),
-        actor: auth.uid,
-        actorRole: 'executive',
-        action: 'commander_created',
-        target: userRecord.uid,
-        metadata: { email, displayName: displayName || email.split('@')[0] },
-      });
-      await notificationService.create({
-        type: 'commander_request',
-        title: 'Commander Created',
-        description: `${displayName || email.split('@')[0]} has been added as a commander.`,
-        createdAt: Date.now(),
-        userId: auth.uid,
-        link: '/executive/commanders',
-        metadata: { commanderId: userRecord.uid },
-      });
-    } catch (firestoreErr) {
-      console.error('[AdminUsers][POST] Firestore write failed, cleaning up Auth user', firestoreErr);
-      await getAdminAuth().deleteUser(userRecord.uid).catch(() => {});
-      return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
-    }
-
-    return NextResponse.json({
-      uid: userRecord.uid,
-      email: userRecord.email,
-      displayName: userRecord.displayName,
-    });
+    return NextResponse.json(provisioned);
   } catch (err) {
     const e = err as { message?: string; name?: string; code?: string };
-    const message = e?.message || 'Failed to create user';
     console.error('[AdminUsers][POST] Error:', e?.name, e?.code);
-    if (message.includes('EMAIL_EXISTS')) {
-      return NextResponse.json({ error: 'A user with this email already exists' }, { status: 409 });
-    }
-    if (message.includes('WEAK_PASSWORD') || message.includes('password')) {
-      return NextResponse.json({ error: 'Password is too weak. Use at least 6 characters.' }, { status: 400 });
-    }
-    if (message.includes('INVALID_EMAIL') || message.includes('invalid email')) {
-      return NextResponse.json({ error: 'Invalid email format. Use a valid email address.' }, { status: 400 });
-    }
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+    const mapped = mapFirebaseCreateError(err);
+    return NextResponse.json({ error: mapped.message }, { status: mapped.status });
   }
 }
 
@@ -146,9 +486,9 @@ export async function GET(req: NextRequest) {
         .collection('users')
         .where('role', '==', role)
         .get();
-      } catch (queryErr) {
-        const e = queryErr as { name?: string; code?: string };
-        console.error('[AdminUsers][GET] Firestore query failed:', e?.name, e?.code);
+    } catch (queryErr) {
+      const e = queryErr as { name?: string; code?: string };
+      console.error('[AdminUsers][GET] Firestore query failed:', e?.name, e?.code);
       return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
     }
 
@@ -157,10 +497,9 @@ export async function GET(req: NextRequest) {
       email: string | null;
       displayName: string | null;
       role: string;
-      institution_domain: string | null; // Part 5A
+      institution_domain: string | null;
       disabled: boolean;
       createdAt: number | null;
-      // Enrichment added below for commander / gladiator views.
       arenaCount?: number;
       lastActive?: number | null;
       totalBattles?: number;
@@ -169,17 +508,17 @@ export async function GET(req: NextRequest) {
     const users: AdminUserRow[] = snapshot.docs
       .filter(doc => !doc.data().deleted)
       .map(doc => {
-      const data = doc.data();
-      return {
-        uid: doc.id,
-        email: data.email || null,
-        displayName: data.displayName || data.name || null,
-        role: data.role || role,
-        institution_domain: data.institution_domain ?? null, // Part 5A
-        disabled: typeof data.disabled === 'boolean' ? data.disabled : false,
-        createdAt: data.createdAt || null,
-      };
-    });
+        const data = doc.data();
+        return {
+          uid: doc.id,
+          email: data.email || null,
+          displayName: data.displayName || data.name || null,
+          role: data.role || role,
+          institution_domain: data.institution_domain ?? null,
+          disabled: typeof data.disabled === 'boolean' ? data.disabled : false,
+          createdAt: data.createdAt || null,
+        };
+      });
 
     users.sort((a, b) => {
       if (!a.createdAt || !b.createdAt) return a.createdAt ? -1 : b.createdAt ? 1 : 0;
@@ -221,9 +560,9 @@ export async function GET(req: NextRequest) {
           u.arenaCount = arenaCounts[u.uid] || 0;
           u.lastActive = lastActiveMap[u.uid] || null;
         }
-        } catch (enrichErr) {
-          const e = enrichErr as { name?: string; code?: string };
-          console.error('[AdminUsers][GET] Commander enrichment failed:', e?.name, e?.code);
+      } catch (enrichErr) {
+        const e = enrichErr as { name?: string; code?: string };
+        console.error('[AdminUsers][GET] Commander enrichment failed:', e?.name, e?.code);
       }
     }
 
@@ -261,16 +600,16 @@ export async function GET(req: NextRequest) {
           u.avgScore = totalCount > 0 ? Math.round(totalScore / totalCount) : 0;
           u.lastActive = null;
         }
-        } catch (enrichErr) {
-          const e = enrichErr as { name?: string; code?: string };
-          console.error('[AdminUsers][GET] Gladiator enrichment failed:', e?.name, e?.code);
+      } catch (enrichErr) {
+        const e = enrichErr as { name?: string; code?: string };
+        console.error('[AdminUsers][GET] Gladiator enrichment failed:', e?.name, e?.code);
       }
     }
 
     return NextResponse.json({ users: enriched });
-    } catch (err) {
-      const e = err as { message?: string; name?: string };
-      console.error('[AdminUsers][GET] Unhandled error:', e?.name, e?.message);
+  } catch (err) {
+    const e = err as { message?: string; name?: string };
+    console.error('[AdminUsers][GET] Unhandled error:', e?.name, e?.message);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -337,14 +676,14 @@ export async function PATCH(req: NextRequest) {
         if (!passwordCheck.valid) {
           return NextResponse.json({ error: passwordCheck.errors.join(' ') }, { status: 400 });
         }
-await getAdminAuth().updateUser(uid, { password });
-      await getAdminDb().collection('users').doc(uid).set(
-        { mustChangePassword: true },
-        { merge: true }
-      );
-      await revokeUserTokens(uid);
-      markUidRevokedInCache(uid);
-      await auditService.record({
+        await getAdminAuth().updateUser(uid, { password });
+        await getAdminDb().collection('users').doc(uid).set(
+          { mustChangePassword: true },
+          { merge: true }
+        );
+        await revokeUserTokens(uid);
+        markUidRevokedInCache(uid);
+        await auditService.record({
           timestamp: Date.now(),
           actor: auth.uid,
           actorRole: 'executive',
@@ -371,7 +710,7 @@ await getAdminAuth().updateUser(uid, { password });
         return NextResponse.json({ error: 'Display name must be at least 2 characters' }, { status: 400 });
       }
       await getAdminAuth().updateUser(uid, { displayName: trimmed });
-      await getAdminDb().collection('users').doc(uid).set({ displayName: trimmed }, { merge: true });
+      await getAdminDb().collection('users').doc(uid).set({ displayName: trimmed, name: trimmed }, { merge: true });
       await auditService.record({
         timestamp: Date.now(),
         actor: auth.uid,
@@ -413,35 +752,26 @@ await getAdminAuth().updateUser(uid, { password });
     }
 
     if (typeof institution_domain !== 'undefined' || typeof institutionDomain !== 'undefined') {
-      const raw = (institution_domain ?? institutionDomain) as string | null;
-      let normalized: string | null = null;
-      if (raw === null || raw === '') normalized = null; // open
-      else if (typeof raw === 'string') {
-        const t = raw.trim().toLowerCase();
-        if (t === '') normalized = null;
-        else {
-          if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(t)) {
-            return NextResponse.json({ error: 'Invalid institution_domain. Use like psgitech.ac.in or blank for open.' }, { status: 400 });
-          }
-          normalized = t;
-        }
+      const parsed = normalizeInstitutionDomain(institution_domain ?? institutionDomain);
+      if (!parsed.valid) {
+        return NextResponse.json({ error: parsed.error }, { status: 400 });
       }
-      await getAdminDb().collection('users').doc(uid).set({ institution_domain: normalized }, { merge: true });
+      await getAdminDb().collection('users').doc(uid).set({ institution_domain: parsed.value }, { merge: true });
       await auditService.record({
         timestamp: Date.now(),
         actor: auth.uid,
         actorRole: 'executive',
         action: 'commander_domain_updated',
         target: uid,
-        metadata: { institution_domain: normalized },
+        metadata: { institution_domain: parsed.value },
       });
-      return NextResponse.json({ success: true, uid, institution_domain: normalized });
+      return NextResponse.json({ success: true, uid, institution_domain: parsed.value });
     }
 
     return NextResponse.json({ error: 'No valid operation specified' }, { status: 400 });
-    } catch (err) {
-      const e = err as { name?: string; code?: string };
-      console.error('[AdminUsers][PATCH] Error:', e?.name, e?.code);
+  } catch (err) {
+    const e = err as { name?: string; code?: string };
+    console.error('[AdminUsers][PATCH] Error:', e?.name, e?.code);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }
@@ -488,10 +818,8 @@ export async function DELETE(req: NextRequest) {
     const targetData = targetDoc.data();
     const displayName = targetData?.displayName || targetData?.email || 'Unknown';
 
-    // Delete Firebase Auth user
     await getAdminAuth().deleteUser(uid).catch(() => {});
 
-    // For commanders: rename profile to preserve historical data
     if (targetRole === 'commander') {
       await getAdminDb().collection('users').doc(uid).set({
         displayName: 'Deleted Commander',
@@ -521,7 +849,6 @@ export async function DELETE(req: NextRequest) {
         metadata: { commanderId: uid, displayName },
       });
     } else {
-      // For gladiators: hard delete profile
       await getAdminDb().collection('users').doc(uid).delete().catch(() => {});
       await auditService.record({
         timestamp: Date.now(),
@@ -533,10 +860,8 @@ export async function DELETE(req: NextRequest) {
       });
     }
 
-    // Cascade cleanup
     const db = getAdminDb();
 
-    // 1. Find and clean up conversations
     const convSnap = await db.collection('conversations')
       .where('participants', 'array-contains', uid)
       .get();
@@ -565,7 +890,6 @@ export async function DELETE(req: NextRequest) {
       }
     }
 
-    // 2. Delete notifications owned by the deleted user
     const notifSnap = await db.collection('notifications')
       .where('userId', '==', uid)
       .get();
@@ -575,7 +899,6 @@ export async function DELETE(req: NextRequest) {
       await batch.commit();
     }
 
-    // 3. Delete executive_requests where commanderId === uid
     const reqSnap = await db.collection('executive_requests')
       .where('commanderId', '==', uid)
       .get();
@@ -585,7 +908,6 @@ export async function DELETE(req: NextRequest) {
       await batch.commit();
     }
 
-    // 4. For gladiators: clean up participant records
     if (targetRole === 'gladiator') {
       try {
         const partSnap = await db.collectionGroup('participants')
@@ -596,9 +918,9 @@ export async function DELETE(req: NextRequest) {
           partSnap.docs.forEach(d => partBatch.delete(d.ref));
           await partBatch.commit();
         }
-        } catch (e) {
-          const qe = e as { name?: string; code?: string };
-          console.error('[AdminUsers][DELETE] participant cleanup failed:', qe?.name, qe?.code);
+      } catch (e) {
+        const qe = e as { name?: string; code?: string };
+        console.error('[AdminUsers][DELETE] participant cleanup failed:', qe?.name, qe?.code);
       }
 
       try {
@@ -610,9 +932,9 @@ export async function DELETE(req: NextRequest) {
           subSnap.docs.forEach(d => subBatch.delete(d.ref));
           await subBatch.commit();
         }
-        } catch (subErr) {
-          const e = subErr as { name?: string; code?: string };
-          console.error('[AdminUsers][DELETE] submission cleanup failed:', e?.name, e?.code);
+      } catch (subErr) {
+        const e = subErr as { name?: string; code?: string };
+        console.error('[AdminUsers][DELETE] submission cleanup failed:', e?.name, e?.code);
       }
     }
 

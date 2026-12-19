@@ -1,7 +1,7 @@
 import Link from 'next/link';
 import { ArrowLeft, BrainCircuit, Sparkles } from 'lucide-react';
 import { LoginForm } from '@/components/auth/LoginForm';
-import { getDemoAccount } from '@/lib/demo-accounts';
+import { getDemoAccount, isEmulatorDemoEnabled, type DemoRole } from '@/lib/demo-accounts';
 
 export default async function LoginPage({
   searchParams,
@@ -9,8 +9,13 @@ export default async function LoginPage({
   searchParams: Promise<{ demo?: string }>;
 }) {
   const resolved = await searchParams;
-  const demoRole = (resolved?.demo || '') as 'executive' | 'commander' | 'gladiator' | '';
-  const demoAccount = demoRole ? getDemoAccount(demoRole) : undefined;
+  const emulatorOnly = isEmulatorDemoEnabled();
+  const rawDemo = resolved?.demo;
+  const demoRole: DemoRole | '' =
+    emulatorOnly && (rawDemo === 'executive' || rawDemo === 'commander' || rawDemo === 'gladiator')
+      ? rawDemo
+      : '';
+  const demoAccount = emulatorOnly && demoRole ? getDemoAccount(demoRole) : undefined;
 
   return (
     <main id="main-content" tabIndex={-1} className="min-h-screen flex flex-col items-center justify-center bg-gradient-to-b from-background to-secondary/30 p-4 focus:outline-none">
@@ -23,7 +28,7 @@ export default async function LoginPage({
           <p className="text-sm text-muted-foreground">Sign in to continue to the arena.</p>
         </div>
 
-        {demoAccount && (
+        {emulatorOnly && demoAccount && (
           <div className="rounded-xl border border-primary/20 bg-primary/5 p-3 text-center animate-in">
             <p className="flex items-center justify-center gap-1.5 text-xs font-semibold text-primary">
               <Sparkles className="h-3.5 w-3.5" />
@@ -35,7 +40,13 @@ export default async function LoginPage({
           </div>
         )}
 
-        <LoginForm initialValues={{ email: demoAccount?.email, password: demoAccount?.password }} />
+        <LoginForm
+          initialValues={
+            emulatorOnly && demoAccount
+              ? { email: demoAccount.email, password: demoAccount.password }
+              : undefined
+          }
+        />
 
         <div className="text-center">
           <Link href="/" className="inline-flex items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground">

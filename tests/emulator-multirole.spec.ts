@@ -104,4 +104,75 @@ test.describe('Multi-Role Emulator E2E (Commander + Gladiator + CAT + Squads + C
       await gladiatorCtx.close();
     }
   });
+
+  test('Authenticated portals render cleanly with Dedicated Credentials provisioning, AI Insights, and Spaced Repetition UI', async ({ browser }) => {
+    test.setTimeout(120_000);
+    const execCtx = await browser.newContext();
+    const cmdCtx = await browser.newContext();
+    const gladCtx = await browser.newContext();
+    const execPage = await execCtx.newPage();
+    const cmdPage = await cmdCtx.newPage();
+    const gladPage = await gladCtx.newPage();
+
+    const errors: string[] = [];
+    for (const p of [execPage, cmdPage, gladPage]) {
+      p.on('pageerror', e => errors.push(`PAGEERROR: ${e.message}`));
+      p.on('console', m => {
+        if (m.type() === 'error') errors.push(m.text());
+      });
+    }
+
+    try {
+      // 1. Executive portal: /executive/students, /executive/settings, /executive/analytics
+      await signIn(execPage, 'exec@test.local', 'Test123456!', /\/executive/);
+
+      await execPage.goto(`${BASE_URL}/executive/students`, { waitUntil: 'domcontentloaded' });
+      await expect(execPage.locator('h1:has-text("Gladiators")')).toBeVisible({ timeout: 20000 });
+      const addGladiatorsBtn = execPage.getByRole('button', { name: 'Add Gladiators' });
+      await expect(addGladiatorsBtn).toBeVisible();
+      await addGladiatorsBtn.click();
+      await expect(execPage.getByRole('heading', { name: 'Provision Gladiator' })).toBeVisible({ timeout: 10000 });
+      await expect(execPage.getByRole('tab', { name: 'Bulk Paste / CSV' })).toBeVisible();
+      await execPage.getByRole('button', { name: 'Cancel' }).click();
+
+      await execPage.goto(`${BASE_URL}/executive/settings`, { waitUntil: 'domcontentloaded' });
+      await expect(execPage.locator('h1:has-text("Settings")')).toBeVisible({ timeout: 20000 });
+      await execPage.getByRole('tab', { name: 'Authentication' }).click();
+      await expect(execPage.getByText('Allow Gladiator Self-Registration')).toBeVisible();
+      await execPage.getByRole('tab', { name: 'AI' }).click();
+      await expect(execPage.getByText('Nightly Spaced-Repetition Practice Bot')).toBeVisible();
+
+      await execPage.goto(`${BASE_URL}/executive/analytics`, { waitUntil: 'domcontentloaded' });
+      await expect(execPage.getByText('AI Insights Summary')).toBeVisible({ timeout: 25000 });
+
+      // 2. Commander portal: /commander/dashboard, /create-quiz, /create-quiz?tab=forge
+      await signIn(cmdPage, 'commander@test.local', 'Test123456!', /\/commander/);
+
+      await cmdPage.goto(`${BASE_URL}/commander/dashboard`, { waitUntil: 'domcontentloaded' });
+      await expect(cmdPage.getByRole('button', { name: 'Provision Gladiator' })).toBeVisible({ timeout: 20000 });
+      await expect(cmdPage.getByText('AI Insights Summary')).toBeVisible({ timeout: 20000 });
+
+      await cmdPage.goto(`${BASE_URL}/create-quiz`, { waitUntil: 'domcontentloaded' });
+      await expect(cmdPage.locator('h1:has-text("Arena Architect")')).toBeVisible({ timeout: 20000 });
+      await expect(cmdPage.getByRole('button', { name: 'Import from Bank' })).toBeVisible({ timeout: 15000 });
+
+      await cmdPage.goto(`${BASE_URL}/create-quiz?tab=forge`, { waitUntil: 'domcontentloaded' });
+      await expect(cmdPage.getByText('AI PDF Forge', { exact: true })).toBeVisible({ timeout: 15000 });
+
+      // 3. Gladiator portal: /gladiator/dashboard
+      await signIn(gladPage, 'glad1@test.local', 'Test123456!', /\/gladiator/);
+
+      await gladPage.goto(`${BASE_URL}/gladiator/dashboard`, { waitUntil: 'domcontentloaded' });
+      await expect(gladPage.getByText('Daily Spaced-Repetition Practice')).toBeVisible({ timeout: 20000 });
+
+      const fatalErrors = errors.filter(
+        e => !e.includes('favicon') && !e.includes('ERR_CONNECTION_REFUSED') && !e.includes('net::ERR')
+      );
+      expect(fatalErrors, fatalErrors.join('\n')).toHaveLength(0);
+    } finally {
+      await execCtx.close();
+      await cmdCtx.close();
+      await gladCtx.close();
+    }
+  });
 });

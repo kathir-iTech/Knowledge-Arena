@@ -4,11 +4,13 @@ import React, { useState } from 'react';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Clock, CheckCircle2, XCircle, Eye, Trophy } from 'lucide-react';
+import { Clock, CheckCircle2, XCircle, Eye, Trophy, Languages } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { MathText } from '@/components/quiz/MathFormula';
+import { QuestionTranslator } from '@/components/quiz/QuestionTranslator';
 
 export interface PreviewQuestion {
+  id?: string;
   text: string;
   options: string[];
   correctAnswerIndex?: number | null;
@@ -36,11 +38,13 @@ const difficultyColor: Record<string, string> = {
 export function QuestionPreviewModal({ open, onOpenChange, question, questionIndex = 0, totalQuestions }: QuestionPreviewModalProps) {
   const [selected, setSelected] = useState<number | null>(null);
   const [reveal, setReveal] = useState(false);
+  const [showTranslator, setShowTranslator] = useState(false);
 
   React.useEffect(() => {
     if (open) {
       setSelected(null);
       setReveal(false);
+      setShowTranslator(false);
     }
   }, [open, question]);
 
@@ -182,7 +186,7 @@ export function QuestionPreviewModal({ open, onOpenChange, question, questionInd
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-2 pt-2">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2">
             <div className="text-xs text-muted-foreground">
               {selected !== null ? (
                 <span>
@@ -197,9 +201,20 @@ export function QuestionPreviewModal({ open, onOpenChange, question, questionInd
                 'Pick an option to simulate the gladiator flow.'
               )}
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Button
+                type="button"
+                variant={showTranslator ? 'secondary' : 'outline'}
+                size="sm"
+                onClick={() => setShowTranslator(v => !v)}
+                aria-pressed={showTranslator}
+              >
+                <Languages className="w-4 h-4 mr-1.5" />
+                {showTranslator ? 'Hide Translator' : 'Translate'}
+              </Button>
               {hasReveal && (
                 <Button
+                  type="button"
                   variant={reveal ? 'secondary' : 'outline'}
                   size="sm"
                   onClick={() => setReveal(v => !v)}
@@ -216,11 +231,21 @@ export function QuestionPreviewModal({ open, onOpenChange, question, questionInd
                   )}
                 </Button>
               )}
-              <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+              <Button type="button" variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
                 Close
               </Button>
             </div>
           </div>
+
+          {showTranslator && (
+            <QuestionTranslator
+              questionId={question.id || `preview-${questionIndex}`}
+              text={question.text}
+              options={question.options}
+              compact
+              onClose={() => setShowTranslator(false)}
+            />
+          )}
         </div>
       </DialogContent>
     </Dialog>

@@ -10,7 +10,7 @@ export interface DemoAccount {
   description: string;
 }
 
-export const DEMO_PASSWORD = 'Test123456!';
+export const DEMO_PASSWORD = process.env.DEMO_ACCOUNT_PASSWORD || 'Test123456!';
 
 export const DEMO_ACCOUNTS: DemoAccount[] = [
   {
@@ -48,6 +48,11 @@ export const DEMO_ROLE_HOME: Record<DemoRole, string> = {
   gladiator: '/gladiator/dashboard',
 };
 
+export function isEmulatorDemoEnabled(): boolean {
+  return process.env.NEXT_PUBLIC_FIREBASE_EMULATOR === 'true';
+}
+
 export function getDemoAccount(role: DemoRole): DemoAccount | undefined {
+  if (!isEmulatorDemoEnabled()) return undefined;
   return DEMO_ACCOUNTS.find(a => a.role === role);
 }

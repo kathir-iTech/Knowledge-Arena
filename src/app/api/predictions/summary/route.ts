@@ -1,29 +1,74 @@
-import { NextResponse } from 'next/server';
-import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
+import { NextRequest, NextResponse } from 'next/server';
+import { getPredictionSummary } from '@/ai/engines/prediction-engine';
+import { mapAiRouteError } from '@/lib/ai-route-utils';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
+import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
+import { aiLogService } from '@/services/ai-log.service';
 
 export const runtime = 'nodejs';
 
-// PHASE 69: SHELVED — the AI prediction-summary feature is not wired to any
-// reachable UI flow. The Genkit implementation lives on in
-// src/ai/engines/prediction-engine.ts (getPredictionSummary / getRecommendationPrompt,
-// source intentionally kept for future wiring). NOTE: the same file's
-// getQuizRecommendations is LIVE via /api/gladiator/recommendations — that path
-// is untouched. Only this summary endpoint is neutralized.
-//
-// Auth is still enforced first so unauthenticated probing gets the same 401
-// as any other protected route; authenticated callers get an explicit
-// not-available signal instead of a silent success.
-export async function GET(req: Request) {
-  const auth = await verifyFirebaseTokenWithRole(req, 'commander');
+export async function GET(req: NextRequest) {
+  const originErr = assertTrustedOrigin(req);
+  if (originErr) return originErr;
+
+  const auth = await verifyFirebaseTokenWithAnyRole(req, ['commander', 'executive']);
   if (!auth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
-    const _rl = await enforceRateLimit(`read:${auth.uid}`, Limits.READ_PER_USER);
-    if (_rl) return _rl;
 
-  return NextResponse.json(
-    { error: 'Not available', message: 'The Prediction summary engine is shelved and not available for use.' },
-    { status: 410 }
-  );
+  const rl = await enforceRateLimit(`ai:predictions:${auth.uid}`, Limits.AI_API_PER_USER, {
+    actor: auth.uid,
+    actorRole: auth.role,
+    target: 'predictions-summary',
+  });
+  if (rl) return rl;
+
+  const start = Date.now();
+  const forceRefresh =
+    (req.nextUrl?.searchParams?.get('refresh') ?? new URL(req.url).searchParams.get('refresh')) === 'true';
+
+  try {
+    const result = await getPredictionSummary(auth.uid, forceRefresh, { role: auth.role });
+
+    if (!result.cached) {
+      await aiLogService.record({
+        userId: auth.uid,
+        userRole: auth.role,
+        model: result.model,
+        fileCount: 0,
+        fileTypes: ['predictions'],
+        questionCount: 0,
+        difficulty: 'moderate',
+        success: true,
+        durationMs: Date.now() - start,
+        metadata: { forceRefresh, fallback: result.fallback },
+      });
+    }
+
+    return NextResponse.json(result, {
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await aiLogService.record({
+      userId: auth.uid,
+      userRole: auth.role,
+      model: 'unknown',
+      fileCount: 0,
+      fileTypes: ['predictions'],
+      questionCount: 0,
+      difficulty: 'moderate',
+      success: false,
+      durationMs: Date.now() - start,
+      error: msg,
+      metadata: { forceRefresh },
+    });
+
+    return mapAiRouteError(msg, {
+      rateLimitCode: 'PREDICTIONS_RATE_LIMITED',
+      rateLimitMessage: Limits.AI_API_PER_USER.message,
+      timeoutMessage: 'Prediction summary timed out. Please try again.',
+    });
+  }
 }

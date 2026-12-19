@@ -14,7 +14,9 @@ import { Badge } from '@/components/ui/badge';
 import { EmptyState } from '@/components/ui/empty-state';
 import { PageError } from '@/components/ui/page-error';
 import { Skeleton } from '@/components/ui/skeleton';
-import { PlusCircle, Swords, Search as SearchIcon, MoreHorizontal, Pencil, Copy, Trash2, Download, FileText, RefreshCw, Users, PlayCircle, Calendar, Shield, HelpCircle, Inbox, Star, TrendingUp, Clock, MessageSquare, BookOpen, Zap, ChevronRight } from 'lucide-react';
+import { PlusCircle, Swords, Search as SearchIcon, MoreHorizontal, Pencil, Copy, Trash2, Download, FileText, RefreshCw, Users, UserPlus, PlayCircle, Calendar, Shield, HelpCircle, Inbox, Star, TrendingUp, Clock, MessageSquare, BookOpen, Zap, ChevronRight } from 'lucide-react';
+import { ProvisionAccountDialog } from '@/components/auth/ProvisionAccountDialog';
+import { AiInsightsSummaryPanel } from '@/components/ai/AiInsightsSummaryPanel';
 import { useToast } from '@/hooks/use-toast';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { cn } from '@/lib/utils';
@@ -335,6 +337,7 @@ export default function CommanderDashboard() {
   const [sortKey, setSortKey] = useState<SortKey>('newest');
   const [filterKey, setFilterKey] = useState<FilterKey>('all');
   const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
+  const [provisionOpen, setProvisionOpen] = useState(false);
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedQuery(searchQuery), 250);
     return () => clearTimeout(timer);
@@ -494,6 +497,17 @@ export default function CommanderDashboard() {
               {action.label}
             </button>
           ))}
+          <button
+            type="button"
+            onClick={() => setProvisionOpen(true)}
+            className="group flex items-center gap-2 px-3.5 py-2.5 rounded-[10px] border border-border/60 hover:border-primary/30 hover:bg-accent/30 hover:shadow-elevation-hover transition-all duration-300 ease-out text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+            aria-label="Provision Gladiator"
+          >
+            <div className="w-7 h-7 rounded-[8px] flex items-center justify-center shrink-0 transition-transform duration-300 ease-out group-hover:scale-110 text-primary bg-primary/10" aria-hidden="true">
+              <UserPlus className="w-3.5 h-3.5" />
+            </div>
+            Provision Gladiator
+          </button>
         </div>
       </section>
 
@@ -660,6 +674,11 @@ export default function CommanderDashboard() {
         </Card>
       </div>
 
+      {/* AI Insights Summary */}
+      <section className="page-section" aria-label="AI Insights">
+        <AiInsightsSummaryPanel />
+      </section>
+
       {/* Arena Library */}
       <section className="page-section" aria-label="Arena library">
         <div className="flex items-center gap-2.5 mb-5">
@@ -720,6 +739,13 @@ export default function CommanderDashboard() {
           )}
         </div>
       </section>
+
+      <ProvisionAccountDialog
+        open={provisionOpen}
+        onOpenChange={setProvisionOpen}
+        defaultRole="gladiator"
+        allowRoleSwitch={false}
+      />
     </div>
   );
 }

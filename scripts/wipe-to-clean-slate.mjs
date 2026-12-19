@@ -1,46 +1,49 @@
-// Phase 77: Reviewable Data-Wipe Script
+// Reviewable Data-Wipe Script
 // Destructive and irreversible in production. Do NOT run without explicit
-// verification. This script requires TWO safety layers:
-//   1. --confirm CLI flag
-//   2. Interactive prompt asking the user to type "DELETE EVERYTHING"
+// verification. This script requires:
+//   1. Explicit --preserve-uid and --preserve-email CLI args (or PRESERVED_UID / PRESERVED_EMAIL env vars)
+//   2. --confirm CLI flag (dry-run by default)
+//   3. Interactive prompt asking the user to type "DELETE EVERYTHING"
 //
 // Usage:
-//   node scripts/wipe-to-clean-slate.mjs            # dry-run mode (default, safe)
-//   node scripts/wipe-to-clean-slate.mjs --confirm  # prepare to delete, then prompt
-//
-// The script will abort immediately if the preserved Executive account
-// (UID rk6j2oUmXefdxrQo0qLuCvVIo9C2, email admin_001_1@knowledge-arena.app)
-// cannot be verified as existing and role='executive' in Firestore.
+//   node scripts/wipe-to-clean-slate.mjs --preserve-uid=<uid> --preserve-email=<email>
+//   node scripts/wipe-to-clean-slate.mjs --preserve-uid=<uid> --preserve-email=<email> --confirm
 
-import { initializeApp, getApp } from 'firebase-admin/app';
+import { initializeApp, getApp, cert } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
 import { getDatabase } from 'firebase-admin/database';
 import { getStorage } from 'firebase-admin/storage';
+import { existsSync, readFileSync } from 'fs';
 import { createInterface } from 'readline';
 
-// ============================================================
-// HARDCODED PRESERVED EXECUTIVE ACCOUNT
-// ============================================================
-const PRESERVED_UID = 'rk6j2oUmXefdxrQo0qLuCvVIo9C2';
-const PRESERVED_EMAIL = 'admin_001_1@knowledge-arena.app';
+function getArg(flag) {
+  const prefix = `${flag}=`;
+  const found = process.argv.find((arg) => arg.startsWith(prefix));
+  return found ? found.slice(prefix.length).trim() : undefined;
+}
 
-// ============================================================
-// Firebase Admin Setup
-// ============================================================
-// The script expects Firebase Admin credentials via ADC or env var.
-// Set GOOGLE_APPLICATION_CREDENTIALS or FIREBASE_SERVICE_ACCOUNT_KEY.
+function hasFlag(flag) {
+  return process.argv.includes(flag);
+}
+
+function printUsage() {
+  console.log(`Usage:
+  node scripts/wipe-to-clean-slate.mjs --preserve-uid=<uid> --preserve-email=<email> [--confirm]
+
+Required (CLI args or env vars):
+  --preserve-uid=...    (or PRESERVED_UID)    Executive UID to keep intact
+  --preserve-email=...  (or PRESERVED_EMAIL)  Executive email to cross-verify
+
+Options:
+  --confirm             Execute deletion after interactive confirmation (dry-run by default)
+  --help                Show this help message
+`);
+}
+
 let adminInitialized = false;
 let firestore, auth, database, storage, storageBucket;
 
-// Resolves the Cloud Storage bucket name for this project. Source of truth is
-// the app's storageBucket option, then the env vars the app itself reads
-// (NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET is the canonical one, see
-// src/app/api/executive/workspace/route.ts), with FIREBASE_STORAGE_BUCKET as
-// an explicit override. Returns null when no bucket name can be resolved —
-// on Spark/free-tier projects Storage is simply not provisioned (a Blaze
-// upgrade prompt is all the console shows), so the wipe skips it gracefully
-// instead of aborting over something that genuinely does not exist.
 function resolveStorageBucket() {
   const app = getApp();
   if (app.options.storageBucket) return app.options.storageBucket;
@@ -49,11 +52,6 @@ function resolveStorageBucket() {
   return null;
 }
 
-// Resolves the Realtime Database URL for this project. Source of truth is
-// FIREBASE_DATABASE_URL, then NEXT_PUBLIC_FIREBASE_DATABASE_URL (the same var
-// the app itself reads, e.g. set in Vercel). RTDB genuinely holds production
-// presence data this wipe must remove, so an unresolvable URL is a hard
-// abort — never guessed or defaulted.
 function resolveDatabaseUrl() {
   const fromEnv = process.env.FIREBASE_DATABASE_URL || process.env.NEXT_PUBLIC_FIREBASE_DATABASE_URL;
   if (fromEnv) return fromEnv;
@@ -65,14 +63,26 @@ function resolveDatabaseUrl() {
   process.exit(1);
 }
 
+function loadOptionalServiceAccount() {
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_KEY;
+  if (raw) return JSON.parse(raw);
+  const pathFromEnv = process.env.SERVICE_ACCOUNT_PATH;
+  if (pathFromEnv && existsSync(pathFromEnv)) return JSON.parse(readFileSync(pathFromEnv, 'utf-8'));
+  if (existsSync('service-account.json')) return JSON.parse(readFileSync('service-account.json', 'utf-8'));
+  return null;
+}
+
 function ensureAdminInitialized() {
   if (adminInitialized) return;
   try {
-    // Firebase Admin SDK will use GOOGLE_APPLICATION_CREDENTIALS
-    // env var or compute engine ADC automatically. Only the database URL
-    // needs to be explicit — initializeApp() with no args cannot infer it.
     const databaseUrl = resolveDatabaseUrl();
-    initializeApp({ databaseURL: databaseUrl });
+    const sa = loadOptionalServiceAccount();
+    if (sa) {
+      if (sa.private_key) sa.private_key = sa.private_key.replace(/\\n/g, '\n');
+      initializeApp({ credential: cert(sa), databaseURL: databaseUrl });
+    } else {
+      initializeApp({ databaseURL: databaseUrl });
+    }
     firestore = getFirestore();
     auth = getAuth();
     database = getDatabase();
@@ -86,9 +96,6 @@ function ensureAdminInitialized() {
   }
 }
 
-// ============================================================
-// CLI Helper - simple prompt
-// ============================================================
 function cliPrompt(query) {
   return new Promise((resolve) => {
     const rl = createInterface({
@@ -102,17 +109,11 @@ function cliPrompt(query) {
   });
 }
 
-// ============================================================
-// Enumerate Firestore collections programmatically
-// ============================================================
 async function listAllCollections(db) {
   const collections = await db.listCollections();
   return collections.map((c) => c.id);
 }
 
-// ============================================================
-// Enumerate ALL Storage files in a bucket (fully paginated)
-// ============================================================
 async function listAllStorageFiles(bucket) {
   const files = [];
   let pageToken;
@@ -128,65 +129,71 @@ async function listAllStorageFiles(bucket) {
   return files;
 }
 
-// ============================================================
-// Main wipe logic
-// ============================================================
 async function main() {
+  if (hasFlag('--help') || hasFlag('-h')) {
+    printUsage();
+    process.exit(0);
+  }
+
+  const preservedUid = getArg('--preserve-uid') || process.env.PRESERVED_UID;
+  const preservedEmailRaw = getArg('--preserve-email') || process.env.PRESERVED_EMAIL;
+  const preservedEmail = preservedEmailRaw ? preservedEmailRaw.trim().toLowerCase() : '';
+
+  if (!preservedUid || !preservedEmail) {
+    console.error('ERROR: Both --preserve-uid (or PRESERVED_UID) and --preserve-email (or PRESERVED_EMAIL) are required.');
+    printUsage();
+    process.exit(1);
+  }
+
   ensureAdminInitialized();
 
-  const isConfirmMode = process.argv.includes('--confirm');
+  const isConfirmMode = hasFlag('--confirm') && !hasFlag('--dry-run');
   const isDryRun = !isConfirmMode;
 
-  console.log('=== Phase 77: Data-Wipe Script ===');
+  console.log('=== Data-Wipe Script ===');
   console.log(`Mode: ${isConfirmMode ? 'CONFIRM (will delete)' : 'DRY-RUN (safe, no deletion)'}`);
-  console.log(`Preserved Executive UID: ${PRESERVED_UID} (${PRESERVED_EMAIL})`);
+  console.log(`Preserved Executive UID: ${preservedUid} (${preservedEmail})`);
   console.log('');
 
-  // ============================================================
-  // 1. Verify preserved Executive account exists and is role='executive'
-  // ============================================================
   console.log('--- Step 1: Verifying preserved Executive account ---');
   try {
-    const userDoc = await firestore.collection('users').doc(PRESERVED_UID).get();
+    const authUser = await auth.getUser(preservedUid);
+    if ((authUser.email || '').toLowerCase() !== preservedEmail) {
+      console.error(`ERROR: Auth user ${preservedUid} has email "${authUser.email}", expected "${preservedEmail}". Aborting.`);
+      process.exit(1);
+    }
 
+    const userDoc = await firestore.collection('users').doc(preservedUid).get();
     if (!userDoc.exists) {
-      console.error(`ERROR: Preserved UID ${PRESERVED_UID} does not exist in 'users' collection. Aborting. No deletion will occur.`);
+      console.error(`ERROR: Preserved UID ${preservedUid} does not exist in 'users' collection. Aborting. No deletion will occur.`);
       process.exit(1);
     }
 
     const userData = userDoc.data();
     if (userData.role !== 'executive') {
-      console.error(`ERROR: Preserved UID ${PRESERVED_UID} has role='${userData.role}', expected 'executive'. Aborting. No deletion will occur.`);
+      console.error(`ERROR: Preserved UID ${preservedUid} has role='${userData.role}', expected 'executive'. Aborting. No deletion will occur.`);
       process.exit(1);
     }
 
-    console.log(`Verified: UID ${PRESERVED_UID} exists with role='executive'.`);
+    console.log(`Verified: UID ${preservedUid} (${authUser.email}) exists with role='executive'.`);
   } catch (err) {
     console.error(`ERROR: Failed to verify preserved Executive account: ${err}`);
     process.exit(1);
   }
 
   console.log('');
-
-  // ============================================================
-  // 2. Enumerate and count Firestore collections/documents
-  // ============================================================
   console.log('--- Step 2: Enumerating Firestore collections ---');
   const collectionPaths = await listAllCollections(firestore);
 
-  const firestoreCounts = {};
   let totalFirestoreDocs = 0;
-
   for (const collPath of collectionPaths) {
     try {
       const col = firestore.collection(collPath);
       const docs = await col.get();
       const count = docs.size;
-      firestoreCounts[collPath] = count;
       totalFirestoreDocs += count;
       console.log(`  ${collPath}: ${count} docs`);
     } catch (e) {
-      firestoreCounts[collPath] = 'ERROR: ' + e.message;
       console.log(`  ${collPath}: ERROR - ${e.message}`);
     }
   }
@@ -194,33 +201,25 @@ async function main() {
   console.log(`Total Firestore documents: ${totalFirestoreDocs}`);
   console.log('');
 
-  // ============================================================
-  // 3. Count Auth users
-  // ============================================================
   console.log('--- Step 3: Counting Auth users ---');
-  let authUsers = [];
-  let totalAuthUsers = 0;
-
+  const authUsers = [];
+  let pageToken;
   try {
-    const page = await auth.listUsers(1000);
-    authUsers = page.users;
-    totalAuthUsers = authUsers.length;
+    do {
+      const page = await auth.listUsers(1000, pageToken);
+      authUsers.push(...page.users);
+      pageToken = page.pageToken;
+    } while (pageToken);
   } catch (e) {
     console.error(`ERROR listing auth users: ${e.message}`);
-    totalAuthUsers = 0;
   }
 
-  const preservedAuthUser = authUsers.find((u) => u.uid === PRESERVED_UID);
-  const authUsersToDelete = totalAuthUsers - 1; // minus the preserved one
-  console.log(`Auth users total: ${totalAuthUsers} (${authUsersToDelete} to delete, 1 preserved)`);
+  const authUsersToDelete = authUsers.filter((u) => u.uid !== preservedUid).length;
+  console.log(`Auth users total: ${authUsers.length} (${authUsersToDelete} to delete, 1 preserved)`);
   console.log('');
 
-  // ============================================================
-  // 4. Count RTDB top-level presence nodes
-  // ============================================================
   console.log('--- Step 4: Counting RTDB top-level nodes ---');
   let rtdbTopNodes = 0;
-
   try {
     const presenceRef = database.ref('presence');
     const presenceSnap = await presenceRef.get();
@@ -235,12 +234,8 @@ async function main() {
   }
   console.log('');
 
-  // ============================================================
-  // 5. Count Storage files (list ALL files in buckets)
-  // ============================================================
   console.log('--- Step 5: Counting Storage files ---');
   let storageFiles = 0;
-
   if (storageBucket) {
     try {
       const bucket = storage.bucket(storageBucket);
@@ -255,11 +250,7 @@ async function main() {
   }
   console.log('');
 
-  // ============================================================
-  // 6. Summary and safety prompt
-  // ============================================================
   const totalDeleted = totalFirestoreDocs + authUsersToDelete + rtdbTopNodes + storageFiles;
-
   console.log('=== WIPE SUMMARY ===');
   console.log(`Firestore documents:  ${totalFirestoreDocs} (would delete)`);
   console.log(`Auth users to delete: ${authUsersToDelete} (would delete, 1 preserved)`);
@@ -274,9 +265,6 @@ async function main() {
     process.exit(0);
   }
 
-  // ============================================================
-  // CONFIRM MODE: Require interactive "DELETE EVERYTHING" prompt
-  // ============================================================
   console.log('--- TWO-LAYER SAFETY ---');
   console.log('Layer 1: --confirm flag is present.');
   console.log('Layer 2: You must type "DELETE EVERYTHING" at the prompt below.');
@@ -295,20 +283,13 @@ async function main() {
   console.log('');
   console.log('--- PROCEEDING WITH DELETION ---');
 
-  // ============================================================
-  // 7. Actual Deletion
-  // ============================================================
-  // A. Delete ALL Firestore documents (except preserved user).
-  //    Reuses the collectionPaths enumerated in Step 2; fetches fresh
-  //    document snapshots per collection for deletion.
   console.log('--- Deleting Firestore documents ---');
-
   for (const collPath of collectionPaths) {
     try {
       const col = firestore.collection(collPath);
       const docs = await col.get();
       const deletePromises = docs.docs
-        .filter((d) => d.id !== PRESERVED_UID)
+        .filter((d) => d.id !== preservedUid)
         .map((d) => firestore.recursiveDelete(d.ref));
       const results = await Promise.allSettled(deletePromises);
       const deletedCount = results.filter((r) => r.status === 'fulfilled').length;
@@ -319,10 +300,9 @@ async function main() {
     }
   }
 
-  // B. Delete ALL Auth users except preserved
   console.log('--- Deleting Auth users (except preserved) ---');
   for (const user of authUsers) {
-    if (user.uid === PRESERVED_UID) {
+    if (user.uid === preservedUid) {
       console.log(`  Skipping preserved user: ${user.uid}`);
       continue;
     }
@@ -334,7 +314,6 @@ async function main() {
     }
   }
 
-  // C. Wipe RTDB root
   console.log('--- Wiping RTDB root ---');
   try {
     await database.ref().remove();
@@ -343,7 +322,6 @@ async function main() {
     console.log(`  ERROR wiping RTDB root: ${e.message}`);
   }
 
-  // D. Delete ALL Storage files (fully paginated, not just the first 1000)
   console.log('--- Deleting Storage files ---');
   if (storageBucket) {
     try {
@@ -363,15 +341,12 @@ async function main() {
 
   console.log('');
   console.log('=== WIPE COMPLETE ===');
-  console.log('Preserved Executive account verification:');
-
-  // Verify preserved account is still intact
   try {
-    const userDoc = await firestore.collection('users').doc(PRESERVED_UID).get();
+    const userDoc = await firestore.collection('users').doc(preservedUid).get();
     if (userDoc.exists && userDoc.data().role === 'executive') {
-      console.log(`  UID ${PRESERVED_UID} intact with role='executive'.`);
+      console.log(`  UID ${preservedUid} intact with role='executive'.`);
     } else {
-      console.log(`  WARNING: Preserved account state unexpected!`);
+      console.log('  WARNING: Preserved account state unexpected!');
     }
   } catch (e) {
     console.log(`  ERROR checking preserved account: ${e.message}`);

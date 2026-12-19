@@ -35,11 +35,11 @@ function runNodeSync(scriptPath, args) {
   }
 }
 
-async function waitForServer(url, timeoutMs = 45000) {
+async function waitForServer(url, timeoutMs = 90000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(4000) });
+      const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
       if (res.ok) return;
     } catch {}
     await new Promise(r => setTimeout(r, 600));

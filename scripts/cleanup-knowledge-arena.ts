@@ -1,15 +1,46 @@
 import { initializeApp, getApps, cert, type ServiceAccount } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
-import { getAuth } from 'firebase-admin/auth';
+import { getAuth, type Auth, type UserRecord } from 'firebase-admin/auth';
 import { readFileSync, existsSync } from 'fs';
 
-const PRESERVED_UID = 'EIt1mN93hhbEOyh7AToW6s6vV9A2';
-const PRESERVED_EMAIL = 'admin1@gmail.com';
 const BATCH_SIZE = 500;
 const AUTH_DELETE_CHUNK = 1000;
+const DEFAULT_PRESERVED_DOMAINS = ['rplcompass.test'];
 
 let db: FirebaseFirestore.Firestore;
-let auth: import('firebase-admin/auth').Auth;
+let auth: Auth;
+
+function getArg(flag: string): string | undefined {
+  const prefix = `${flag}=`;
+  const found = process.argv.find(arg => arg.startsWith(prefix));
+  return found ? found.slice(prefix.length).trim() : undefined;
+}
+
+function parseCsvSet(raw: string | undefined, lower = true): Set<string> {
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(',')
+      .map(s => (lower ? s.trim().toLowerCase() : s.trim()))
+      .filter(Boolean)
+  );
+}
+
+function printUsage(): void {
+  console.log(`Usage:
+  npx tsx scripts/cleanup-knowledge-arena.ts --preserve-uid=<uid> --preserve-email=<email> [--confirm]
+
+Required (CLI args or env vars):
+  --preserve-uid=...     (or PRESERVED_UID)     Executive UID to keep intact
+  --preserve-email=...   (or PRESERVED_EMAIL)   Executive email to cross-verify
+
+Options:
+  --preserve-domain=...  (or PRESERVED_DOMAINS) Additional comma-separated domains to preserve (rplcompass.test always kept)
+  --confirm                                     Execute destructive cleanup (dry-run by default)
+  --dry-run                                     Force dry-run mode
+  --help                                        Show this help message
+`);
+}
 
 function loadServiceAccount(): string {
   const fromEnv = process.env.FIREBASE_SERVICE_ACCOUNT_KEY;
@@ -26,46 +57,53 @@ function loadServiceAccount(): string {
   }
 
   console.error('\nFATAL: No Firebase service account key found.');
-  console.error('Provide it via one of:\n');
-  console.error('  1. FIREBASE_SERVICE_ACCOUNT_KEY env var (JSON string)');
-  console.error('  2. SERVICE_ACCOUNT_PATH env var (path to JSON file)');
-  console.error('  3. service-account.json file in project root');
-  console.error('\nUsage:');
-  console.error('  npx tsx scripts/cleanup-knowledge-arena.ts --dry-run\n');
+  console.error('Provide it via FIREBASE_SERVICE_ACCOUNT_KEY, SERVICE_ACCOUNT_PATH, or service-account.json.\n');
   process.exit(1);
 }
 
 function initAdmin(): void {
-  if (getApps().length) return;
+  if (!getApps().length) {
+    if (process.env.FIREBASE_AUTH_EMULATOR_HOST || process.env.FIRESTORE_EMULATOR_HOST) {
+      initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID || 'demo-quorena' });
+    } else {
+      const raw = loadServiceAccount();
+      let parsed: Record<string, string>;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        console.error('\nFATAL: FIREBASE_SERVICE_ACCOUNT_KEY contains invalid JSON.\n');
+        process.exit(1);
+      }
 
-  const raw = loadServiceAccount();
+      if (!parsed.private_key) {
+        console.error('\nFATAL: Service account key missing private_key.\n');
+        process.exit(1);
+      }
+      parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
 
-  let parsed: Record<string, string>;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    console.error('\nFATAL: FIREBASE_SERVICE_ACCOUNT_KEY contains invalid JSON.\n');
-    process.exit(1);
-  }
-
-  if (!parsed.private_key) {
-    console.error('\nFATAL: Service account key missing private_key.\n');
-    process.exit(1);
-  }
-  parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
-
-  try {
-    initializeApp({ credential: cert(parsed as ServiceAccount) });
-  } catch (e) {
-    console.error('\nFATAL: Admin SDK initialization failed:', (e as Error).message, '\n');
-    process.exit(1);
+      try {
+        initializeApp({ credential: cert(parsed as ServiceAccount) });
+      } catch (e) {
+        console.error('\nFATAL: Admin SDK initialization failed:', (e as Error).message, '\n');
+        process.exit(1);
+      }
+    }
   }
 
   db = getFirestore();
   auth = getAuth();
 }
 
-import type { UserRecord } from 'firebase-admin/auth';
+function isProtectedAuthUser(
+  user: UserRecord,
+  preservedUid: string,
+  preservedDomains: Set<string>,
+): boolean {
+  if (user.uid === preservedUid) return true;
+  const email = (user.email || '').trim().toLowerCase();
+  const domain = email.includes('@') ? email.split('@')[1] : '';
+  return Boolean(domain && preservedDomains.has(domain));
+}
 
 async function getAllAuthUsers(): Promise<UserRecord[]> {
   const users: UserRecord[] = [];
@@ -78,35 +116,35 @@ async function getAllAuthUsers(): Promise<UserRecord[]> {
   return users;
 }
 
-async function verifyPreservedAccount(): Promise<boolean> {
+async function verifyPreservedAccount(preservedUid: string, preservedEmail: string): Promise<boolean> {
   console.log('\n--- Verifying Preserved Executive Account ---');
 
   try {
-    const record = await auth.getUser(PRESERVED_UID);
-    if (record.email !== PRESERVED_EMAIL) {
-      console.error(`ABORT: Preserved UID ${PRESERVED_UID} has email "${record.email}", expected "${PRESERVED_EMAIL}".`);
+    const record = await auth.getUser(preservedUid);
+    if ((record.email || '').toLowerCase() !== preservedEmail) {
+      console.error(`ABORT: Preserved UID ${preservedUid} has email "${record.email}", expected "${preservedEmail}".`);
       return false;
     }
     console.log(`  Auth user: ${record.email} (${record.uid}) — verified`);
   } catch (e) {
-    console.error(`ABORT: Preserved Auth user ${PRESERVED_UID} not found.`, (e as Error).message);
+    console.error(`ABORT: Preserved Auth user ${preservedUid} not found.`, (e as Error).message);
     return false;
   }
 
   try {
-    const doc = await db.collection('users').doc(PRESERVED_UID).get();
+    const doc = await db.collection('users').doc(preservedUid).get();
     if (!doc.exists) {
-      console.error(`ABORT: Firestore document users/${PRESERVED_UID} does not exist.`);
+      console.error(`ABORT: Firestore document users/${preservedUid} does not exist.`);
       return false;
     }
     const data = doc.data()!;
     if (data.role !== 'executive') {
-      console.error(`ABORT: Firestore document users/${PRESERVED_UID} has role "${data.role}", expected "executive".`);
+      console.error(`ABORT: Firestore document users/${preservedUid} has role "${data.role}", expected "executive".`);
       return false;
     }
     console.log(`  Firestore doc: role=${data.role}, email=${data.email} — verified`);
   } catch (e) {
-    console.error(`ABORT: Failed to read Firestore document users/${PRESERVED_UID}.`, (e as Error).message);
+    console.error(`ABORT: Failed to read Firestore document users/${preservedUid}.`, (e as Error).message);
     return false;
   }
 
@@ -116,11 +154,6 @@ async function verifyPreservedAccount(): Promise<boolean> {
 
 async function countDocs(collectionPath: string): Promise<number> {
   const snap = await db.collection(collectionPath).limit(10000).get();
-  return snap.size;
-}
-
-async function countDocsWithFilter(collectionPath: string, field: string, op: FirebaseFirestore.WhereFilterOp, value: unknown): Promise<number> {
-  const snap = await db.collection(collectionPath).where(field, op, value).limit(10000).get();
   return snap.size;
 }
 
@@ -178,32 +211,28 @@ async function deleteAllDocsInCollection(collectionPath: string, exceptDocId?: s
   return totalDeleted;
 }
 
-async function dryRunAuth(): Promise<{ total: number; toDelete: number; preserved: boolean }> {
+async function dryRunAuth(preservedUid: string, preservedDomains: Set<string>): Promise<void> {
   console.log('=== AUTHENTICATION USERS (DRY RUN) ===\n');
   const users = await getAllAuthUsers();
   console.log(`Total Auth users found: ${users.length}\n`);
 
-  let preserved = false;
+  let preserved = 0;
   let toDelete = 0;
 
   for (const u of users) {
-    if (u.uid === PRESERVED_UID) {
-      console.log(`  PRESERVE: ${u.email} (${u.uid}) — Executive`);
-      preserved = true;
+    if (isProtectedAuthUser(u, preservedUid, preservedDomains)) {
+      console.log(`  PRESERVE: ${u.email || '(no email)'} (${u.uid})`);
+      preserved++;
     } else {
       console.log(`  DELETE:   ${u.email || '(no email)'} (${u.uid})`);
       toDelete++;
     }
   }
 
-  console.log(`\nSummary: ${toDelete} users to delete, 1 preserved (Executive)`);
-  if (!preserved) {
-    console.log('\n  *** WARNING: Preserved Executive account was NOT found in Auth! ***');
-  }
-  return { total: users.length, toDelete, preserved };
+  console.log(`\nSummary: ${toDelete} users to delete, ${preserved} preserved`);
 }
 
-async function dryRunFirestore(): Promise<void> {
+async function dryRunFirestore(preservedUid: string, preservedEmail: string, preservedDomains: Set<string>): Promise<void> {
   console.log('\n=== FIRESTORE COLLECTIONS (DRY RUN) ===\n');
 
   const collections: { path: string; purpose: string; count: number; action: string }[] = [
@@ -220,66 +249,37 @@ async function dryRunFirestore(): Promise<void> {
 
   for (const col of collections) {
     col.count = await countDocs(col.path);
-    const label = col.action.startsWith('DELETE') ? 'DELETE' : 'PRESERVE';
-    console.log(`  ${col.path}:`);
-    console.log(`    Purpose: ${col.purpose}`);
-    console.log(`    Documents: ${col.count}`);
-    console.log(`    Action: ${col.action}`);
-    console.log();
+    console.log(`  ${col.path}: ${col.count} docs (${col.action})`);
   }
-
-  console.log('--- Quiz Subcollections ---\n');
 
   const quizSnap = await db.collection('quizzes').get();
   const quizIds = quizSnap.docs.map(d => d.id);
-  let totalQuestions = 0;
-  let totalSubmissions = 0;
-  let totalParticipants = 0;
-  let totalAnswerKeys = 0;
+  let totalQuizSub = 0;
 
   for (const quizId of quizIds) {
     const sub = await countQuizSubcollections(quizId);
-    totalQuestions += sub.questions;
-    totalSubmissions += sub.submissions;
-    totalParticipants += sub.participants;
-    totalAnswerKeys += sub.answerKeys;
+    totalQuizSub += sub.questions + sub.submissions + sub.participants + sub.answerKeys;
   }
 
-  console.log(`  quizzes/{quizId}/questions:                ${totalQuestions}`);
-  console.log(`  quizzes/{quizId}/questions/{q}/submissions: ${totalSubmissions}`);
-  console.log(`  quizzes/{quizId}/participants:             ${totalParticipants}`);
-  console.log(`  quizzes/{quizId}/answerKeys:               ${totalAnswerKeys}`);
-  const totalQuizSub = totalQuestions + totalSubmissions + totalParticipants + totalAnswerKeys;
-  console.log(`  Total quiz subcollection docs to delete:   ${totalQuizSub}\n`);
-
   const userSnap = await db.collection('users').get();
-  const usersExceptExecutive = userSnap.docs.filter(d => d.id !== PRESERVED_UID).length;
+  const usersExceptExecutive = userSnap.docs.filter(d => d.id !== preservedUid).length;
 
-  console.log('--- User Documents (excluding Executive) ---');
-  console.log(`  users/* (except ${PRESERVED_UID}): ${usersExceptExecutive}\n`);
-
-  console.log('=== DRY RUN SUMMARY ===');
   const authUsers = await getAllAuthUsers();
-  const authToDelete = authUsers.filter(u => u.uid !== PRESERVED_UID).length;
+  const authToDelete = authUsers.filter(u => !isProtectedAuthUser(u, preservedUid, preservedDomains)).length;
 
+  console.log('\n=== DRY RUN SUMMARY ===');
   console.log(`  Auth users to delete:     ${authToDelete}`);
-  console.log(`  Auth users preserved:     1 (${PRESERVED_EMAIL})`);
+  console.log(`  Auth users preserved:     ${authUsers.length - authToDelete} (incl. ${preservedEmail})`);
   console.log(`  Firestore user docs del:  ${usersExceptExecutive}`);
   console.log(`  Quizzes to delete:        ${quizIds.length}`);
   console.log(`  Quiz subcollections del:  ${totalQuizSub}`);
-  console.log(`  Executive requests del:   ${await countDocs('executive_requests')}`);
-  console.log(`  Question bank del:        ${await countDocs('question_bank')}`);
-  console.log(`  Conversations del:        ${await countDocs('conversations')}`);
-  console.log(`  Notifications del:        ${await countDocs('notifications')}`);
-  console.log(`  Audit logs del:           ${await countDocs('auditLogs')}`);
-  console.log(`  Announcements del:        ${await countDocs('announcements')}`);
   console.log(`  Platform settings kept:   1 (global config)\n`);
 }
 
-async function executeAuthCleanup(): Promise<void> {
+async function executeAuthCleanup(preservedUid: string, preservedDomains: Set<string>): Promise<void> {
   console.log('\n=== DELETING AUTH USERS ===\n');
   const users = await getAllAuthUsers();
-  const toDelete = users.filter(u => u.uid !== PRESERVED_UID);
+  const toDelete = users.filter(u => !isProtectedAuthUser(u, preservedUid, preservedDomains));
   console.log(`Found ${toDelete.length} Auth users to delete...`);
 
   const uids = toDelete.map(u => u.uid);
@@ -294,135 +294,98 @@ async function executeAuthCleanup(): Promise<void> {
     }
     console.log(`  Deleted ${chunk.length - result.failureCount} users (chunk ${i / AUTH_DELETE_CHUNK + 1})`);
   }
-  console.log(`\nAuth cleanup complete.\n`);
+  console.log('\nAuth cleanup complete.\n');
 }
 
-async function executeFirestoreCleanup(): Promise<void> {
+async function executeFirestoreCleanup(preservedUid: string): Promise<void> {
   console.log('=== DELETING FIRESTORE DATA ===\n');
 
-  console.log('Deleting quizzes (and all subcollections)...');
-  const deletedQuizzes = await deleteAllDocsInCollection('quizzes');
-  console.log(`  Deleted ${deletedQuizzes} documents (quizzes + subcollections)\n`);
+  const collections = [
+    'quizzes',
+    'executive_requests',
+    'question_bank',
+    'conversations',
+    'notifications',
+    'auditLogs',
+    'announcements',
+  ];
 
-  console.log('Deleting executive_requests...');
-  const deletedRequests = await deleteAllDocsInCollection('executive_requests');
-  console.log(`  Deleted ${deletedRequests} documents\n`);
-
-  console.log('Deleting question_bank...');
-  const deletedQB = await deleteAllDocsInCollection('question_bank');
-  console.log(`  Deleted ${deletedQB} documents\n`);
-
-  console.log('Deleting conversations...');
-  const deletedConvs = await deleteAllDocsInCollection('conversations');
-  console.log(`  Deleted ${deletedConvs} documents`);
-
-  console.log('Deleting notifications...');
-  const deletedNotifs = await deleteAllDocsInCollection('notifications');
-  console.log(`  Deleted ${deletedNotifs} documents`);
-
-  console.log('Deleting audit logs...');
-  const deletedLogs = await deleteAllDocsInCollection('auditLogs');
-  console.log(`  Deleted ${deletedLogs} documents`);
-
-  console.log('Deleting announcements...');
-  const deletedAnns = await deleteAllDocsInCollection('announcements');
-  console.log(`  Deleted ${deletedAnns} documents`);
-
-  console.log('Deleting user documents (except Executive)...');
-  const deletedUsers = await deleteAllDocsInCollection('users', PRESERVED_UID);
-  console.log(`  Deleted ${deletedUsers} documents\n`);
-
-  console.log('Preserving platform_settings/global...');
-  const psSnap = await db.collection('platform_settings').get();
-  console.log(`  Found ${psSnap.size} platform_settings doc(s) — preserved\n`);
-
-  console.log('Firestore cleanup complete.\n');
-}
-
-async function verifyCleanup(): Promise<void> {
-  console.log('=== VERIFICATION ===\n');
-
-  const remainingAuth = await getAllAuthUsers();
-  if (remainingAuth.length !== 1) {
-    console.error(`FAIL: Expected 1 Auth user, found ${remainingAuth.length}`);
-  } else {
-    const u = remainingAuth[0];
-    console.log(`Auth users: ${remainingAuth.length} (expected 1)`);
-    console.log(`  ${u.email} (${u.uid})`);
-    if (u.uid !== PRESERVED_UID) {
-      console.error(`FAIL: Preserved UID mismatch — expected ${PRESERVED_UID}`);
-    }
-    if (u.email !== PRESERVED_EMAIL) {
-      console.error(`FAIL: Preserved email mismatch — expected ${PRESERVED_EMAIL}`);
-    }
+  for (const col of collections) {
+    const deleted = await deleteAllDocsInCollection(col);
+    console.log(`  ${col}: deleted ${deleted} documents`);
   }
 
-  const execDoc = await db.collection('users').doc(PRESERVED_UID).get();
+  const deletedUsers = await deleteAllDocsInCollection('users', preservedUid);
+  console.log(`  users (except ${preservedUid}): deleted ${deletedUsers} documents\n`);
+}
+
+async function verifyCleanup(preservedUid: string, preservedEmail: string): Promise<void> {
+  console.log('=== VERIFICATION ===\n');
+
+  const execDoc = await db.collection('users').doc(preservedUid).get();
   if (!execDoc.exists) {
     console.error('FAIL: Executive Firestore document missing!');
   } else {
     const data = execDoc.data()!;
-    console.log(`Firestore users/${PRESERVED_UID}: exists=${execDoc.exists}, role=${data.role}`);
-    if (data.role !== 'executive') {
-      console.error(`FAIL: Role is "${data.role}", expected "executive"`);
-    }
+    console.log(`Firestore users/${preservedUid}: exists=${execDoc.exists}, role=${data.role}, email=${preservedEmail}`);
   }
 
   const otherUsers = await db.collection('users').get();
   console.log(`Total users collection docs: ${otherUsers.size} (expected 1)`);
 
   const quizzes = await db.collection('quizzes').get();
-  console.log(`Quizzes: ${quizzes.size} (expected 0)`);
-
-  const execReq = await db.collection('executive_requests').get();
-  console.log(`Executive requests: ${execReq.size} (expected 0)`);
-
-  const qb = await db.collection('question_bank').get();
-  console.log(`Question bank: ${qb.size} (expected 0)`);
-
-  const convs = await db.collection('conversations').get();
-  console.log(`Conversations: ${convs.size} (expected 0)`);
-
-  const notifs = await db.collection('notifications').get();
-  console.log(`Notifications: ${notifs.size} (expected 0)`);
-
-  const audit = await db.collection('auditLogs').get();
-  console.log(`Audit logs: ${audit.size} (expected 0)`);
-
-  const anns = await db.collection('announcements').get();
-  console.log(`Announcements: ${anns.size} (expected 0)`);
-
-  console.log('\n=== VERIFICATION COMPLETE ===\n');
+  console.log(`Quizzes: ${quizzes.size} (expected 0)\n`);
 }
 
 async function main() {
-  const isDryRun = process.argv.includes('--dry-run');
+  if (process.argv.includes('--help') || process.argv.includes('-h')) {
+    printUsage();
+    process.exit(0);
+  }
+
+  const preservedUid = getArg('--preserve-uid') || process.env.PRESERVED_UID;
+  const preservedEmailRaw = getArg('--preserve-email') || process.env.PRESERVED_EMAIL;
+  const preservedEmail = preservedEmailRaw ? preservedEmailRaw.trim().toLowerCase() : '';
+  const preservedDomains = new Set([
+    ...DEFAULT_PRESERVED_DOMAINS,
+    ...parseCsvSet(getArg('--preserve-domain') || process.env.PRESERVED_DOMAINS, true),
+  ]);
+
+  if (!preservedUid || !preservedEmail) {
+    console.error('\nFATAL: Both --preserve-uid (or PRESERVED_UID) and --preserve-email (or PRESERVED_EMAIL) are required.\n');
+    printUsage();
+    process.exit(1);
+  }
+
+  const isConfirm = process.argv.includes('--confirm') && !process.argv.includes('--dry-run');
+  const isDryRun = !isConfirm;
 
   console.log('==============================================');
   console.log('  Knowledge Arena — Database Cleanup Script');
-  console.log(`  Mode: ${isDryRun ? 'DRY RUN (no changes)' : 'EXECUTE'}`);
-  console.log(`  Preserved: ${PRESERVED_EMAIL} (${PRESERVED_UID})`);
+  console.log(`  Mode: ${isDryRun ? 'DRY RUN (no changes)' : 'EXECUTE (--confirm)'}`);
+  console.log(`  Preserved: ${preservedEmail} (${preservedUid})`);
+  console.log(`  Preserved domains: ${Array.from(preservedDomains).join(', ')}`);
   console.log('==============================================\n');
 
   initAdmin();
 
-  if (!(await verifyPreservedAccount())) {
+  if (!(await verifyPreservedAccount(preservedUid, preservedEmail))) {
     console.error('Safety check failed. Aborting.\n');
     process.exit(1);
   }
 
   if (isDryRun) {
-    await dryRunAuth();
-    await dryRunFirestore();
+    await dryRunAuth(preservedUid, preservedDomains);
+    await dryRunFirestore(preservedUid, preservedEmail, preservedDomains);
     console.log('\n==============================================');
     console.log('  DRY RUN COMPLETE — No data was modified.');
-    console.log('  To execute: run without --dry-run');
+    console.log('  To execute: re-run with --confirm');
     console.log('==============================================\n');
   } else {
     console.log('\n*** EXECUTING DESTRUCTIVE CLEANUP ***\n');
-    await executeAuthCleanup();
-    await executeFirestoreCleanup();
-    await verifyCleanup();
+    await executeAuthCleanup(preservedUid, preservedDomains);
+    await executeFirestoreCleanup(preservedUid);
+    await verifyCleanup(preservedUid, preservedEmail);
     console.log('\n==============================================');
     console.log('  CLEANUP COMPLETE');
     console.log('==============================================\n');
@@ -430,6 +393,6 @@ async function main() {
 }
 
 main().catch((e) => {
-  console.error('\nFATAL:', e.message, '\n');
+  console.error('\nFATAL:', e instanceof Error ? e.message : String(e), '\n');
   process.exit(1);
 });
