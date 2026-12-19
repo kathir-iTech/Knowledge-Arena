@@ -74,7 +74,7 @@ interface PdfDocument {
 }
 
 const MAX_TEXT_PAGES = 100;
-const MAX_TEXT_CHARS = 40000;
+const MAX_TEXT_CHARS = 120000;
 const MAX_SCANNED_PAGE_IMAGES = 6;
 const SCAN_TEXT_THRESHOLD = 20;
 const RENDER_LONG_SIDE = 1600;
@@ -168,6 +168,19 @@ function sliceTextByChars(text: string, maxChars: number): string {
   return text.slice(0, maxChars);
 }
 
+/**
+ * Collapses Table-of-Contents dot-leaders (`....`, `. . . .`) and long rule
+ * lines extracted from textbooks so multi-hundred-page PDFs do not exhaust
+ * their character budget on layout punctuation before reaching body chapters.
+ */
+export function cleanExtractedPageText(raw: string): string {
+  return raw
+    .replace(/(?:\.\s*){4,}/g, ' ')
+    .replace(/_{4,}|-{6,}/g, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
 async function renderScannedPage(page: PdfPage, pageNumber: number): Promise<string> {
   try {
     const base = page.getViewport({ scale: 1 });
@@ -255,10 +268,12 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
     let pageText = '';
     try {
       const textContent = await page.getTextContent();
-      pageText = textContent.items
-        .map((item) => (item.str || '').trim())
-        .filter(Boolean)
-        .join(' ');
+      pageText = cleanExtractedPageText(
+        textContent.items
+          .map((item) => (item.str || '').trim())
+          .filter(Boolean)
+          .join(' ')
+      );
     } catch {
       // A page whose text layer fails to read is treated as scanned.
       pageText = '';
@@ -295,10 +310,10 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
   const text = sliceTextByChars(textByPage.join('\n\n'), MAX_TEXT_CHARS);
 
   let truncatedNote: string | undefined;
-  if (pageCount > MAX_TEXT_PAGES) {
+  if (truncated) {
+    truncatedNote = `Used ${textByPage.length} of ${pageCount} pages (first ~${Math.round(MAX_TEXT_CHARS / 1000)}k characters).`;
+  } else if (pageCount > MAX_TEXT_PAGES) {
     truncatedNote = `Only the first ${MAX_TEXT_PAGES} pages of this ${pageCount}-page document were used.`;
-  } else if (truncated) {
-    truncatedNote = `Only the first ~${MAX_TEXT_CHARS} characters of text were used.`;
   } else if (scannedTruncated) {
     truncatedNote = scannedPageCap > 0
       ? `Only the first ${scannedPageCap} scanned page(s) were analyzed as images.`

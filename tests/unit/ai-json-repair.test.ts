@@ -5,6 +5,8 @@ import {
   isSafeImageDataUri,
   sanitizePromptField,
   chunkText,
+  isTocHeavyChunk,
+  selectPreferredForgeChunks,
 } from '@/ai/json-repair';
 
 test('repairJson strips markdown prose/fences and preserves apostrophes inside double-quoted JSON strings', () => {
@@ -51,4 +53,15 @@ test('chunkText preserves paragraph breaks and splits oversized unpunctuated blo
   for (const c of chunks) {
     assert.ok(c.length <= 50, `chunk exceeded limit: ${c.length}`);
   }
+});
+
+test('isTocHeavyChunk and selectPreferredForgeChunks skip TOC dot-leader chunks when body chunks exist', () => {
+  const tocChunk = Array.from({ length: 14 }, (_, i) => `1.${i + 1} Topic Number ${i + 1} . . . . . . . ${12 + i}`).join(' ');
+  const bodyChunk = 'A stack follows Last-In-First-Out (LIFO) ordering where push inserts at the top pointer and pop removes the most recently inserted item in O(1) time. ' +
+    'In a linked list implementation, dynamic nodes eliminate fixed array overflow at the cost of one next pointer per element.';
+
+  assert.equal(isTocHeavyChunk(tocChunk), true);
+  assert.equal(isTocHeavyChunk(bodyChunk), false);
+  assert.deepEqual(selectPreferredForgeChunks([tocChunk, bodyChunk]), [bodyChunk]);
+  assert.deepEqual(selectPreferredForgeChunks([tocChunk, tocChunk]), [tocChunk, tocChunk]);
 });

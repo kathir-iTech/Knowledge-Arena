@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   classifyFile,
   chunkImageDataUris,
+  cleanExtractedPageText,
   getPdfJs,
   prepareDocuments,
   resetPdfJsCacheForTest,
@@ -67,4 +68,10 @@ test('classifyFile, chunkImageDataUris, and prepareDocuments handle txt and over
   assert.equal(docs.length, 1);
   assert.equal(docs[0]?.kind, 'txt');
   assert.equal(docs[0]?.text, 'Hello **Quorena**');
+});
+
+test('cleanExtractedPageText collapses TOC dot-leaders and repeated separators cleanly', () => {
+  const dirty = '1.1 Stack ADT . . . . . . . . . . 17   1.2 Queue ADT ........ 24   ____   ------';
+  const cleaned = cleanExtractedPageText(dirty);
+  assert.equal(cleaned, '1.1 Stack ADT 17 1.2 Queue ADT 24');
 });

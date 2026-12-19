@@ -206,8 +206,24 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       } else if (created.jobId) {
         const jobId = created.jobId;
         let tick = null;
+        let transportRetries = 0;
+        const MAX_TRANSPORT_RETRIES = 3;
         while (mountedRef.current && !timedOut) {
-          tick = await runForgeTick({ jobId, idToken });
+          try {
+            tick = await runForgeTick({ jobId, idToken });
+            transportRetries = 0;
+          } catch (tickErr) {
+            const msg = tickErr instanceof Error ? tickErr.message : String(tickErr);
+            const isTransientTransport =
+              /unexpected response|failed to fetch|load failed|networkerror|network error|504|502|503/i.test(msg);
+            if (isTransientTransport && transportRetries < MAX_TRANSPORT_RETRIES && mountedRef.current && !timedOut) {
+              transportRetries++;
+              setExtractionDetail(`AI Forge reconnecting (${transportRetries}/${MAX_TRANSPORT_RETRIES})...`);
+              await new Promise(r => setTimeout(r, 2500));
+              continue;
+            }
+            throw tickErr;
+          }
           if (tick.status === 'done' || tick.status === 'failed' || tick.status === 'not_found') break;
           if (!mountedRef.current || timedOut) break;
           setExtractionDetail(tick.progressNote && tick.progressNote !== 'Working…'
@@ -331,6 +347,9 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       } else if (raw.includes("FORGE_OTHER")) {
         msg = "The AI could not produce questions this round. Please retry in a moment.";
         failedStep = 2; guidance = 'Retry generation; if it persists, try fewer questions or smaller files.';
+      } else if (/unexpected response|FUNCTION_INVOCATION_TIMEOUT|504/i.test(raw)) {
+        msg = "The AI server took too long to respond on that batch. Click Retry to resume with 5 questions or a smaller section.";
+        failedStep = 2; guidance = 'Click Retry or reduce to 5 questions.';
       } else if (raw.includes("TIMEOUT:") || raw.includes("timed out") || raw.includes("timed out after") || raw.includes("FORGE_TIMEOUT")) {
         const timeoutMatch = raw.match(/exceeded\s*(\d+)ms/i);
         const secHint = timeoutMatch ? ` after ${Math.round(parseInt(timeoutMatch[1],10)/1000)}s` : '';

@@ -4,6 +4,7 @@ import { runForgeTick } from '@/ai/flows/generate-quiz-pdf-flow';
 import { AI_JOB_RUNNING } from '@/lib/constants';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 // Phase 115C cron backstop for the async AI-forge job pipeline.
 //

@@ -49,10 +49,11 @@ import {
   isSafeImageDataUri,
   repairJson,
   sanitizePromptField,
+  selectPreferredForgeChunks,
 } from '@/ai/json-repair';
 
 const EXTRACTION_TIMEOUT_MS = 30000;
-const GEMINI_TIMEOUT_MS = 35000;
+const GEMINI_TIMEOUT_MS = 22000;
 const MAX_DOCX_DECOMPRESSED_BYTES = 20 * 1024 * 1024;
 
 const QuizQuestionOutputSchema = z.object({
@@ -1899,7 +1900,7 @@ export async function runForgeTick(input: RunForgeTickInput): Promise<ForgeTickO
     const remaining = job.questionCount - job.generatedCount;
     const requested = Math.min(FORGE_TICK_QA, remaining);
 
-    const chunks = chunkText(payload.text, FORGE_TEXT_CHUNK);
+    const chunks = selectPreferredForgeChunks(chunkText(payload.text, FORGE_TEXT_CHUNK));
     const safeImages = payload.imageDataUris.filter(isSafeImageDataUri);
     const IMAGE_BATCH_SIZE = 8;
     const imageBatches = safeImages.length > 0 && chunks.length === 0

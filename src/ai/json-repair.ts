@@ -186,3 +186,37 @@ export function chunkText(text: string, maxChunkSize: number): string[] {
   flushCurrent();
   return chunks;
 }
+
+/**
+ * Returns true when a text chunk consists predominantly of Table-of-Contents /
+ * syllabus index entries (repeated dot-leaders or numbered headings followed by
+ * bare page numbers) rather than substantive instructional content.
+ */
+export function isTocHeavyChunk(chunk: string): boolean {
+  const trimmed = chunk.trim();
+  if (trimmed.length < 200) return false;
+
+  const dotLeaders = (trimmed.match(/(?:\.\s*){4,}/g) || []).length;
+  if (dotLeaders >= 8) {
+    const nonLeaderLength = trimmed.replace(/(?:\.\s*){4,}/g, ' ').trim().length;
+    if (dotLeaders * 12 >= nonLeaderLength * 0.25) return true;
+  }
+
+  const tocEntryMatches = trimmed.match(/(?:^|\s)\d+(?:\.\d+)*\s+[^.!?\n]{3,90}?\s+\d{1,4}(?=\s|$)/g) || [];
+  if (tocEntryMatches.length >= 10) {
+    const matchedChars = tocEntryMatches.reduce((sum, m) => sum + m.length, 0);
+    if (matchedChars / trimmed.length >= 0.45) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Filters out Table-of-Contents-only chunks when substantive body chunks exist
+ * so textbooks don't spend AI calls generating questions from page numbers.
+ */
+export function selectPreferredForgeChunks(chunks: string[]): string[] {
+  if (chunks.length <= 1) return chunks;
+  const substantive = chunks.filter((c) => !isTocHeavyChunk(c));
+  return substantive.length > 0 ? substantive : chunks;
+}

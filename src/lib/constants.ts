@@ -194,22 +194,22 @@ export const AI_JOB_CANCELLED: AiJobStatus = 'cancelled';
 // the same budget for a predictable, chunked pacing.
 export const FORGE_TICK_QA = 5;
 
-// Text window fed to Gemini per text tick (matches MAX_CHUNK in the flow).
-export const FORGE_TEXT_CHUNK = 40000;
+// Text window fed to Gemini per text tick (~4k tokens -> fast response well under 60s).
+export const FORGE_TEXT_CHUNK = 16000;
 
 // After this many consecutive failed ticks the job is marked 'failed'.
-export const FORGE_MAX_CONSECUTIVE_FAILURES = 4;
+export const FORGE_MAX_CONSECUTIVE_FAILURES = 5;
 
 // Backoff when a tick fails (quota or timeout) — the next tick is not
 // attemptable until now + backoff.
 export const FORGE_QUOTA_BACKOFF_MS = 60 * 1000;
-export const FORGE_TIMEOUT_BACKOFF_MS = 20 * 1000;
+export const FORGE_TIMEOUT_BACKOFF_MS = 4 * 1000;
 export const FORGE_GENERIC_BACKOFF_MS = 10 * 1000;
 
 // Lease for the single-writer guarantee: a job can only be ticked by one
 // caller at a time. Busy callers receive retryAfterMs; after LEASE_STALE_MS
 // a fresh worker may reclaim the lease (crash recovery without a stuck job).
-export const FORGE_LEASE_MS = 55 * 1000;
+export const FORGE_LEASE_MS = 40 * 1000;
 export const FORGE_LEASE_STALE_MS = 3 * 60 * 1000;
 
 // Absolute cap on tick count so a model that repeatedly under-delivers cannot
