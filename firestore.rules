@@ -201,9 +201,12 @@ service cloud.firestore {
       // executive workspace/search/analytics) go through the Admin SDK, so
       // commanders have no client-side read need — preventing roster enumeration.
       allow read: if isOwner(userId) || isExecutive();
-      // User provisioning is server-only (Admin SDK via /api/admin/users or
-      // admin scripts); clients can never self-create accounts.
-      allow create: if false;
+      // User provisioning for Quorena (gladiator/commander/executive) is server-only
+      // via Admin SDK (/api/admin/users). Keep ONLY 'candidate' self-create allowed
+      // for the separate SIH-26242 RPL hackathon branch sharing studio-4092189688-c74a7.
+      allow create: if isOwner(userId)
+        && request.resource.data.role == 'candidate'
+        && request.resource.data.keys().hasOnly(['name', 'email', 'avatar', 'role', 'onboarding_complete']);
       // Owners may only update their display name and avatar, and mark onboarding complete. Role, email,
       // mustChangePassword, disabled and all other fields are server-only.
       allow update: if isOwner(userId)
@@ -559,6 +562,37 @@ service cloud.firestore {
   match /{path=**}/participants/{userId} {
     allow get: if request.auth != null && (request.auth.uid == userId || resource.data.user_id == request.auth.uid);
     allow list: if request.auth != null && resource.data.user_id == request.auth.uid;
+  }
+
+  // ============================================================
+  // SIH-26242 RPL TRACK — preserved on shared studio-4092189688-c74a7 Firebase project
+  // ============================================================
+  match /rpl_workers/{workerId} {
+    allow read: if isSignedIn() && (request.auth.uid == workerId || isCommander() || isExecutive());
+    allow create: if isSignedIn() && request.auth.uid == workerId;
+    allow update: if isSignedIn() && (request.auth.uid == workerId || isExecutive());
+  }
+  match /rpl_assessments/{assessmentId} {
+    allow read: if isSignedIn() && (isCommander() || isExecutive() || request.auth.uid == resource.data.workerId);
+    allow create, update: if isCommander() || isExecutive();
+  }
+  match /rpl_assessments/{assessmentId}/items/{itemId} {
+    allow read: if isSignedIn() && (isCommander() || isExecutive());
+    allow write: if isCommander();
+  }
+  match /rpl_consistency/{packId} {
+    allow read: if isSignedIn();
+    allow write: if isExecutive();
+  }
+  match /rpl_certifications/{workerId} {
+    allow read: if isSignedIn() && (request.auth.uid == workerId || isCommander() || isExecutive());
+    allow write: if isExecutive();
+  }
+  match /rpl_forge_cache/{hash} {
+    allow read, write: if false;
+    match /{document=**} {
+      allow read, write: if false;
+    }
   }
   }
 }
