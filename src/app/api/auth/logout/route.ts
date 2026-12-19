@@ -25,7 +25,7 @@ export async function POST(req: NextRequest) {
     }
 
     const ip = getClientIp(req);
-    const rateLimitResponse = await enforceRateLimit(`auth:logout:${ip}`, Limits.WRITE_PER_USER, {
+    const rateLimitResponse = await enforceRateLimit(`auth:logout:${ip}`, Limits.SESSION_SYNC_PER_IP, {
       actor: ip,
       target: 'auth:logout',
     });

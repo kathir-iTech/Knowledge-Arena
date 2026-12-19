@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 
 const BASE_URL = process.env.QA_BASE_URL || 'http://127.0.0.1:3456';
@@ -14,8 +16,15 @@ async function signIn(page: Page, email: string, password: string, expectedUrl: 
 test.describe('Multi-Role Emulator E2E (Commander + Gladiator + CAT + Squads + Co-Edit)', () => {
   test.skip(!IS_EMULATOR, 'Requires NEXT_PUBLIC_FIREBASE_EMULATOR=true with live Auth/Firestore/RTDB emulators');
 
-  test('Commander co-edit presence, WaitingRoom squads + CAT toggle, Gladiator live HMAC submit & Squad podium', async ({ browser }) => {
+  test('Commander co-edit presence, WaitingRoom squads + CAT toggle, Gladiator live HMAC submit & Squad podium', async ({ browser }, testInfo) => {
     test.setTimeout(120_000);
+    if (testInfo.retry > 0) {
+      execFileSync(
+        process.execPath,
+        [join(process.cwd(), 'node_modules', 'tsx', 'dist', 'cli.mjs'), 'scripts/seed-demo.ts'],
+        { cwd: process.cwd(), env: process.env, stdio: 'inherit' }
+      );
+    }
     const commanderCtx = await browser.newContext();
     const gladiatorCtx = await browser.newContext();
     const commanderPage = await commanderCtx.newPage();

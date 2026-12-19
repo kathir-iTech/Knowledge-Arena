@@ -34,6 +34,45 @@ const PROFILE_TIMEOUT_MS = 15000;
 const AUTH_OP_TIMEOUT_MS = 15000;
 const UNRECOGNIZED_ACCOUNT_MSG = 'Account not recognized — contact your Executive or Commander';
 const DISABLED_ACCOUNT_MSG = 'This account has been disabled. Contact your Executive or Commander.';
+const SESSION_SYNC_STORAGE_KEY = 'quorena_session_sync';
+const SESSION_SYNC_TTL_MS = 10 * 60 * 1000;
+
+function hasRecentTabSessionSync(uid: string): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const raw = window.sessionStorage.getItem(SESSION_SYNC_STORAGE_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { uid?: unknown; at?: unknown };
+    return (
+      parsed.uid === uid &&
+      typeof parsed.at === 'number' &&
+      Date.now() - parsed.at < SESSION_SYNC_TTL_MS
+    );
+  } catch {
+    return false;
+  }
+}
+
+function markTabSessionSynced(uid: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(
+      SESSION_SYNC_STORAGE_KEY,
+      JSON.stringify({ uid, at: Date.now() })
+    );
+  } catch {
+    // ignore storage quota / private browsing errors
+  }
+}
+
+function clearTabSessionSynced(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(SESSION_SYNC_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -216,8 +255,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const currentUser = auth?.currentUser;
       if (!currentUser) return false;
+      const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
+      const isAuthEntryRoute =
+        pathname === '/' || pathname === '/login' || pathname === '/force-password-change';
+      if (!forceRefresh && !isAuthEntryRoute && hasRecentTabSessionSync(currentUser.uid)) {
+        return true;
+      }
       const idToken = await currentUser.getIdToken(forceRefresh);
       if (!forceRefresh && lastSyncedTokenRef.current === idToken) {
+        markTabSessionSynced(currentUser.uid);
         return true;
       }
       if (sessionSyncPromiseRef.current) {
@@ -225,16 +271,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       const p = (async () => {
         try {
-          const res = await fetch('/api/auth/session', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'same-origin',
-            body: JSON.stringify({ idToken }),
-          });
-          if (res.ok) {
-            lastSyncedTokenRef.current = idToken;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const res = await fetch('/api/auth/session', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              credentials: 'same-origin',
+              body: JSON.stringify({ idToken }),
+            });
+            if (res.ok) {
+              lastSyncedTokenRef.current = idToken;
+              markTabSessionSynced(currentUser.uid);
+              return true;
+            }
+            if ((res.status === 429 || res.status >= 500) && attempt === 0) {
+              const retryAfterSec = Number(res.headers.get('Retry-After'));
+              const delayMs = Number.isFinite(retryAfterSec)
+                ? Math.min(2500, Math.max(400, retryAfterSec * 500))
+                : 600;
+              await new Promise(resolve => setTimeout(resolve, delayMs));
+              continue;
+            }
+            return false;
           }
-          return res.ok;
+          return false;
         } catch {
           return false;
         } finally {
@@ -267,7 +326,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       // Wait for the server HTTP-only __session cookie before exposing `user` so
       // ClientLayout's portal redirect never hits Next middleware before the cookie commits.
-      await syncSessionCookie(false);
+      const synced = await syncSessionCookie(false);
+      if (!synced) {
+        clearTabSessionSynced();
+        if (auth) { void signOut(auth).catch(() => {}); }
+        setUser(null);
+        setAuthError('Sign-in failed — please try again');
+        return;
+      }
       setUser(profile);
       setAuthError(null);
     } catch (err) {
@@ -292,7 +358,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         authTimeoutRef.current = null;
       }
     }
-  }, [firestore, user, loadProvisionedProfile, syncSessionCookie]);
+  }, [auth, firestore, user, loadProvisionedProfile, syncSessionCookie]);
 
   useEffect(() => {
     if (!auth) return;
@@ -358,6 +424,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const normalizedInput = credentials.email.trim();
     const email = mapStaffIdToEmail(normalizedInput);
     try {
+      clearTabSessionSynced();
+      lastSyncedTokenRef.current = null;
       await withTimeout(checkRateLimit('login', email), AUTH_OP_TIMEOUT_MS, 'Rate limit check');
       await withTimeout(signInWithEmailAndPassword(auth, email, credentials.password), AUTH_OP_TIMEOUT_MS, 'Sign in');
 
@@ -416,7 +484,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         throw new Error(UNRECOGNIZED_ACCOUNT_MSG);
       }
 
-      await syncSessionCookie(false);
+      const synced = await syncSessionCookie(false);
+      if (!synced) {
+        await signOut(auth).catch(() => {});
+        clearTabSessionSynced();
+        setAuthError('Sign-in failed — please try again');
+        throw new Error('Sign-in failed — please try again');
+      }
     } catch (error: unknown) {
       const errCode = (error as { code?: string })?.code || '';
       if (errCode === 'auth/wrong-password' || errCode === 'auth/invalid-credential' || errCode === 'auth/user-not-found') {
@@ -467,6 +541,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const logout = async () => {
     if (!auth) return;
     setAuthError(null);
+    clearTabSessionSynced();
+    lastSyncedTokenRef.current = null;
     if (authTimeoutRef.current) {
       clearTimeout(authTimeoutRef.current);
       authTimeoutRef.current = null;

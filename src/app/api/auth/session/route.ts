@@ -20,7 +20,7 @@ export async function POST(req: NextRequest) {
     }
 
     const ip = getClientIp(req);
-    const rateLimitResponse = await enforceRateLimit(`auth:session:${ip}`, Limits.WRITE_PER_USER, {
+    const rateLimitResponse = await enforceRateLimit(`auth:session:${ip}`, Limits.SESSION_SYNC_PER_IP, {
       actor: ip,
       target: 'auth:session',
     });

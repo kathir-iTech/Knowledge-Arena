@@ -94,7 +94,12 @@ export function ClientLayout({ children }: { children: React.ReactNode }) {
         redirecting.current = target;
         router.replace(target);
       }
-      return;
+      const retryTimer = setTimeout(() => {
+        if (redirecting.current === target) {
+          redirecting.current = null;
+        }
+      }, 4000);
+      return () => clearTimeout(retryTimer);
     }
 
     redirecting.current = null;
