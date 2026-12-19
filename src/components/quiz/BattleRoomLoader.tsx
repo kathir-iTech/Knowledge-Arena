@@ -48,10 +48,10 @@ function StartingScreen({ quizId, startedAt }: { quizId: string; startedAt?: num
   }, [quizId]);
 
   useEffect(() => {
-    // Anchor activation to server startedAt + STARTING_TRANSITION_MS (+150ms
+    // Anchor activation to server startedAt + STARTING_TRANSITION_MS (+350ms
     // buffer for clock/timer jitter) so /api/battle/activate never rejects
     // early with 409 "Battle has not finished its starting countdown yet".
-    const targetAt = (startedAt ?? Date.now()) + STARTING_TRANSITION_MS + 150;
+    const targetAt = (startedAt ?? Date.now()) + STARTING_TRANSITION_MS + 350;
     const updateCountdown = () => {
       const remainingMs = Math.max(0, targetAt - Date.now());
       setCountdown(Math.ceil(remainingMs / 1000));

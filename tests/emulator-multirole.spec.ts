@@ -79,6 +79,7 @@ test.describe('Multi-Role Emulator E2E (Commander + Gladiator + CAT + Squads + C
       await gladiatorPage.locator('button[aria-label^="Option A:"]').click();
       const submitRes = await submitPromise;
       expect(submitRes.status()).toBe(200);
+      await gladiatorPage.waitForTimeout(500);
 
       // 6. Commander ends the battle -> both see Results + Final Squad Standings
       await commanderPage.getByRole('button', { name: 'End Battle' }).click();
