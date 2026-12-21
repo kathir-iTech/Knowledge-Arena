@@ -338,29 +338,31 @@ export function BattleReplay({ questions, participants, timeline = [], engagemen
             {useQuestionSteps ? `Q ${tIdx}/${questions.length}` : `t ${tIdx + 1}/${totalTicks} · ${formatTime(t)}`}
           </Badge>
         </div>
-        <p className="text-[11px] text-muted-foreground mt-1 font-mono">
-          State(t) = State(0) + Σ Δe<sub>k</sub>·I(t<sub>k</sub> ≤ t) · read-only, no writes
+        <p className="text-xs text-muted-foreground mt-1">
+          Step through each submission, score update, and leaderboard shift from this finished battle.
         </p>
       </CardHeader>
       <CardContent className="pt-4 space-y-4">
         {/* Transport controls */}
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="icon" onClick={() => setTIdx(0)} disabled={tIdx === 0} aria-label="Restart replay">
-            <RotateCcw className="w-4 h-4" />
-          </Button>
-          <Button variant="outline" size="icon" onClick={() => setTIdx(v => Math.max(0, v - 1))} disabled={tIdx === 0} aria-label="Previous event">
-            <StepBack className="w-4 h-4" />
-          </Button>
-          <Button variant="outline" size="icon" onClick={() => setPlaying(p => !p)} disabled={maxIdx === 0} aria-label={playing ? 'Pause replay' : 'Play replay'}>
-            {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-          </Button>
-          <Button variant="outline" size="icon" onClick={() => setTIdx(v => Math.min(maxIdx, v + 1))} disabled={tIdx >= maxIdx} aria-label="Next event">
-            <StepForward className="w-4 h-4" />
-          </Button>
-          <div className="flex-1 px-2">
-            <Slider value={[tIdx]} min={0} max={Math.max(0, maxIdx)} step={1} onValueChange={v => { setPlaying(false); setTIdx(v[0]); }} aria-label="Replay time scrubber" />
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+          <div className="flex items-center gap-1.5 shrink-0">
+            <Button variant="outline" size="icon" onClick={() => setTIdx(0)} disabled={tIdx === 0} aria-label="Restart replay">
+              <RotateCcw className="w-4 h-4" />
+            </Button>
+            <Button variant="outline" size="icon" onClick={() => setTIdx(v => Math.max(0, v - 1))} disabled={tIdx === 0} aria-label="Previous event">
+              <StepBack className="w-4 h-4" />
+            </Button>
+            <Button variant="outline" size="icon" onClick={() => setPlaying(p => !p)} disabled={maxIdx === 0} aria-label={playing ? 'Pause replay' : 'Play replay'}>
+              {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+            </Button>
+            <Button variant="outline" size="icon" onClick={() => setTIdx(v => Math.min(maxIdx, v + 1))} disabled={tIdx >= maxIdx} aria-label="Next event">
+              <StepForward className="w-4 h-4" />
+            </Button>
           </div>
-          <span className="text-[11px] font-mono text-muted-foreground w-12 text-right tabular-nums">{progressPct}%</span>
+          <div className="order-last w-full sm:order-none sm:flex-1 sm:w-auto flex items-center gap-2 px-1 sm:px-2">
+            <Slider value={[tIdx]} min={0} max={Math.max(0, maxIdx)} step={1} onValueChange={v => { setPlaying(false); setTIdx(v[0]); }} aria-label="Replay time scrubber" />
+            <span className="text-[11px] font-mono text-muted-foreground w-10 text-right tabular-nums shrink-0">{progressPct}%</span>
+          </div>
         </div>
 
         {/* Rank trajectories */}

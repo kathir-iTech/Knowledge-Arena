@@ -33,7 +33,7 @@ import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import { BulkSelection, BulkSelectionCheckbox } from '@/components/ui/bulk-selection';
 
-const COMMANDER_DOMAIN = 'knowledgearena.app';
+const COMMANDER_DOMAIN = 'quorena.app';
 
 interface Commander {
   uid: string;
@@ -440,16 +440,16 @@ export default function CommanderManagementPage() {
         <div className="space-y-2">
           {filtered.map(c => (
             <Card key={c.uid} className={cn(c.deleted && 'opacity-60')}>
-              <CardContent className="flex items-center justify-between py-4">
+              <CardContent className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-4">
                 <div className="flex items-center gap-3 min-w-0 flex-1">
                   <BulkSelectionCheckbox id={c.uid} selectedIds={selectedIds} onSelectionChange={setSelectedIds} />
                   <div className="flex items-center justify-center w-10 h-10 rounded-full bg-primary/10 shrink-0">
                     <Shield className="w-5 h-5 text-primary" />
                   </div>
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <button
                       onClick={() => router.push(`/executive/commanders/${c.uid}`)}
-                      className="font-medium truncate group-hover:text-primary transition-colors hover:text-primary hover:underline underline-offset-2 text-left"
+                      className="font-medium truncate block max-w-full group-hover:text-primary transition-colors hover:text-primary hover:underline underline-offset-2 text-left"
                       title="View profile"
                     >
                       {c.displayName}
@@ -464,7 +464,7 @@ export default function CommanderManagementPage() {
                     </p>
                   </div>
                 </div>
-                <div className="hidden md:flex items-center gap-4 text-sm text-muted-foreground mx-4">
+                <div className="hidden lg:flex items-center gap-4 text-sm text-muted-foreground mx-4 shrink-0">
                   <span className="flex items-center gap-1">
                     <Swords className="w-3.5 h-3.5" />
                     {c.arenaCount ?? 0} arenas
@@ -478,7 +478,7 @@ export default function CommanderManagementPage() {
                     {c.lastActive ? formatDate(c.lastActive) : 'Never'}
                   </span>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center justify-end gap-1.5 sm:gap-2 shrink-0 flex-wrap">
                   <Button
                     variant="ghost"
                     size="sm"

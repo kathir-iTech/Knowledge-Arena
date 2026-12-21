@@ -4,6 +4,7 @@ import {
   classifyFile,
   chunkImageDataUris,
   cleanExtractedPageText,
+  compactFullDocumentPages,
   getPdfJs,
   prepareDocuments,
   resetPdfJsCacheForTest,
@@ -74,4 +75,16 @@ test('cleanExtractedPageText collapses TOC dot-leaders and repeated separators c
   const dirty = '1.1 Stack ADT . . . . . . . . . . 17   1.2 Queue ADT ........ 24   ____   ------';
   const cleaned = cleanExtractedPageText(dirty);
   assert.equal(cleaned, '1.1 Stack ADT 17 1.2 Queue ADT 24');
+});
+
+test('compactFullDocumentPages strips repeated headers and keeps start-to-end coverage', () => {
+  const header = 'PSG iTech 25CS301 Study Guide ';
+  const topics = ['Arrays', 'Lists', 'Stacks', 'Queues', 'Trees', 'AVL', 'Heaps', 'Hashing', 'Graphs', 'BFS', 'DFS', 'Sorting', 'Search', 'Recurrence', 'BigO', 'ADT', 'Sparse', 'Poly', 'Deque', 'MST'];
+  const pages = topics.map((t, i) => `${header}${t} chapter ${'x'.repeat(200)} EndPage${i + 1}`);
+  const result = compactFullDocumentPages(pages, 1500);
+  assert.equal(result.compacted, true);
+  assert.ok(result.text.includes('Arrays chapter'), 'should keep opening chapter');
+  assert.ok(result.text.includes('MST chapter'), 'should keep final chapter');
+  assert.ok(!result.text.includes('PSG iTech 25CS301 Study Guide'), 'should strip repeated running header');
+  assert.ok(result.text.length <= 1500);
 });

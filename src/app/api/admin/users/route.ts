@@ -823,7 +823,7 @@ export async function DELETE(req: NextRequest) {
     if (targetRole === 'commander') {
       await getAdminDb().collection('users').doc(uid).set({
         displayName: 'Deleted Commander',
-        email: `deleted_${uid.slice(0, 8)}@knowledgearena.app`,
+        email: `deleted_${uid.slice(0, 8)}@quorena.app`,
         role: 'commander',
         disabled: true,
         deleted: true,

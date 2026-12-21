@@ -73,8 +73,8 @@ interface PdfDocument {
   getPage(n: number): Promise<PdfPage>;
 }
 
-const MAX_TEXT_PAGES = 100;
-const MAX_TEXT_CHARS = 120000;
+const MAX_TEXT_PAGES = 1000;
+const MAX_TEXT_CHARS = 450000;
 const MAX_SCANNED_PAGE_IMAGES = 6;
 const SCAN_TEXT_THRESHOLD = 20;
 const RENDER_LONG_SIDE = 1600;
@@ -181,6 +181,80 @@ export function cleanExtractedPageText(raw: string): string {
     .trim();
 }
 
+/**
+ * Compacts a list of extracted PDF pages to fit within `maxChars` while
+ * preserving balanced coverage from the first chapter through the final page
+ * (instead of truncating at page 100 or page 10).
+ */
+export function compactFullDocumentPages(pages: string[], maxChars: number): { text: string; compacted: boolean; sampledPages: number } {
+  const nonEmpty = pages.map((p) => p.trim()).filter(Boolean);
+  if (nonEmpty.length === 0) return { text: '', compacted: false, sampledPages: 0 };
+
+  // Strip exact repeated running headers/footers (shared leading/trailing word prefixes appearing on >= 40% of pages).
+  let cleanedPages = nonEmpty;
+  if (nonEmpty.length >= 6) {
+    const threshold = Math.max(4, Math.floor(nonEmpty.length * 0.4));
+    const headCounts = new Map<string, number>();
+    const tailCounts = new Map<string, number>();
+    for (const p of nonEmpty) {
+      const words = p.split(/\s+/);
+      for (const n of [3, 4, 5, 6, 8]) {
+        if (words.length > n) {
+          const head = words.slice(0, n).join(' ');
+          if (head.length >= 12) headCounts.set(head, (headCounts.get(head) || 0) + 1);
+          const tail = words.slice(-n).join(' ');
+          if (tail.length >= 12) tailCounts.set(tail, (tailCounts.get(tail) || 0) + 1);
+        }
+      }
+    }
+    const noisyHeads = [...headCounts.entries()]
+      .filter(([, c]) => c >= threshold)
+      .map(([s]) => s)
+      .sort((a, b) => b.length - a.length);
+    const noisyTails = [...tailCounts.entries()]
+      .filter(([, c]) => c >= threshold)
+      .map(([s]) => s)
+      .sort((a, b) => b.length - a.length);
+
+    if (noisyHeads.length > 0 || noisyTails.length > 0) {
+      cleanedPages = nonEmpty.map((p) => {
+        let out = p;
+        for (const h of noisyHeads) {
+          if (out.startsWith(h)) { out = out.slice(h.length).trim(); break; }
+        }
+        for (const t of noisyTails) {
+          if (out.endsWith(t)) { out = out.slice(0, -t.length).trim(); break; }
+        }
+        return out;
+      }).filter(Boolean);
+    }
+  }
+
+  const joined = cleanedPages.join('\n\n');
+  if (joined.length <= maxChars) {
+    return { text: joined, compacted: false, sampledPages: cleanedPages.length };
+  }
+
+  // Spread budget evenly across the entire document so early, middle, and late units are all covered.
+  const perPageBudget = Math.max(120, Math.floor((maxChars - cleanedPages.length * 2) / cleanedPages.length));
+  if (perPageBudget >= 350) {
+    const trimmed = cleanedPages.map((p) => (p.length > perPageBudget ? p.slice(0, perPageBudget).trim() : p));
+    const result = sliceTextByChars(trimmed.join('\n\n'), maxChars);
+    return { text: result, compacted: true, sampledPages: cleanedPages.length };
+  }
+
+  // Extremely large document: select evenly spaced pages across the entire range.
+  const avgLen = Math.min(2000, Math.max(400, Math.floor(joined.length / cleanedPages.length)));
+  const targetCount = Math.max(1, Math.min(cleanedPages.length, Math.floor(maxChars / (avgLen + 2))));
+  const selected: string[] = [];
+  for (let i = 0; i < targetCount; i++) {
+    const idx = Math.min(cleanedPages.length - 1, Math.floor((i * (cleanedPages.length - 1)) / Math.max(1, targetCount - 1)));
+    const p = cleanedPages[idx];
+    selected.push(p.length > avgLen ? p.slice(0, avgLen).trim() : p);
+  }
+  return { text: sliceTextByChars(selected.join('\n\n'), maxChars), compacted: true, sampledPages: targetCount };
+}
+
 async function renderScannedPage(page: PdfPage, pageNumber: number): Promise<string> {
   try {
     const base = page.getViewport({ scale: 1 });
@@ -257,12 +331,12 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
   const scannedPageCap = Math.max(0, Math.min(MAX_SCANNED_PAGE_IMAGES, remainingImageSlots));
   const textByPage: string[] = [];
   const imageDataUris: string[] = [];
-  let truncated = false;
   let scannedTruncated = false;
-  let textChars = 0;
 
   for (let pageNumber = 1; pageNumber <= totalPages; pageNumber++) {
-    onProgress(totalPages > 1 ? `Reading page ${pageNumber} of ${totalPages}...` : `Reading ${file.name}...`);
+    if (pageNumber === 1 || pageNumber % 10 === 0 || pageNumber === totalPages) {
+      onProgress(totalPages > 1 ? `Reading page ${pageNumber} of ${totalPages}...` : `Reading ${file.name}...`);
+    }
 
     const page = await doc.getPage(pageNumber);
     let pageText = '';
@@ -289,13 +363,6 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
         scannedTruncated = true;
       }
     } else {
-      textChars += pageText.length;
-      if (textChars > MAX_TEXT_CHARS) {
-        const room = MAX_TEXT_CHARS - (textChars - pageText.length);
-        textByPage.push(pageText.slice(0, Math.max(0, room)));
-        truncated = true;
-        break;
-      }
       textByPage.push(pageText);
     }
   }
@@ -304,16 +371,15 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
     await loadingTask.destroy();
   } catch {}
 
-  if (pageCount > MAX_TEXT_PAGES) truncated = true;
-  const anyTruncated = truncated || scannedTruncated;
-
-  const text = sliceTextByChars(textByPage.join('\n\n'), MAX_TEXT_CHARS);
+  const { text, compacted, sampledPages } = compactFullDocumentPages(textByPage, MAX_TEXT_CHARS);
+  const pageCapHit = pageCount > MAX_TEXT_PAGES;
+  const anyTruncated = compacted || pageCapHit || scannedTruncated;
 
   let truncatedNote: string | undefined;
-  if (truncated) {
-    truncatedNote = `Used ${textByPage.length} of ${pageCount} pages (first ~${Math.round(MAX_TEXT_CHARS / 1000)}k characters).`;
-  } else if (pageCount > MAX_TEXT_PAGES) {
-    truncatedNote = `Only the first ${MAX_TEXT_PAGES} pages of this ${pageCount}-page document were used.`;
+  if (compacted) {
+    truncatedNote = `Full document scanned (${pageCount} pages); balanced ${sampledPages} sections (~${Math.round(MAX_TEXT_CHARS / 1000)}k chars) across start to end.`;
+  } else if (pageCapHit) {
+    truncatedNote = `First ${MAX_TEXT_PAGES} pages of this ${pageCount}-page document were used.`;
   } else if (scannedTruncated) {
     truncatedNote = scannedPageCap > 0
       ? `Only the first ${scannedPageCap} scanned page(s) were analyzed as images.`

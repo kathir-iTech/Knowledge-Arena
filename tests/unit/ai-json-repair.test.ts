@@ -7,6 +7,7 @@ import {
   chunkText,
   isTocHeavyChunk,
   selectPreferredForgeChunks,
+  spreadChunkIndex,
 } from '@/ai/json-repair';
 
 test('repairJson strips markdown prose/fences and preserves apostrophes inside double-quoted JSON strings', () => {
@@ -64,4 +65,13 @@ test('isTocHeavyChunk and selectPreferredForgeChunks skip TOC dot-leader chunks 
   assert.equal(isTocHeavyChunk(bodyChunk), false);
   assert.deepEqual(selectPreferredForgeChunks([tocChunk, bodyChunk]), [bodyChunk]);
   assert.deepEqual(selectPreferredForgeChunks([tocChunk, tocChunk]), [tocChunk, tocChunk]);
+});
+
+test('spreadChunkIndex visits every chunk evenly across the document before repeating', () => {
+  const total = 10;
+  const visited = Array.from({ length: total }, (_, i) => spreadChunkIndex(i, total));
+  assert.equal(new Set(visited).size, total);
+  assert.equal(visited[0], 0);
+  assert.ok(visited[1] > 1, `expected jump across document, got ${visited[1]}`);
+  assert.equal(spreadChunkIndex(0, 1), 0);
 });

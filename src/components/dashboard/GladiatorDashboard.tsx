@@ -219,12 +219,12 @@ export default function GladiatorDashboard({ initialRoomCode }: { initialRoomCod
     <div className="page-container safe-bottom animate-in">
       {/* Header — personalized greeting */}
       <header className="page-section safe-top">
-        <div className="flex items-center justify-between">
-          <div className="space-y-1">
-            <h1 className="text-page-title font-headline tracking-tight">{greeting}, {displayName}.</h1>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1 min-w-0">
+            <h1 className="text-page-title font-headline tracking-tight break-words">{greeting}, {displayName}.</h1>
             <p className="text-base text-muted-foreground">Ready for your next battle?</p>
           </div>
-          <Button variant="outline" size="sm" asChild>
+          <Button variant="outline" size="sm" asChild className="w-fit shrink-0">
             <Link href="/gladiator/profile"><UserCircle className="mr-2 h-4 w-4" /> Profile</Link>
           </Button>
         </div>
@@ -281,9 +281,9 @@ export default function GladiatorDashboard({ initialRoomCode }: { initialRoomCod
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-success opacity-60" />
                 <span className="relative inline-flex rounded-full h-4 w-4 bg-success" />
               </span>
-              <div className="flex-1">
+              <div className="flex-1 min-w-0">
                 <p className="text-sm font-semibold text-success">Active Battle</p>
-                <p className="text-sm text-success/80 font-medium">{dashboardData.activeBattle.title}</p>
+                <p className="text-sm text-success/80 font-medium truncate">{dashboardData.activeBattle.title}</p>
                 <p className="text-xs text-success/60 mt-0.5">Tap to rejoin</p>
               </div>
               <div className="flex items-center gap-2 text-success/80 text-sm font-medium group-hover:gap-3 transition-all duration-300">

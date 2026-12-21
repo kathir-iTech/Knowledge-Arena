@@ -113,6 +113,8 @@ export const COLLECTIONS = {
   // V1.2 AI Forge version snapshots & Gladiator achievement milestones.
   QUIZ_GENERATIONS: 'quiz_generations',
   ACHIEVEMENTS: 'achievements',
+  // Commander-issued student invite codes (Admin SDK only).
+  INVITE_CODES: 'invite_codes',
 } as const;
 
 // Doc id of the single arena-internals document inside the config
@@ -168,7 +170,7 @@ export const MAX_QUESTION_LENGTH = 500;
 export const MIN_OPTION_LENGTH = 1;
 export const MAX_OPTION_LENGTH = 200;
 
-export const STAFF_EMAIL_DOMAIN = 'knowledgearena.app';
+export const STAFF_EMAIL_DOMAIN = 'quorena.app';
 
 // ── Async AI Forge job pipeline (Phase 115C) ─────────────────────────
 // The production failure (504 FUNCTION_INVOCATION_TIMEOUT) happens because a

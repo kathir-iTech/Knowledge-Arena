@@ -220,3 +220,21 @@ export function selectPreferredForgeChunks(chunks: string[]): string[] {
   const substantive = chunks.filter((c) => !isTocHeavyChunk(c));
   return substantive.length > 0 ? substantive : chunks;
 }
+
+/**
+ * Selects a chunk index spread evenly across the full document so multi-tick
+ * quizzes sample early, middle, and late chapters instead of only Unit 1.
+ */
+export function spreadChunkIndex(tickIndex: number, totalChunks: number): number {
+  if (totalChunks <= 1) return 0;
+  const idx = ((tickIndex % totalChunks) + totalChunks) % totalChunks;
+  // Find a stride coprime-friendly spread (~37% jump) or fall back to sequential for tiny docs.
+  if (totalChunks <= 2) return idx;
+  const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+  let stride = Math.max(2, Math.floor(totalChunks * 0.37));
+  while (stride < totalChunks && gcd(stride, totalChunks) !== 1) {
+    stride++;
+  }
+  if (gcd(stride, totalChunks) !== 1) stride = 1;
+  return (idx * stride) % totalChunks;
+}

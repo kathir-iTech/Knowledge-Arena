@@ -14,8 +14,9 @@ import { Badge } from '@/components/ui/badge';
 import { EmptyState } from '@/components/ui/empty-state';
 import { PageError } from '@/components/ui/page-error';
 import { Skeleton } from '@/components/ui/skeleton';
-import { PlusCircle, Swords, Search as SearchIcon, MoreHorizontal, Pencil, Copy, Trash2, Download, FileText, RefreshCw, Users, UserPlus, PlayCircle, Calendar, Shield, HelpCircle, Inbox, Star, TrendingUp, Clock, MessageSquare, BookOpen, Zap, ChevronRight } from 'lucide-react';
+import { PlusCircle, Swords, Search as SearchIcon, MoreHorizontal, Pencil, Copy, Trash2, Download, FileText, RefreshCw, Users, UserPlus, Ticket, PlayCircle, Calendar, Shield, HelpCircle, Inbox, Star, TrendingUp, Clock, MessageSquare, BookOpen, Zap, ChevronRight } from 'lucide-react';
 import { ProvisionAccountDialog } from '@/components/auth/ProvisionAccountDialog';
+import { InviteCodeManagerDialog } from '@/components/auth/InviteCodeManagerDialog';
 import { AiInsightsSummaryPanel } from '@/components/ai/AiInsightsSummaryPanel';
 import { useToast } from '@/hooks/use-toast';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
@@ -338,6 +339,7 @@ export default function CommanderDashboard() {
   const [filterKey, setFilterKey] = useState<FilterKey>('all');
   const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
   const [provisionOpen, setProvisionOpen] = useState(false);
+  const [inviteOpen, setInviteOpen] = useState(false);
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedQuery(searchQuery), 250);
     return () => clearTimeout(timer);
@@ -460,9 +462,9 @@ export default function CommanderDashboard() {
             </div>
             <h1 className="text-page-title font-headline tracking-tight">Battle Control</h1>
           </div>
-          <p className="text-base text-muted-foreground pl-[3.25rem]">Welcome back, {user?.name || 'Commander'}. Ready to create an arena?</p>
+          <p className="text-base text-muted-foreground sm:pl-[3.25rem]">Welcome back, {user?.name || 'Commander'}. Ready to create an arena?</p>
         </div>
-        <Button asChild size="lg" className="h-12 px-6 text-base font-semibold gap-2">
+        <Button asChild size="lg" className="h-12 px-6 text-base font-semibold gap-2 w-full sm:w-auto shrink-0">
           <Link href="/create-quiz"><PlusCircle className="h-4 w-4" aria-hidden="true" />Create Arena</Link>
         </Button>
       </header>
@@ -507,6 +509,17 @@ export default function CommanderDashboard() {
               <UserPlus className="w-3.5 h-3.5" />
             </div>
             Provision Gladiator
+          </button>
+          <button
+            type="button"
+            onClick={() => setInviteOpen(true)}
+            className="group flex items-center gap-2 px-3.5 py-2.5 rounded-[10px] border border-border/60 hover:border-primary/30 hover:bg-accent/30 hover:shadow-elevation-hover transition-all duration-300 ease-out text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+            aria-label="Invite Codes"
+          >
+            <div className="w-7 h-7 rounded-[8px] flex items-center justify-center shrink-0 transition-transform duration-300 ease-out group-hover:scale-110 text-primary bg-primary/10" aria-hidden="true">
+              <Ticket className="w-3.5 h-3.5" />
+            </div>
+            Invite Codes
           </button>
         </div>
       </section>
@@ -745,6 +758,12 @@ export default function CommanderDashboard() {
         onOpenChange={setProvisionOpen}
         defaultRole="gladiator"
         allowRoleSwitch={false}
+      />
+
+      <InviteCodeManagerDialog
+        open={inviteOpen}
+        onOpenChange={setInviteOpen}
+        defaultDomain={user?.institution_domain ?? null}
       />
     </div>
   );

@@ -438,3 +438,27 @@ export function tryGetGeminiApiKeySync(scope?: string): string | null {
   }
   return null;
 }
+
+/** Returns true if at least one configured Gemini API key is not currently in cooldown. */
+export function hasAvailableGeminiKey(): boolean {
+  return tryGetGeminiApiKeySync() !== null;
+}
+
+/** Returns the 0-based index of a configured key (-1 if not found). Never exposes key value. */
+export function getKeyIndex(apiKey: string): number {
+  return getConfiguredKeys().indexOf(apiKey);
+}
+
+/** Returns shortest remaining cooldown across all keys in ms (0 if any key is ready or none configured). */
+export function getShortestCooldownMs(): number {
+  const keys = getConfiguredKeys();
+  if (keys.length === 0) return 0;
+  const now = Date.now();
+  let minRemaining = Infinity;
+  for (const k of keys) {
+    const expiry = cooldowns.get(k);
+    if (expiry === undefined || expiry <= now) return 0;
+    minRemaining = Math.min(minRemaining, expiry - now);
+  }
+  return Number.isFinite(minRemaining) ? minRemaining : 0;
+}

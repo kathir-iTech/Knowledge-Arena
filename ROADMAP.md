@@ -1,6 +1,6 @@
 # Quorena — Long-Term Architecture Roadmap
 
-**Basis:** current architecture (Next.js App Router + Firebase Auth/Firestore/RTDB + Genkit/Gemini). Every item below fits the existing structures (collections, route patterns, services, flows) — nothing requires a platform rewrite. This roadmap is forward-looking; the live audit baseline is [`AUDIT.md`](./AUDIT.md) (superseding `FINAL_PROJECT_REPORT.md`), and the current security model lives in [`SECURITY.md`](./SECURITY.md).
+**Basis:** current architecture (Next.js App Router + Firebase Auth/Firestore/RTDB + Genkit/Gemini). Every item below fits the existing structures (collections, route patterns, services, flows) — nothing requires a platform rewrite. This roadmap is forward-looking; historical audit notes live in [`docs/archive/AUDIT.md`](./docs/archive/AUDIT.md), and the current security model lives in [`SECURITY.md`](./SECURITY.md).
 
 ---
 
@@ -42,10 +42,10 @@ User-visible features that slot into existing pages, collections, and services.
 
 | Item | Why / notes | Architecture fit | Status |
 |---|---|---|---|
-| Notifications (realtime) | `notifications` collection + API + page already exist; add live listener + unread badge (offline-aware) | New subscription in an existing service; reuse `NOTIFICATION_TYPES` | Planned |
+| Notifications (realtime) | `notifications` collection + API + `NotificationBell` + `useRealtimeNotifications` Firestore `onSnapshot` live badge & deduplicated popup toasts across all 3 portals | Existing `NOTIFICATION_TYPES` + live toast diffing | **Shipped** |
 | AI version history | Review panel already regenerates questions; keep prior generations per quiz (diff view, revert) | `quiz_generations` collection support + UI in existing review panel; `ai_logs` records each run | Planned |
 | Multiple AI providers | Genkit supports providers; catalog (`gemini-models.ts`) already models model choice; `platform_settings.ai.defaultModel` exists | Add `@genkit-ai/*` provider plugin + catalog entries; route through `resolveModel` | Planned |
-| Replay | `battle_logs` already records the full event stream (join/start/advance/score/finish) | Read-only replay UI replaying logs on a timeline; no new writes | Planned |
+| Replay | `battle_logs` + `BattleReplay.tsx` timeline player mounted on Executive Battle Detail & Commander Post-Battle Analysis (plain-language controls, mobile-responsive transport scrubber) | Read-only replay UI replaying logs on a timeline; no new writes | **Shipped** |
 | Spectator mode | Finished arenas are already readable by participants; add a read-only "view battle" for executives/commanders | Existing `canReadArena` + participants read; Command Center live spectator view | Partial (Command Center live spectator shipped) |
 | Achievements | Users/profile already central; `achievements` subcollection + earned flags in battle flows | Write paths in `battle-server.ts` + profile shelf (`AchievementsShelf.tsx`) | **Shipped** |
 | Offline support | Firestore persistent cache + `offline-detector` exist; enable offline read caching and a submission queue | `initializeFirestore` cache settings + queue service | Planned |

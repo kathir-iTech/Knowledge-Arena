@@ -11,7 +11,7 @@ import { Label } from '@/components/ui/label';
 import { useToast } from '@/hooks/use-toast';
 import { Shield, Users, Check, Sparkles, Copy, Key, AlertCircle } from 'lucide-react';
 
-const COMMANDER_DOMAIN = 'knowledgearena.app';
+const COMMANDER_DOMAIN = 'quorena.app';
 
 function validateUsername(input: string): string | null {
   const trimmed = input.trim();

@@ -73,10 +73,10 @@
     text-wrap: balance;
   }
   .page-container {
-    @apply mx-auto w-full max-w-[1400px] px-4 md:px-6 lg:px-8;
+    @apply mx-auto w-full max-w-[1400px] px-4 py-5 md:px-6 md:py-7 lg:px-8;
   }
   .page-section {
-    @apply mb-10;
+    @apply mb-8 md:mb-10;
   }
   .animate-in {
     animation: fade-in 300ms ease-out, slide-up 300ms ease-out;

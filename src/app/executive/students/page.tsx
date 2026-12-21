@@ -4,7 +4,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
-import { Search, Users, User, UserPlus, Ban, Check, Swords, Star, Clock, Trash2, ChevronRight } from 'lucide-react';
+import { Search, Users, User, UserPlus, Ban, Check, Swords, Star, Clock, Trash2, ChevronRight, Ticket } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/hooks/useAuth';
 import { useFirebase } from '@/firebase';
@@ -31,6 +31,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import { BulkSelection, BulkSelectionCheckbox } from '@/components/ui/bulk-selection';
 import { ProvisionAccountDialog } from '@/components/auth/ProvisionAccountDialog';
+import { InviteCodeManagerDialog } from '@/components/auth/InviteCodeManagerDialog';
 
 interface Gladiator {
   uid: string;
@@ -60,6 +61,7 @@ export default function StudentManagementPage() {
   const [processingDelete, setProcessingDelete] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [showProvisionDialog, setShowProvisionDialog] = useState(false);
+  const [showInviteDialog, setShowInviteDialog] = useState(false);
 
   const getToken = useCallback(async (): Promise<string> => {
     if (auth?.currentUser) {
@@ -220,10 +222,16 @@ export default function StudentManagementPage() {
           <h1 className="text-page-title font-headline tracking-tight">Gladiators</h1>
           <p className="text-base text-muted-foreground">Manage gladiator accounts and view activity stats.</p>
         </div>
-        <Button onClick={() => setShowProvisionDialog(true)} className="w-full sm:w-auto">
-          <UserPlus className="w-4 h-4 mr-2" />
-          Add Gladiators
-        </Button>
+        <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
+          <Button variant="outline" onClick={() => setShowInviteDialog(true)} className="w-full sm:w-auto">
+            <Ticket className="w-4 h-4 mr-2" />
+            Invite Codes
+          </Button>
+          <Button onClick={() => setShowProvisionDialog(true)} className="w-full sm:w-auto">
+            <UserPlus className="w-4 h-4 mr-2" />
+            Add Gladiators
+          </Button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
@@ -309,7 +317,7 @@ export default function StudentManagementPage() {
         <div className="space-y-2">
           {filtered.map(g => (
             <Card key={g.uid}>
-              <CardContent className="flex items-center justify-between py-4">
+              <CardContent className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-4">
                 <div className="flex items-center gap-3 min-w-0 flex-1">
                   <BulkSelectionCheckbox id={g.uid} selectedIds={selectedIds} onSelectionChange={setSelectedIds} />
                   <Avatar className="h-10 w-10 shrink-0">
@@ -317,10 +325,10 @@ export default function StudentManagementPage() {
                       {(g.displayName || g.email || '?').charAt(0).toUpperCase()}
                     </AvatarFallback>
                   </Avatar>
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <button
                       onClick={() => router.push(`/executive/students/${g.uid}`)}
-                      className="font-medium truncate group-hover:text-primary transition-colors duration-300 hover:text-primary hover:underline underline-offset-2 text-left rounded-[6px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+                      className="font-medium truncate block max-w-full group-hover:text-primary transition-colors duration-300 hover:text-primary hover:underline underline-offset-2 text-left rounded-[6px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                       title="View full profile"
                     >
                       {g.displayName || g.email || g.uid}
@@ -328,7 +336,7 @@ export default function StudentManagementPage() {
                     <p className="text-sm text-muted-foreground truncate">{g.email}</p>
                   </div>
                 </div>
-                <div className="hidden md:flex items-center gap-4 text-sm text-muted-foreground mx-4">
+                <div className="hidden lg:flex items-center gap-4 text-sm text-muted-foreground mx-4 shrink-0">
                   <span className="flex items-center gap-1">
                     <Swords className="w-3.5 h-3.5" />
                     {g.totalBattles ?? 0}
@@ -342,7 +350,7 @@ export default function StudentManagementPage() {
                     {g.lastActive ? formatDate(g.lastActive) : 'Never'}
                   </span>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center justify-end gap-1.5 sm:gap-2 shrink-0 flex-wrap">
                   <Button
                     variant="ghost"
                     size="sm"
@@ -393,6 +401,12 @@ export default function StudentManagementPage() {
         defaultRole="gladiator"
         allowRoleSwitch={false}
         onProvisioned={fetchGladiators}
+      />
+
+      <InviteCodeManagerDialog
+        open={showInviteDialog}
+        onOpenChange={setShowInviteDialog}
+        allowCustomDomain
       />
 
       <Dialog open={!!selectedGladiator} onOpenChange={(open) => { if (!open) setSelectedGladiator(null); }}>

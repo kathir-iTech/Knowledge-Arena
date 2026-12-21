@@ -268,8 +268,8 @@ function CreateQuizContent() {
 
   if (generatedQuestions && !showForgeWithPreserved) {
     return (<main id="main-content" tabIndex={-1} className="page-container safe-top safe-bottom focus:outline-none">
-        <header className="page-section flex items-center justify-between">
-           <Button variant="ghost" onClick={handleBackClick} className="h-9">
+        <header className="page-section flex flex-wrap items-center justify-between gap-2">
+           <Button variant="ghost" onClick={handleBackClick} className="h-9 -ml-2">
               <ChevronLeft className="mr-2 h-4 w-4" /> Back to Architect
             </Button>
            <h1 className="text-xl font-headline text-primary tracking-tight">Question Review</h1>
@@ -291,11 +291,11 @@ function CreateQuizContent() {
 
   return (
     <main id="main-content" tabIndex={-1} className="page-container safe-top safe-bottom animate-in focus:outline-none">
-        <header className="page-section safe-top flex items-start gap-4">
-          <Button variant="ghost" onClick={handleDashboardBack} className="h-9 shrink-0 mt-0.5">
+        <header className="page-section safe-top flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
+          <Button variant="ghost" onClick={handleDashboardBack} className="h-9 w-fit shrink-0 -ml-2 sm:ml-0 sm:mt-0.5">
             <ArrowLeft className="mr-2 h-4 w-4" /> Dashboard
           </Button>
-          <div>
+          <div className="min-w-0">
             <h1 className="text-page-title font-headline tracking-tight text-primary">Arena Architect</h1>
             <p className="text-sm text-muted-foreground mt-1">Design a new battleground. Construct challenges manually or forge them from data.</p>
           </div>

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import {
   collection,
   query,
@@ -12,7 +12,11 @@ import {
 } from 'firebase/firestore';
 import { useAuth } from '@/hooks/useAuth';
 import { useFirebase } from '@/firebase';
+import { useToast } from '@/hooks/use-toast';
 import { COLLECTIONS } from '@/lib/constants';
+
+// Prevents duplicate popup toasts when both Sidebar and NotificationBell subscribe.
+const globalToastedNotifIds = new Set<string>();
 
 export interface RealtimeNotificationItem {
   id: string;
@@ -35,10 +39,13 @@ function toMillis(val: unknown): number {
 export function useRealtimeNotifications(options?: { includeMessages?: boolean }) {
   const { user } = useAuth();
   const { auth, firestore } = useFirebase();
+  const { toast } = useToast();
   const [notifications, setNotifications] = useState<RealtimeNotificationItem[]>([]);
   const [notifCount, setNotifCount] = useState(0);
   const [unreadMessageCount, setUnreadMessageCount] = useState(0);
   const [loading, setLoading] = useState(true);
+  const hydratedRef = useRef(false);
+  const seenIdsRef = useRef<Set<string>>(new Set());
 
   const includeMessages = options?.includeMessages !== false;
   const uid = user?.id;
@@ -58,6 +65,9 @@ export function useRealtimeNotifications(options?: { includeMessages?: boolean }
       limit(25)
     );
 
+    hydratedRef.current = false;
+    seenIdsRef.current = new Set();
+
     const unsub = onSnapshot(
       q,
       (snap) => {
@@ -73,6 +83,29 @@ export function useRealtimeNotifications(options?: { includeMessages?: boolean }
             link: typeof data.link === 'string' ? data.link : undefined,
           };
         });
+        if (!hydratedRef.current) {
+          hydratedRef.current = true;
+          for (const item of items) {
+            seenIdsRef.current.add(item.id);
+          }
+        } else {
+          for (const item of items) {
+            if (!seenIdsRef.current.has(item.id)) {
+              seenIdsRef.current.add(item.id);
+              if (!item.read && !globalToastedNotifIds.has(item.id)) {
+                globalToastedNotifIds.add(item.id);
+                if (globalToastedNotifIds.size > 200) {
+                  const first = globalToastedNotifIds.values().next().value;
+                  if (first) globalToastedNotifIds.delete(first);
+                }
+                toast({
+                  title: item.title,
+                  description: item.description || undefined,
+                });
+              }
+            }
+          }
+        }
         setNotifications(items);
         setNotifCount(items.filter((item) => !item.read).length);
         setLoading(false);
@@ -83,7 +116,7 @@ export function useRealtimeNotifications(options?: { includeMessages?: boolean }
     );
 
     return () => unsub();
-  }, [uid, firestore]);
+  }, [uid, firestore, toast]);
 
   useEffect(() => {
     if (!uid || !firestore || !includeMessages) {

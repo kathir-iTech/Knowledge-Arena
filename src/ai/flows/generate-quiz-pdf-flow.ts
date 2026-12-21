@@ -34,6 +34,9 @@ import {
 } from '@/services/forge-job.service';
 import {
   getGeminiApiKey,
+  getKeyIndex,
+  hasAvailableGeminiKey,
+  getShortestCooldownMs,
   isQuotaError as isResolverQuotaError,
   isAuthError as isResolverAuthError,
   parseRetryDelayMs,
@@ -50,6 +53,7 @@ import {
   repairJson,
   sanitizePromptField,
   selectPreferredForgeChunks,
+  spreadChunkIndex,
 } from '@/ai/json-repair';
 
 const EXTRACTION_TIMEOUT_MS = 30000;
@@ -1532,7 +1536,18 @@ const RunForgeTickInputSchema = z.object({
 });
 type RunForgeTickInput = z.infer<typeof RunForgeTickInputSchema>;
 
-interface ForgeTickOutput {
+export interface ForgeTickDiagnostics {
+  model: string;
+  keyIndex: number;
+  keyCount: number;
+  chunkIndex: number;
+  totalChunks: number;
+  durationMs: number;
+  errorCategory?: 'quota' | 'timeout' | 'auth' | 'other';
+  errorDetail?: string;
+}
+
+export interface ForgeTickOutput {
   status: 'done' | 'failed' | 'busy' | 'queued' | 'not_found';
   jobId: string;
   generatedCount: number;
@@ -1545,6 +1560,7 @@ interface ForgeTickOutput {
   cached?: boolean;
   /** Phase 2 grounding & validation warnings — informational only, never fails the job. */
   warnings?: string[];
+  diagnostics?: ForgeTickDiagnostics;
 }
 
 interface ForgeCreateOutput {
@@ -1560,8 +1576,8 @@ interface ForgeCreateOutput {
 }
 
 type SingleAttemptResult =
-  | { ok: true; questions: QuizQuestions; engine: string }
-  | { ok: false; category: 'quota' | 'timeout' | 'auth' | 'other'; error: string; retryAfterMs?: number };
+  | { ok: true; questions: QuizQuestions; engine: string; keyIndex: number; durationMs: number }
+  | { ok: false; category: 'quota' | 'timeout' | 'auth' | 'other'; error: string; retryAfterMs?: number; keyIndex: number; durationMs: number };
 
 /** Gemini content parts this file builds: text prompts + image data URIs. */
 type VisionPart = { text: string } | { media: { url: string } };
@@ -1587,69 +1603,108 @@ function checkForgePayload(documents: Array<{ name?: string; kind: z.infer<typeo
   return { combinedText, imageDataUris };
 }
 
-// One and only one Gemini attempt — no in-invocation retry loops. Every retry
-// happens across ticks (next tick picks the next key / model and re-claims the
-// lease), which keeps each function invocation comfortably inside maxDuration.
+// Tries healthy free keys immediately on instant quota/auth failures (429/403),
+// while bounding total Gemini call time safely under Vercel's 60s maxDuration.
 async function generateOnceForJob(promptText: string, modelName: string, parts?: VisionPart[]): Promise<SingleAttemptResult> {
-  let apiKey: string | null = null;
-  try {
-    apiKey = await getGeminiApiKey();
-    const tmpAi = createGenkitForKey(apiKey);
-    const _response = await withTimeout(
-      tmpAi.generate({
-        model: googleAI.model(modelName),
-        prompt: parts ?? promptText,
-        output: {
-          schema: z.object({
-            questions: z.array(QuizQuestionOutputSchema),
-          }),
-        },
-      }),
-      GEMINI_TIMEOUT_MS,
-      `Gemini:${modelName}`
-    );
+  const startedAt = Date.now();
+  const configuredKeys = getConfiguredKeys();
+  const maxKeyAttempts = Math.max(1, configuredKeys.length);
+  const triedKeys = new Set<string>();
+  let lastFailure: SingleAttemptResult | null = null;
 
-    const genResponse = _response as { output?: { questions?: unknown[] }; text?: string };
-    const structured = genResponse.output?.questions?.filter(isValidParsedQuestion);
-    if (structured && structured.length > 0) {
-      return { ok: true, questions: structured, engine: modelName };
+  for (let attempt = 0; attempt < maxKeyAttempts; attempt++) {
+    // Stop before risking a 60s Lambda kill if elapsed time already grew.
+    if (attempt > 0 && Date.now() - startedAt > 20_000) {
+      break;
     }
-    const raw = genResponse.text;
-    if (raw) {
-      const parsed = tryParseQuestions(raw);
-      if (parsed) return { ok: true, questions: parsed.questions, engine: modelName };
-    }
-    return { ok: false, category: 'other', error: `PARSE_FAILED_${modelName}: model returned unparseable output` };
-  } catch (err) {
-    const msg = errorToString(err);
-    const lower = msg.toLowerCase();
-    const resolverQuota = isResolverQuotaError(err);
+    let apiKey: string | null = null;
+    let keyIndex = -1;
+    try {
+      apiKey = await getGeminiApiKey();
+      if (triedKeys.has(apiKey)) break;
+      triedKeys.add(apiKey);
+      keyIndex = getKeyIndex(apiKey);
+      const tmpAi = createGenkitForKey(apiKey);
+      const remainingBudgetMs = Math.max(10_000, Math.min(GEMINI_TIMEOUT_MS, 42_000 - (Date.now() - startedAt)));
+      const _response = await withTimeout(
+        tmpAi.generate({
+          model: googleAI.model(modelName),
+          prompt: parts ?? promptText,
+          output: {
+            schema: z.object({
+              questions: z.array(QuizQuestionOutputSchema),
+            }),
+          },
+        }),
+        remainingBudgetMs,
+        `Gemini:${modelName}`
+      );
 
-    if (isAuthError(err) || isResolverAuthError(err) || lower.includes('api_key_invalid')) {
-      if (apiKey) markKeyCooldown(apiKey, 24 * 60 * 60 * 1000);
-      return { ok: false, category: 'auth', error: msg };
+      const genResponse = _response as { output?: { questions?: unknown[] }; text?: string };
+      const structured = genResponse.output?.questions?.filter(isValidParsedQuestion);
+      if (structured && structured.length > 0) {
+        return { ok: true, questions: structured, engine: modelName, keyIndex, durationMs: Date.now() - startedAt };
+      }
+      const raw = genResponse.text;
+      if (raw) {
+        const parsed = tryParseQuestions(raw);
+        if (parsed) {
+          return { ok: true, questions: parsed.questions, engine: modelName, keyIndex, durationMs: Date.now() - startedAt };
+        }
+      }
+      return {
+        ok: false,
+        category: 'other',
+        error: `PARSE_FAILED_${modelName}: model returned unparseable output`,
+        keyIndex,
+        durationMs: Date.now() - startedAt,
+      };
+    } catch (err) {
+      const msg = errorToString(err);
+      const lower = msg.toLowerCase();
+      const resolverQuota = isResolverQuotaError(err);
+
+      if (isAuthError(err) || isResolverAuthError(err) || lower.includes('api_key_invalid')) {
+        if (apiKey) markKeyCooldown(apiKey, 24 * 60 * 60 * 1000);
+        lastFailure = { ok: false, category: 'auth', error: msg, keyIndex, durationMs: Date.now() - startedAt };
+        if (hasAvailableGeminiKey()) continue;
+        return lastFailure;
+      }
+      if (
+        resolverQuota ||
+        lower.includes('quota') ||
+        lower.includes('429') ||
+        lower.includes('resource_exhausted') ||
+        lower.includes('resource exhausted') ||
+        lower.includes('rate limit') ||
+        lower.includes('rate_limit') ||
+        lower.includes('too many requests') ||
+        lower.includes('all_gemini_keys_exhausted') ||
+        lower.includes('all ai capacity exhausted')
+      ) {
+        const delayMs = parseRetryDelayMs(err);
+        if (apiKey) markKeyCooldown(apiKey, delayMs);
+        lastFailure = { ok: false, category: 'quota', error: msg, retryAfterMs: delayMs ?? undefined, keyIndex, durationMs: Date.now() - startedAt };
+        if (hasAvailableGeminiKey() && !lower.includes('all_gemini_keys_exhausted')) {
+          continue;
+        }
+        return lastFailure;
+      }
+      if (isTimeoutError(err)) {
+        return { ok: false, category: 'timeout', error: msg, keyIndex, durationMs: Date.now() - startedAt };
+      }
+      return { ok: false, category: 'other', error: msg, keyIndex, durationMs: Date.now() - startedAt };
     }
-    if (
-      resolverQuota ||
-      lower.includes('quota') ||
-      lower.includes('429') ||
-      lower.includes('resource_exhausted') ||
-      lower.includes('resource exhausted') ||
-      lower.includes('rate limit') ||
-      lower.includes('rate_limit') ||
-      lower.includes('too many requests') ||
-      lower.includes('all_gemini_keys_exhausted') ||
-      lower.includes('all ai capacity exhausted')
-    ) {
-      const delayMs = parseRetryDelayMs(err);
-      if (apiKey) markKeyCooldown(apiKey, delayMs);
-      return { ok: false, category: 'quota', error: msg, retryAfterMs: delayMs ?? undefined };
-    }
-    if (isTimeoutError(err)) {
-      return { ok: false, category: 'timeout', error: msg };
-    }
-    return { ok: false, category: 'other', error: msg };
   }
+
+  return lastFailure ?? {
+    ok: false,
+    category: 'quota',
+    error: 'ALL_GEMINI_KEYS_EXHAUSTED: No healthy Gemini keys available.',
+    retryAfterMs: getShortestCooldownMs() || undefined,
+    keyIndex: -1,
+    durationMs: Date.now() - startedAt,
+  };
 }
 
 function compileForgeError(attempt: Extract<SingleAttemptResult, { ok: false }>): string {
@@ -1907,7 +1962,8 @@ export async function runForgeTick(input: RunForgeTickInput): Promise<ForgeTickO
       ? Math.max(1, Math.ceil(safeImages.length / IMAGE_BATCH_SIZE))
       : 1;
     const cycleSize = chunks.length > 0 ? chunks.length : imageBatches;
-    const chunkIndex = job.cursor.chunkIndex % Math.max(1, cycleSize);
+    const rawChunkIdx = job.cursor.chunkIndex % Math.max(1, cycleSize);
+    const chunkIndex = chunks.length > 0 ? spreadChunkIndex(rawChunkIdx, chunks.length) : rawChunkIdx;
     const chunkContent = chunks[chunkIndex] || '';
 
     const tickImages = safeImages.length === 0
@@ -1932,35 +1988,58 @@ export async function runForgeTick(input: RunForgeTickInput): Promise<ForgeTickO
         })()
       : await generateOnceForJob(buildPrompt(chunkContent, job.difficulty, requested, avoidStems), modelName);
 
-    const nextChunkIndex = (chunkIndex + 1) % Math.max(1, cycleSize);
+    const nextChunkIndex = (rawChunkIdx + 1) % Math.max(1, cycleSize);
     const nextCursor = {
       chunkIndex: nextChunkIndex,
       modelIndex: resolvedAttempt.ok ? modelIndex : (modelIndex + 1) % Math.max(1, chain.length),
       ticks: job.cursor.ticks + 1,
     };
 
+    const keyCount = getConfiguredKeys().length;
+    const diagnostics: ForgeTickDiagnostics = {
+      model: modelName,
+      keyIndex: resolvedAttempt.keyIndex,
+      keyCount,
+      chunkIndex,
+      totalChunks: Math.max(1, cycleSize),
+      durationMs: resolvedAttempt.durationMs,
+      ...(resolvedAttempt.ok ? {} : { errorCategory: resolvedAttempt.category, errorDetail: resolvedAttempt.error.slice(0, 300) }),
+    };
+
     if (!resolvedAttempt.ok) {
       const error = compileForgeError(resolvedAttempt);
       const consecutiveFailures = (job.consecutiveFailures ?? 0) + 1;
       const final = consecutiveFailures >= FORGE_MAX_CONSECUTIVE_FAILURES;
-      const backoff = resolvedAttempt.retryAfterMs
-        ?? (resolvedAttempt.category === 'quota' ? FORGE_QUOTA_BACKOFF_MS : resolvedAttempt.category === 'timeout' ? FORGE_TIMEOUT_BACKOFF_MS : FORGE_GENERIC_BACKOFF_MS);
+      const keyAvailable = hasAvailableGeminiKey();
+      const cooldownWait = getShortestCooldownMs();
+      const backoff = keyAvailable && resolvedAttempt.category !== 'timeout'
+        ? 1500
+        : resolvedAttempt.retryAfterMs
+          ?? (resolvedAttempt.category === 'quota'
+            ? (cooldownWait > 0 ? cooldownWait : FORGE_QUOTA_BACKOFF_MS)
+            : resolvedAttempt.category === 'timeout'
+              ? FORGE_TIMEOUT_BACKOFF_MS
+              : FORGE_GENERIC_BACKOFF_MS);
       const nextAttemptAt = now + backoff;
+
+      console.warn(
+        `[Forge] tick failed job=${jobId} model=${modelName} key=${resolvedAttempt.keyIndex + 1}/${keyCount} chunk=${chunkIndex + 1}/${Math.max(1, cycleSize)} cat=${resolvedAttempt.category} dur=${resolvedAttempt.durationMs}ms err=${resolvedAttempt.error.slice(0, 200)}`
+      );
 
       await forgeJobService.markTickFailed(jobId, {
         error,
         final,
         cursor: nextCursor,
-        progressNote: final ? `Failed after ${consecutiveFailures} attempts` : `Retrying in ${Math.round(backoff / 1000)}s`,
+        progressNote: final ? `Failed after ${consecutiveFailures} attempts` : `Switching model/key — retrying in ${Math.round(backoff / 1000)}s`,
         nextAttemptAt: final ? 0 : nextAttemptAt,
       });
 
       if (final) {
         const failedJob = await forgeJobService.getJob(jobId);
         if (failedJob) await finalizeForgeJob(failedJob);
-        return { status: 'failed', jobId, generatedCount: job.generatedCount, questionCount: job.questionCount, progressNote: `Failed after ${consecutiveFailures} attempts`, questions: [], error, retryAfterMs: backoff };
+        return { status: 'failed', jobId, generatedCount: job.generatedCount, questionCount: job.questionCount, progressNote: `Failed after ${consecutiveFailures} attempts`, questions: [], error, retryAfterMs: backoff, diagnostics };
       }
-      return { status: 'queued', jobId, generatedCount: job.generatedCount, questionCount: job.questionCount, progressNote: `Retrying in ${Math.round(backoff / 1000)}s`, questions: [], retryAfterMs: backoff };
+      return { status: 'queued', jobId, generatedCount: job.generatedCount, questionCount: job.questionCount, progressNote: `Retrying in ${Math.round(backoff / 1000)}s (${modelName} → next)`, questions: [], retryAfterMs: backoff, diagnostics };
     }
 
     const rawToAdd = (resolvedAttempt.questions as ForgeQuestion[]).slice(0, requested);
@@ -2003,6 +2082,7 @@ export async function runForgeTick(input: RunForgeTickInput): Promise<ForgeTickO
       if (terminalWarnings.length > 0) {
         terminal.warnings = terminalWarnings;
       }
+      terminal.diagnostics = diagnostics;
       return terminal;
     }
 
@@ -2014,10 +2094,11 @@ export async function runForgeTick(input: RunForgeTickInput): Promise<ForgeTickO
       progressNote:
         dedupedCount > 0
           ? `${generatedCount}/${job.questionCount} questions generated (${dedupedCount} duplicate(s) dropped)`
-          : `${generatedCount}/${job.questionCount} questions generated`,
+          : `${generatedCount}/${job.questionCount} questions generated (section ${chunkIndex + 1}/${Math.max(1, cycleSize)})`,
       questions: [],
       engine: resolvedAttempt.engine,
       warnings: terminalWarnings.length > 0 ? terminalWarnings : undefined,
+      diagnostics,
     };
   } catch (err) {
     const msg = errorToString(err);

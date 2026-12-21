@@ -13,7 +13,7 @@ import { useFirebase, useUser as useFirebaseUserHook } from '@/firebase';
 import { errorEmitter } from '@/firebase/error-emitter';
 import { FirestorePermissionError } from '@/firebase/errors';
 import { mapFirebaseAuthError } from '@/lib/firebase-auth-errors';
-import { mapStaffIdToEmail } from '@/lib/staff-login';
+import { LEGACY_STAFF_EMAIL_DOMAIN, mapStaffIdToEmail } from '@/lib/staff-login';
 
 interface AuthContextType {
   user: User | null;
@@ -427,7 +427,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       clearTabSessionSynced();
       lastSyncedTokenRef.current = null;
       await withTimeout(checkRateLimit('login', email), AUTH_OP_TIMEOUT_MS, 'Rate limit check');
-      await withTimeout(signInWithEmailAndPassword(auth, email, credentials.password), AUTH_OP_TIMEOUT_MS, 'Sign in');
+      try {
+        await withTimeout(signInWithEmailAndPassword(auth, email, credentials.password), AUTH_OP_TIMEOUT_MS, 'Sign in');
+      } catch (primaryErr) {
+        const primaryCode = (primaryErr as { code?: string })?.code || '';
+        const shouldTryLegacy =
+          !normalizedInput.includes('@') &&
+          (primaryCode === 'auth/user-not-found' || primaryCode === 'auth/invalid-credential');
+        if (!shouldTryLegacy) throw primaryErr;
+        const legacyEmail = mapStaffIdToEmail(normalizedInput, LEGACY_STAFF_EMAIL_DOMAIN);
+        await withTimeout(signInWithEmailAndPassword(auth, legacyEmail, credentials.password), AUTH_OP_TIMEOUT_MS, 'Sign in');
+      }
 
       const uid = auth.currentUser?.uid;
       if (!uid) {

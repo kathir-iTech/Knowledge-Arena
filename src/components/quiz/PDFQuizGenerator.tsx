@@ -8,8 +8,8 @@ import { Label } from '@/components/ui/label';
 import { Slider } from '@/components/ui/slider';
 import { FileText, Loader2, Upload, X, Sparkles, AlertCircle, Key, RefreshCw, Check, Clock } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { createForgeJob, runForgeTick } from '@/ai/flows/generate-quiz-pdf-flow';
 import { prepareDocuments, PrepareError, type PreparedDocument } from '@/lib/prepare-documents';
+import type { ForgeTickOutput } from '@/ai/flows/generate-quiz-pdf-flow';
 import { useToast } from '@/hooks/use-toast';
 import { useFirebase } from '@/firebase';
 import { useAuth } from '@/hooks/useAuth';
@@ -74,9 +74,50 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
   const [failedStepInfo, setFailedStepInfo] = useState<{ step: number; guidance: string } | null>(null);
   const [extractionDetail, setExtractionDetail] = useState<string | null>(null);
   const [truncationNote, setTruncationNote] = useState<string | null>(null);
+  const [resumableJob, setResumableJob] = useState<{ jobId: string; generatedCount: number; questionCount: number; difficulty: 'easy' | 'moderate' | 'hard' } | null>(null);
   const mountedRef = useRef(true);
+  const activeJobKey = user?.id ? `quorena_forge_job_${user.id}` : null;
 
   useEffect(() => { return () => { mountedRef.current = false; }; }, []);
+
+  useEffect(() => {
+    if (!activeJobKey || !auth.currentUser || isGenerating) return;
+    let cancelled = false;
+    const savedId = (() => {
+      try { return localStorage.getItem(activeJobKey); } catch { return null; }
+    })();
+    if (!savedId) return;
+    (async () => {
+      try {
+        const token = await auth.currentUser?.getIdToken();
+        if (!token || cancelled) return;
+        const res = await fetch(`/api/forge/jobs/${encodeURIComponent(savedId)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) {
+          if (res.status === 404 || res.status === 403) {
+            try { localStorage.removeItem(activeJobKey); } catch {}
+          }
+          return;
+        }
+        const data = await res.json();
+        if (cancelled) return;
+        if (data.status === 'queued' || data.status === 'running' || (data.status === 'done' && Array.isArray(data.questions) && data.questions.length > 0)) {
+          setResumableJob({
+            jobId: savedId,
+            generatedCount: Number(data.generatedCount || 0),
+            questionCount: Number(data.questionCount || 10),
+            difficulty: (data.difficulty === 'easy' || data.difficulty === 'hard') ? data.difficulty : 'moderate',
+          });
+        } else {
+          try { localStorage.removeItem(activeJobKey); } catch {}
+        }
+      } catch {
+        // ignore transient resume check failures
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [activeJobKey, auth, isGenerating]);
 
   useEffect(() => {
     onDirtyChange?.(Boolean(files.length || difficulty || isGenerating));
@@ -126,6 +167,107 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
   const removeFile = (index: number) => {
     setFiles(prev => prev.filter((_, i) => i !== index));
     setError(null);
+  };
+
+  const pollForgeJobTicks = async (
+    jobId: string,
+    isTimedOut: () => boolean
+  ): Promise<ForgeTickOutput | null> => {
+    let tick: ForgeTickOutput | null = null;
+    let transportRetries = 0;
+    const MAX_TRANSPORT_RETRIES = 3;
+
+    while (mountedRef.current && !isTimedOut()) {
+      try {
+        const freshToken = auth.currentUser ? await auth.currentUser.getIdToken() : null;
+        if (!freshToken) throw new Error('UNAUTHORIZED');
+        const res = await fetch(`/api/forge/jobs/${encodeURIComponent(jobId)}/tick`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${freshToken}`,
+          },
+        });
+        if (res.status === 502 || res.status === 503 || res.status === 504) {
+          throw new Error(`HTTP_${res.status}`);
+        }
+        const data = (await res.json().catch(() => null)) as ForgeTickOutput | null;
+        if (!data) {
+          throw new Error(`unexpected response (HTTP ${res.status})`);
+        }
+        if (!res.ok && res.status !== 404) {
+          throw new Error(data.error || `HTTP_${res.status}`);
+        }
+        tick = data;
+        transportRetries = 0;
+      } catch (tickErr) {
+        const msg = tickErr instanceof Error ? tickErr.message : String(tickErr);
+        const isTransientTransport =
+          /unexpected response|failed to fetch|load failed|networkerror|network error|HTTP_504|HTTP_502|HTTP_503/i.test(msg);
+        if (isTransientTransport && transportRetries < MAX_TRANSPORT_RETRIES && mountedRef.current && !isTimedOut()) {
+          transportRetries++;
+          setExtractionDetail(`AI Forge reconnecting (${transportRetries}/${MAX_TRANSPORT_RETRIES})...`);
+          await new Promise(r => setTimeout(r, 2500));
+          continue;
+        }
+        throw tickErr;
+      }
+      if (tick.status === 'done' || tick.status === 'failed' || tick.status === 'not_found') break;
+      if (!mountedRef.current || isTimedOut()) break;
+      const diag = tick.diagnostics;
+      const diagHint = diag
+        ? ` · ${diag.model}${diag.keyIndex >= 0 ? ` (Key ${diag.keyIndex + 1}/${diag.keyCount})` : ''}`
+        : '';
+      setExtractionDetail(
+        tick.progressNote && tick.progressNote !== 'Working…'
+          ? `AI Forge: ${tick.progressNote}${diagHint}`
+          : `AI Forge: ${tick.generatedCount}/${tick.questionCount} questions${diagHint}`
+      );
+      const delay = Math.min(Math.max(tick.retryAfterMs ?? 1500, 1000), 60000);
+      await new Promise(r => setTimeout(r, delay));
+    }
+
+    return tick;
+  };
+
+  const handleResumeJob = async () => {
+    if (!resumableJob) return;
+    const saved = resumableJob;
+    setResumableJob(null);
+    setIsGenerating(true);
+    setError(null);
+    setStage('generating');
+    setActiveStep(2);
+    let timedOut = false;
+    const timerId = setTimeout(() => {
+      timedOut = true;
+      setIsGenerating(false);
+      setStage('error');
+      setError('Generation timed out after 15 minutes.');
+    }, CLIENT_TIMEOUT_MS);
+    try {
+      const tickResult = await pollForgeJobTicks(saved.jobId, () => timedOut);
+      clearTimeout(timerId);
+      if (timedOut || !mountedRef.current) return;
+      if (activeJobKey) {
+        try { localStorage.removeItem(activeJobKey); } catch {}
+      }
+      if (tickResult && tickResult.status === 'done' && tickResult.questions?.length > 0) {
+        setStage('complete');
+        setActiveStep(-1);
+        toast({ title: 'Generation Resumed & Complete', description: `Loaded ${tickResult.questions.length} questions.` });
+        onQuestionsGenerated(tickResult.questions, saved.difficulty, undefined, saved.questionCount, category, 'Resumed PDF Forge Job');
+      } else {
+        throw new Error(tickResult?.error || 'AI_FAILED');
+      }
+    } catch (err) {
+      clearTimeout(timerId);
+      if (!mountedRef.current) return;
+      setStage('error');
+      setError(err instanceof Error ? err.message : 'Could not resume job.');
+    } finally {
+      setIsGenerating(false);
+    }
   };
 
   const handleGenerate = async () => {
@@ -180,18 +322,34 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : null;
       if (!idToken) throw new Error("UNAUTHORIZED");
 
-      // Step 2: Generating questions (async job pipeline). Each tick is a
-      // separate server-action invocation that performs exactly ONE Gemini
-      // call, so no single request can hit Vercel's function timeout the way
-      // the old monolithic call did (504 FUNCTION_INVOCATION_TIMEOUT).
+      // Step 2: Generating questions via dedicated REST routes (real HTTP status
+      // codes, structured diagnostics, and job persistence across reloads).
       setStage('generating');
       setActiveStep(2);
-      const created = await createForgeJob({
-        documents,
-        difficulty,
-        questionCount,
-        idToken,
+      const createRes = await fetch('/api/forge/jobs', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          documents,
+          difficulty,
+          questionCount,
+        }),
       });
+      const created = await createRes.json().catch(() => null) as {
+        jobId?: string;
+        status?: 'queued' | 'done';
+        questions?: GeneratedQuestion[];
+        questionCount?: number;
+        warnings?: string[];
+        error?: string;
+        keyCount?: number;
+      } | null;
+      if (!createRes.ok || !created) {
+        throw new Error(created?.error || `FORGE_HTTP_${createRes.status}: Failed to start generation job.`);
+      }
       if (created.error) {
         throw new Error(created.error);
       }
@@ -205,39 +363,27 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
         if (mountedRef.current && !timedOut) setExtractionDetail(`Loaded ${created.questionCount} questions from cache`);
       } else if (created.jobId) {
         const jobId = created.jobId;
-        let tick = null;
-        let transportRetries = 0;
-        const MAX_TRANSPORT_RETRIES = 3;
-        while (mountedRef.current && !timedOut) {
-          try {
-            tick = await runForgeTick({ jobId, idToken });
-            transportRetries = 0;
-          } catch (tickErr) {
-            const msg = tickErr instanceof Error ? tickErr.message : String(tickErr);
-            const isTransientTransport =
-              /unexpected response|failed to fetch|load failed|networkerror|network error|504|502|503/i.test(msg);
-            if (isTransientTransport && transportRetries < MAX_TRANSPORT_RETRIES && mountedRef.current && !timedOut) {
-              transportRetries++;
-              setExtractionDetail(`AI Forge reconnecting (${transportRetries}/${MAX_TRANSPORT_RETRIES})...`);
-              await new Promise(r => setTimeout(r, 2500));
-              continue;
-            }
-            throw tickErr;
-          }
-          if (tick.status === 'done' || tick.status === 'failed' || tick.status === 'not_found') break;
-          if (!mountedRef.current || timedOut) break;
-          setExtractionDetail(tick.progressNote && tick.progressNote !== 'Working…'
-            ? `AI Forge: ${tick.progressNote}`
-            : `AI Forge: ${tick.generatedCount}/${tick.questionCount} questions`);
-          const delay = Math.min(Math.max(tick.retryAfterMs ?? 1500, 1000), 60000);
-          await new Promise(r => setTimeout(r, delay));
+        if (activeJobKey) {
+          try { localStorage.setItem(activeJobKey, jobId); } catch {}
         }
+        setResumableJob(null);
+        const tickResult = await pollForgeJobTicks(jobId, () => timedOut);
         if (timedOut) { clearTimeout(timerId); return; }
-        if (mountedRef.current && tick && tick.status === 'done' && tick.questions && tick.questions.length > 0) {
-          generated = tick.questions;
-          forgeWarnings = tick.warnings ?? forgeWarnings;
+        if (mountedRef.current && tickResult && tickResult.status === 'done' && tickResult.questions && tickResult.questions.length > 0) {
+          generated = tickResult.questions;
+          forgeWarnings = tickResult.warnings ?? forgeWarnings;
+          if (activeJobKey) {
+            try { localStorage.removeItem(activeJobKey); } catch {}
+          }
         } else {
-          throw new Error(tick?.error || "AI_FAILED");
+          const diag = tickResult?.diagnostics;
+          const diagSuffix = diag
+            ? ` [${diag.model}, key ${diag.keyIndex >= 0 ? diag.keyIndex + 1 : '?'}/${diag.keyCount}, section ${diag.chunkIndex + 1}/${diag.totalChunks}]`
+            : '';
+          if (activeJobKey && tickResult?.status === 'failed') {
+            try { localStorage.removeItem(activeJobKey); } catch {}
+          }
+          throw new Error(`${tickResult?.error || 'AI_FAILED'}${diagSuffix}`);
         }
       } else {
         throw new Error("AI_FAILED");
@@ -389,6 +535,32 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
         </div>
       </CardHeader>
       <CardContent className="space-y-8 pt-8">
+        {resumableJob && !isGenerating && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-primary/25 bg-primary/5 p-4 animate-in" role="status">
+            <div className="text-sm">
+              <p className="font-semibold text-foreground">Previous AI Forge job found</p>
+              <p className="text-xs text-muted-foreground">
+                Progress: {resumableJob.generatedCount}/{resumableJob.questionCount} questions ({resumableJob.difficulty}).
+              </p>
+            </div>
+            <div className="flex gap-2 shrink-0">
+              <Button type="button" size="sm" onClick={handleResumeJob}>Resume</Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  if (activeJobKey) {
+                    try { localStorage.removeItem(activeJobKey); } catch {}
+                  }
+                  setResumableJob(null);
+                }}
+              >
+                Dismiss
+              </Button>
+            </div>
+          </div>
+        )}
         {showMissingKeyBanner && (
             <div className="flex flex-col gap-4 bg-destructive/5 p-6 rounded-lg border border-destructive/10 animate-in" role="status">
                 <div className="flex items-center gap-3 text-destructive">

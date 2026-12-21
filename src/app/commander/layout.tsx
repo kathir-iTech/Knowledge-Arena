@@ -34,10 +34,10 @@ export default function CommanderLayout({ children }: { children: React.ReactNod
     <ErrorBoundary>
       <SidebarProvider>
         <CommanderSidebar />
-        <SidebarInset className="safe-top">
+        <SidebarInset className="safe-top min-w-0 overflow-x-hidden">
           <MobileSidebarHeader />
           <GlobalSearch />
-          <main id="main-content" tabIndex={-1} className="flex-1 focus:outline-none">
+          <main id="main-content" tabIndex={-1} className="flex-1 min-w-0 focus:outline-none">
             <CommanderOnboarding />
             <RouteContent>{children}</RouteContent>
           </main>

@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { PageError } from '@/components/ui/page-error';
 import { EmptyState } from '@/components/ui/empty-state';
+import { ExecutiveAiHealthCard } from '@/components/executive/ExecutiveAiHealthCard';
 import { useRouter } from 'next/navigation';
 import { Users, Shield, User, BookOpen, Swords, MessageSquare, Inbox, Activity, Database, Wifi, BrainCircuit, CheckCircle2, AlertTriangle, AlertCircle, TrendingUp, Calendar, Award, Zap, PlayCircle, Bell, BellOff, Settings, ChevronRight, RefreshCw, ShieldAlert, HardDrive, Archive, BarChart3, Timer, Cpu } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -373,6 +374,9 @@ export default function ExecutiveWorkspacePage() {
           </button>
         ))}
       </div>
+
+      {/* AI Key & PDF Forge Live Health */}
+      <ExecutiveAiHealthCard />
 
       {/* Primary Stats */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4" aria-live="polite" aria-label="Platform statistics">
