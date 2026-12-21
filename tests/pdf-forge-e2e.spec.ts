@@ -71,10 +71,10 @@ test.describe('PDF Forge client extraction & Retry recovery', () => {
     await expect(forgeTab.getByText('Failed at: Extracting text')).toBeVisible({ timeout: 15000 });
     await expect(forgeTab.getByText(/offline.*PDF reader/i)).toBeVisible({ timeout: 5000 });
 
-    // Restore connectivity and verify Retry loads pdfjs + worker and completes step 0 into server action
+    // Restore connectivity and verify Retry loads pdfjs + worker and submits extracted text to /api/forge/jobs
     await context.setOffline(false);
     const forgeActionPromise = page.waitForRequest(
-      req => req.method() === 'POST' && req.url().includes('/create-quiz'),
+      req => req.method() === 'POST' && req.url().includes('/api/forge/jobs'),
       { timeout: 20000 }
     );
     await page.getByRole('button', { name: /Retry/i }).click();
