@@ -197,11 +197,11 @@ const QuizCard = ({ quiz, onUpdate }: { quiz: ValidatedQuiz; onUpdate: () => voi
                 quiz.status === 'finished' ? "bg-primary" :
                 quiz.archived ? "bg-muted" : (isStaleWaiting ? "bg-muted" : "bg-warning")
               )} />
-              <div className="p-6">
-                <div className="flex items-start justify-between gap-4">
+              <div className="p-5 sm:p-6">
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 sm:gap-4">
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-3 mb-2">
-                      <span className="text-xl md:text-2xl font-headline font-bold tracking-tight truncate group-hover/card:text-primary transition-colors duration-300 ease-out">
+                    <div className="flex flex-wrap items-center gap-2 sm:gap-3 mb-2">
+                      <span className="text-xl md:text-2xl font-headline font-bold tracking-tight break-words group-hover/card:text-primary transition-colors duration-300 ease-out">
                         {quiz.title}
                       </span>
                       <Badge variant={quiz.archived ? 'secondary' : isStaleLive ? 'warning' : quiz.status === 'live' ? 'success' : quiz.status === 'finished' ? 'default' : isStaleWaiting ? 'secondary' : 'warning'} className="shrink-0 h-6 px-2.5 text-[10px] font-semibold uppercase tracking-wider">

@@ -6,6 +6,7 @@ import { auditService } from '@/services/audit.service';
 import { COLLECTIONS } from '@/lib/constants';
 import { buildSearchTokens } from '@/lib/quiz-sets';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
@@ -47,6 +48,9 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
 }
 
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await verifyFirebaseTokenWithRole(req, 'executive');
     if (!auth) {
@@ -108,6 +112,9 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
 }
 
 export async function DELETE(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await verifyFirebaseTokenWithRole(req, 'executive');
     if (!auth) {

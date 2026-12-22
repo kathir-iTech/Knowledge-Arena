@@ -5,6 +5,7 @@ import { getAdminDb } from '@/lib/firebase-admin';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 export async function GET(req: NextRequest) {
   try {
@@ -46,10 +47,11 @@ export async function GET(req: NextRequest) {
     const aiUsage: Record<string, number> = {};
     const messageActivity: Record<string, number> = {};
 
+    const AI_QUESTION_SOURCES = new Set(['ai', 'ai_pdf_forge', 'ai_forge', 'pdf', 'pdf_forge', 'gemini']);
     const isAiQuestion = (q: DocumentData): boolean => {
-      const source = (q.source as string) || '';
+      const source = typeof q.source === 'string' ? q.source.trim().toLowerCase() : '';
       const createdBy = (q.createdBy as string) || '';
-      return createdBy === 'ai_import' || ['ai', 'ai_pdf_forge', 'pdf'].includes(source);
+      return createdBy === 'ai_import' || AI_QUESTION_SOURCES.has(source);
     };
 
     for (const q of quizzes) {

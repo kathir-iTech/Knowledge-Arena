@@ -32,7 +32,7 @@ class SharedIntersectionObserver {
             targetData.callback([{ target: entry.target, isIntersecting: entry.isIntersecting }]);
           }
         });
-      }, { threshold: 0.12, rootMargin: '0px 0px -40px 0px', ...options });
+      }, { threshold: 0.01, rootMargin: '0px', ...options });
     }
 
     this.targets.set(element, { callback, options });

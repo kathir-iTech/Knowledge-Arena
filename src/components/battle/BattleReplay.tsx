@@ -339,7 +339,7 @@ export function BattleReplay({ questions, participants, timeline = [], engagemen
           </Badge>
         </div>
         <p className="text-xs text-muted-foreground mt-1">
-          Step through each submission, score update, and leaderboard shift from this finished battle.
+          Step through each submission, score update, and leaderboard shift from this battle.
         </p>
       </CardHeader>
       <CardContent className="pt-4 space-y-4">
@@ -374,18 +374,18 @@ export function BattleReplay({ questions, participants, timeline = [], engagemen
             <p className="text-[11px] text-muted-foreground">No trajectory data.</p>
           ) : (
             <>
-              <svg viewBox="0 0 300 110" className="w-full h-28" role="img" aria-label="Rank trajectories chart">
+              <svg viewBox="0 0 600 110" preserveAspectRatio="none" className="w-full h-28" role="img" aria-label="Rank trajectories chart">
                 {[0.25, 0.5, 0.75].map(f => (
-                  <line key={f} x1="0" x2="300" y1={110 * f} y2={110 * f} stroke="currentColor" strokeOpacity="0.08" strokeWidth="1" />
+                  <line key={f} x1="0" x2="600" y1={110 * f} y2={110 * f} stroke="currentColor" strokeOpacity="0.1" strokeWidth="1" />
                 ))}
                 {trajectories.map(tr => {
                   if (tr.series.length === 0) return null;
                   const pts = tr.series.map((v, i) => {
-                    const x = tr.series.length === 1 ? 300 : (i / (tr.series.length - 1)) * 300;
+                    const x = tr.series.length === 1 ? 600 : (i / (tr.series.length - 1)) * 600;
                     const y = 105 - (v / maxTraj) * 95;
                     return `${x.toFixed(1)},${y.toFixed(1)}`;
                   }).join(' ');
-                  return <polyline key={tr.userId} points={pts} fill="none" stroke={tr.color} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />;
+                  return <polyline key={tr.userId} points={pts} fill="none" stroke={tr.color} strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round" />;
                 })}
               </svg>
               <div className="flex flex-wrap gap-2 mt-1">

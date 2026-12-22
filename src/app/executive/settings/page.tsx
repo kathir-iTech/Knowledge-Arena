@@ -245,13 +245,13 @@ export default function ExecutiveSettingsPage() {
       </div>
 
       <Tabs value={activeTab} onValueChange={setActiveTab}>
-        <TabsList className="w-full grid grid-cols-2 sm:grid-cols-3 lg:flex gap-0">
-          <TabsTrigger value="general" className="gap-1.5 justify-center"><Palette className="w-4 h-4" /> General</TabsTrigger>
-          <TabsTrigger value="auth" className="gap-1.5 justify-center"><Shield className="w-4 h-4" /> Authentication</TabsTrigger>
-          <TabsTrigger value="battle" className="gap-1.5 justify-center"><Clock className="w-4 h-4" /> Battle</TabsTrigger>
-          <TabsTrigger value="ai" className="gap-1.5 justify-center"><BrainCircuit className="w-4 h-4" /> AI</TabsTrigger>
-          <TabsTrigger value="messaging" className="gap-1.5 justify-center"><MessageSquare className="w-4 h-4" /> Messaging</TabsTrigger>
-          <TabsTrigger value="export" className="gap-1.5 justify-center"><DownloadCloud className="w-4 h-4" /> Export</TabsTrigger>
+        <TabsList className="w-full h-auto grid grid-cols-2 sm:grid-cols-3 lg:inline-flex lg:w-auto gap-1 p-1">
+          <TabsTrigger value="general" className="gap-1.5 justify-center min-h-10 lg:min-h-8"><Palette className="w-4 h-4 shrink-0" /> General</TabsTrigger>
+          <TabsTrigger value="auth" className="gap-1.5 justify-center min-h-10 lg:min-h-8"><Shield className="w-4 h-4 shrink-0" /> Authentication</TabsTrigger>
+          <TabsTrigger value="battle" className="gap-1.5 justify-center min-h-10 lg:min-h-8"><Clock className="w-4 h-4 shrink-0" /> Battle</TabsTrigger>
+          <TabsTrigger value="ai" className="gap-1.5 justify-center min-h-10 lg:min-h-8"><BrainCircuit className="w-4 h-4 shrink-0" /> AI</TabsTrigger>
+          <TabsTrigger value="messaging" className="gap-1.5 justify-center min-h-10 lg:min-h-8"><MessageSquare className="w-4 h-4 shrink-0" /> Messaging</TabsTrigger>
+          <TabsTrigger value="export" className="gap-1.5 justify-center min-h-10 lg:min-h-8"><DownloadCloud className="w-4 h-4 shrink-0" /> Export</TabsTrigger>
         </TabsList>
 
         <TabsContent value="general" className="space-y-6 mt-6">

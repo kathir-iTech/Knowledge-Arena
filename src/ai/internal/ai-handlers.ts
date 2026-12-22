@@ -427,7 +427,9 @@ Provide an explanation that:
 2. Explains WHY the student's wrong answer is a common misconception
 3. Helps the student learn the underlying concept
 
-Keep the explanation concise (2-4 paragraphs) and educational. Do not just restate the answer — explain the reasoning.`;
+Keep the explanation concise (2-4 paragraphs) and educational. Do not just restate the answer — explain the reasoning.
+
+Output JSON must match the schema: { "explanation": "string" }`;
 
     const { response, model } = await runWithAiModelAndKeyRotation({
       prompt: promptText,

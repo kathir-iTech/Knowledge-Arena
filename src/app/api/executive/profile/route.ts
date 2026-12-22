@@ -6,6 +6,7 @@ import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { validatePasswordStrength } from '@/lib/password-policy';
 import { revokeUserTokens, SESSION_COOKIE_NAME, verifySessionCookie } from '@/lib/session-cookie';
 import { logAuthFailure } from '@/lib/security-log';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 const MAX_AUTH_AGE_MS = 5 * 60 * 1000;
 
@@ -61,6 +62,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   const auth = await verifyFirebaseTokenWithRole(req, 'executive');
   if (!auth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

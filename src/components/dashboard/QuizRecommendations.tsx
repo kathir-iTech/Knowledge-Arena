@@ -117,25 +117,27 @@ export function QuizRecommendations() {
           {recommendations.map((rec) => (
             <div
               key={rec.quizId}
-              className="flex items-center gap-4 p-3 rounded-[10px] bg-muted/20 border border-border/30 hover:border-primary/20 transition-colors group"
+              className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-4 p-3.5 rounded-[12px] bg-muted/20 border border-border/30 hover:border-primary/20 transition-colors group"
             >
-              <div className="w-10 h-10 rounded-[10px] bg-gradient-to-br from-primary/10 to-primary/5 flex items-center justify-center shrink-0">
-                <Target className="w-4 h-4 text-primary" />
-              </div>
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-2 mb-0.5">
-                  <p className="text-sm font-semibold truncate">{rec.title}</p>
-                  <Badge variant="outline" className="text-[10px] h-5 capitalize shrink-0">{rec.difficulty}</Badge>
+              <div className="flex items-start gap-3 flex-1 min-w-0">
+                <div className="w-10 h-10 rounded-[10px] bg-gradient-to-br from-primary/10 to-primary/5 flex items-center justify-center shrink-0">
+                  <Target className="w-4 h-4 text-primary" />
                 </div>
-                <p className="text-xs text-muted-foreground truncate">{rec.category} · {rec.questionCount} questions</p>
-                <p className="text-[11px] text-primary/70 mt-0.5">{rec.reason}</p>
+                <div className="flex-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 mb-0.5">
+                    <p className="text-sm font-semibold break-words">{rec.title}</p>
+                    <Badge variant="outline" className="text-[10px] h-5 capitalize shrink-0">{rec.difficulty}</Badge>
+                  </div>
+                  <p className="text-xs text-muted-foreground">{rec.category} · {rec.questionCount} questions</p>
+                  <p className="text-[11px] text-primary/80 mt-0.5">{rec.reason}</p>
+                </div>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <div className="text-right">
+              <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0 border-t border-border/30 pt-2.5 sm:border-t-0 sm:pt-0">
+                <div className="sm:text-right">
                   <p className="text-[10px] text-muted-foreground">Confidence</p>
                   <p className="text-sm font-bold text-primary tabular-nums">{Math.round(rec.confidence * 100)}%</p>
                 </div>
-                <Button size="sm" variant="outline" asChild className="md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity">
+                <Button size="sm" variant="outline" asChild className="shrink-0">
                   <Link href={`/battle/${rec.quizId}`}>Join<ChevronRight className="w-3 h-3 ml-1" /></Link>
                 </Button>
               </div>

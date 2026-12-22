@@ -1,3 +1,4 @@
+import * as nextServer from 'next/server';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { Timestamp } from 'firebase-admin/firestore';
 import { COLLECTIONS } from '@/lib/constants';
@@ -220,9 +221,20 @@ export function logSecurityEventThrottled(key: string, entry: SecurityEventEntry
   if (last && now - last < THROTTLE_WINDOW_MS) return;
   eventThrottle.set(key, now);
   pruneThrottleMap(eventThrottle, now);
-  void recordSecurityEvent(entry).catch((err) => {
-    console.warn(`[SecurityLog] fire-and-forget write failed: ${formatSecurityLogError(err)}`);
-  });
+  const flush = () =>
+    recordSecurityEvent(entry).catch((err) => {
+      console.warn(`[SecurityLog] fire-and-forget write failed: ${formatSecurityLogError(err)}`);
+    });
+  const maybeAfter = (nextServer as { after?: (task: () => unknown) => void }).after;
+  if (typeof maybeAfter === 'function') {
+    try {
+      maybeAfter(flush);
+      return;
+    } catch {
+      // Outside Next.js request scope (e.g., CLI scripts or unit tests)
+    }
+  }
+  void flush();
 }
 
 export function logAuthFailure(

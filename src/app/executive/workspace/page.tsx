@@ -119,28 +119,80 @@ interface WorkspaceStats {
   systemHealth: SystemHealth;
 }
 
+function parseAnimatedValue(raw: string | number): {
+  prefix: string;
+  target: number;
+  decimals: number;
+  suffix: string;
+} | null {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return null;
+    const str = String(raw);
+    const dotIdx = str.indexOf('.');
+    return {
+      prefix: '',
+      target: raw,
+      decimals: dotIdx >= 0 ? str.length - dotIdx - 1 : 0,
+      suffix: '',
+    };
+  }
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^([^0-9-]*)(-?\d+(?:\.\d+)?)(.*)$/);
+  if (!match) return null;
+  const [, prefix, numStr, suffix] = match;
+  // Treat ratios/ranges/dates like "12/20" or "2026-12-22" as literal text.
+  if (/^[/:.\d-]/.test(suffix.trim())) return null;
+  const target = Number(numStr);
+  if (!Number.isFinite(target)) return null;
+  const dotIdx = numStr.indexOf('.');
+  return {
+    prefix,
+    target,
+    decimals: dotIdx >= 0 ? numStr.length - dotIdx - 1 : 0,
+    suffix,
+  };
+}
+
 function AnimatedValue({ value, suffix = '' }: { value: string | number; suffix?: string }) {
-  const [display, setDisplay] = useState(0);
+  const parsed = parseAnimatedValue(value);
+  const target = parsed?.target ?? null;
+  const [display, setDisplay] = useState<number | null>(() => (target !== null ? 0 : null));
   const ref = useRef<HTMLSpanElement>(null);
-  const num = typeof value === 'string' ? parseFloat(value) || 0 : value;
 
   useEffect(() => {
-    if (!num) { setDisplay(0); return; }
-    const duration = Math.min(1000, Math.max(400, num * 20));
+    if (target === null) {
+      setDisplay(null);
+      return;
+    }
+    if (target === 0) {
+      setDisplay(0);
+      return;
+    }
+    const duration = Math.min(1000, Math.max(400, Math.abs(target) * 20));
     const start = performance.now();
     let frame: number;
     const animate = (now: number) => {
       const elapsed = now - start;
       const progress = Math.min(elapsed / duration, 1);
       const eased = 1 - Math.pow(1 - progress, 3);
-      setDisplay(Math.round(eased * num));
-      if (progress < 1) frame = requestAnimationFrame(animate);
+      setDisplay(eased * target);
+      if (progress < 1) {
+        frame = requestAnimationFrame(animate);
+      } else {
+        setDisplay(target);
+      }
     };
     frame = requestAnimationFrame(animate);
     return () => cancelAnimationFrame(frame);
-  }, [num]);
+  }, [target]);
 
-  return <span ref={ref}>{display}{suffix}</span>;
+  if (!parsed) {
+    return <span ref={ref}>{String(value)}{suffix}</span>;
+  }
+
+  const shown = display === null ? parsed.target : display;
+  const formatted = parsed.decimals > 0 ? shown.toFixed(parsed.decimals) : String(Math.round(shown));
+  return <span ref={ref}>{parsed.prefix}{formatted}{parsed.suffix}{suffix}</span>;
 }
 
 const actionLabels: Record<string, string> = {
@@ -171,6 +223,23 @@ const actionLabels: Record<string, string> = {
   announcement_edited: 'Edited Announcement',
   announcement_deleted: 'Deleted Announcement',
   question_bank_deleted: 'Deleted Bank Question',
+  question_bank_updated: 'Updated Bank Question',
+  question_bank_bulk_updated: 'Bulk Updated Questions',
+  question_bank_set_updated: 'Updated Question Set',
+  question_bank_set_deleted: 'Deleted Question Set',
+  question_bank_set_duplicated: 'Duplicated Question Set',
+  gladiator_created: 'Created Gladiator',
+  gladiators_bulk_created: 'Bulk Created Gladiators',
+  commander_renamed: 'Renamed Commander',
+  commander_domain_updated: 'Updated Commander Domain',
+  role_changed: 'Changed Role',
+  password_changed: 'Changed Password',
+  backup_imported: 'Imported Backup',
+  conversation_deleted: 'Deleted Conversation',
+  conversation_left: 'Left Conversation',
+  invite_code_created: 'Created Invite Code',
+  invite_code_revoked: 'Revoked Invite Code',
+  invite_code_redeemed: 'Redeemed Invite Code',
 };
 
 function formatDate(ts: number): string {
@@ -249,7 +318,10 @@ export default function ExecutiveWorkspacePage() {
       if (!silent) setLoading(true);
       setError(false);
       const token = await auth.currentUser?.getIdToken();
-      if (!token) return;
+      if (!token) {
+        if (!silent) setLoading(false);
+        return;
+      }
       const res = await fetch('/api/executive/workspace', {
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -395,7 +467,7 @@ export default function ExecutiveWorkspacePage() {
       </div>
 
       {/* Analytics Mini Stats */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-4">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
         <MiniStat icon={Calendar} label="Battles Today" value={stats?.battlesToday ?? 0} />
         <MiniStat icon={TrendingUp} label="This Week" value={stats?.battlesThisWeek ?? 0} />
         <MiniStat icon={User} label="New Today" value={stats?.newUsersToday ?? 0} />
@@ -410,12 +482,12 @@ export default function ExecutiveWorkspacePage() {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Recent Battles */}
         <Card className="card-hover">
-          <CardHeader className="flex flex-row items-center justify-between border-b border-border/30 pb-4">
-            <CardTitle className="text-base flex items-center gap-2">
-              <Swords className="w-4 h-4 text-primary" />
-              Recent Battles
+          <CardHeader className="flex flex-row items-center justify-between gap-2 border-b border-border/30 pb-4">
+            <CardTitle className="text-base flex items-center gap-2 min-w-0">
+              <Swords className="w-4 h-4 text-primary shrink-0" />
+              <span className="truncate whitespace-nowrap">Recent Battles</span>
             </CardTitle>
-            <Button variant="ghost" size="sm" onClick={() => router.push('/executive/battles')}>
+            <Button variant="ghost" size="sm" className="shrink-0 px-2" onClick={() => router.push('/executive/battles')}>
               View All <ChevronRight className="w-3.5 h-3.5 ml-1" />
             </Button>
           </CardHeader>
@@ -447,12 +519,12 @@ export default function ExecutiveWorkspacePage() {
 
         {/* Recent Requests */}
         <Card className="card-hover">
-          <CardHeader className="flex flex-row items-center justify-between border-b border-border/30 pb-4">
-            <CardTitle className="text-base flex items-center gap-2">
-              <Inbox className="w-4 h-4 text-primary" />
-              Recent Requests
+          <CardHeader className="flex flex-row items-center justify-between gap-2 border-b border-border/30 pb-4">
+            <CardTitle className="text-base flex items-center gap-2 min-w-0">
+              <Inbox className="w-4 h-4 text-primary shrink-0" />
+              <span className="truncate whitespace-nowrap">Recent Requests</span>
             </CardTitle>
-            <Button variant="ghost" size="sm" onClick={() => router.push('/executive/requests')}>
+            <Button variant="ghost" size="sm" className="shrink-0 px-2" onClick={() => router.push('/executive/requests')}>
               View All <ChevronRight className="w-3.5 h-3.5 ml-1" />
             </Button>
           </CardHeader>
@@ -485,12 +557,12 @@ export default function ExecutiveWorkspacePage() {
 
         {/* Recent Notifications */}
         <Card className="card-hover">
-          <CardHeader className="flex flex-row items-center justify-between border-b border-border/30 pb-4">
-            <CardTitle className="text-base flex items-center gap-2">
-              <Bell className="w-4 h-4 text-primary" />
-              Recent Notifications
+          <CardHeader className="flex flex-row items-center justify-between gap-2 border-b border-border/30 pb-4">
+            <CardTitle className="text-base flex items-center gap-2 min-w-0">
+              <Bell className="w-4 h-4 text-primary shrink-0" />
+              <span className="truncate whitespace-nowrap">Recent Notifications</span>
             </CardTitle>
-            <Button variant="ghost" size="sm" onClick={() => router.push('/executive/notifications')}>
+            <Button variant="ghost" size="sm" className="shrink-0 px-2" onClick={() => router.push('/executive/notifications')}>
               View All <ChevronRight className="w-3.5 h-3.5 ml-1" />
             </Button>
           </CardHeader>
@@ -573,10 +645,19 @@ export default function ExecutiveWorkspacePage() {
               </CardTitle>
             </CardHeader>
             <CardContent className="pt-4 space-y-3">
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <DbStat label="Requests (30d)" value={stats?.aiSummary?.total ?? 0} />
                 <DbStat label="Success Rate" value={stats?.aiSummary?.successRate != null ? `${stats.aiSummary.successRate}%` : 'N/A'} />
-                <DbStat label="Avg Duration" value={stats?.aiSummary?.avgDurationMs ? `${Math.round(stats.aiSummary.avgDurationMs / 1000)}s` : '—'} />
+                <DbStat
+                  label="Avg Duration"
+                  value={
+                    stats?.aiSummary?.avgDurationMs
+                      ? stats.aiSummary.avgDurationMs < 1000
+                        ? `${Math.round(stats.aiSummary.avgDurationMs)}ms`
+                        : `${Math.round(stats.aiSummary.avgDurationMs / 1000)}s`
+                      : '—'
+                  }
+                />
               </div>
               {stats?.aiSummary?.topModel && (
                 <p className="text-xs text-muted-foreground">Most used model: <span className="font-mono text-foreground/80">{stats.aiSummary.topModel}</span></p>
@@ -598,6 +679,51 @@ export default function ExecutiveWorkspacePage() {
               ) : stats?.aiSummary && stats.aiSummary.total > 0 ? (
                 <EmptyState icon={CheckCircle2} title="No Recent Failures" description="All recent AI requests succeeded." />
               ) : null}
+            </CardContent>
+          </Card>
+
+          {/* Database Overview */}
+          <Card className="card-hover">
+            <CardHeader className="border-b border-border/30 pb-4">
+              <CardTitle className="text-base flex items-center gap-2">
+                <Database className="w-4 h-4 text-primary" />
+                Database Overview
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="pt-4 space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <DbStat label="Users" value={stats?.totalUsers ?? 0} />
+                <DbStat label="Questions" value={stats?.questionBank ?? 0} />
+                <DbStat label="Battles" value={stats?.battles ?? 0} />
+                <DbStat label="Messages" value={stats?.messages ?? 0} />
+                <DbStat label="Announcements" value={stats?.announcements ?? 0} />
+                <DbStat label="Conversations" value={stats?.conversations ?? 0} />
+                <DbStat label="Requests" value={stats?.unreadRequests ?? 0} />
+                <DbStat label="AI Requests" value={stats?.aiSummary?.total ?? 0} />
+              </div>
+              <div className="flex items-center justify-between p-3 rounded-[12px] bg-muted/30">
+                <div className="flex items-center gap-2">
+                  <Archive className="w-4 h-4 text-muted-foreground" />
+                  <span className="text-sm font-medium">Last Backup</span>
+                </div>
+                <span className="text-xs font-mono text-muted-foreground">{stats?.lastBackupAt ? formatDate(stats.lastBackupAt) : 'Never'}</span>
+              </div>
+              <div className="flex items-center justify-between p-3 rounded-[12px] bg-muted/30">
+                <div className="flex items-center gap-2">
+                  <HardDrive className="w-4 h-4 text-muted-foreground" />
+                  <span className="text-sm font-medium">Storage</span>
+                </div>
+                <div className="text-right">
+                  {stats?.storage?.configured ? (
+                    <>
+                      <p className="text-xs font-medium text-success">Configured</p>
+                      <p className="text-[10px] font-mono text-muted-foreground max-w-[180px] truncate">{stats.storage.bucket}</p>
+                    </>
+                  ) : (
+                    <p className="text-xs font-medium text-muted-foreground">Spark BYOK (Optional)</p>
+                  )}
+                </div>
+              </div>
             </CardContent>
           </Card>
         </div>
@@ -703,26 +829,26 @@ export default function ExecutiveWorkspacePage() {
               </CardTitle>
             </CardHeader>
             <CardContent className="pt-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-2.5">
                 {Object.entries(stats?.systemHealth || {}).map(([key, health]) => {
                   const Icon = systemIcons[key] || Activity;
                   const cfg = systemStatusConfig[health.status] || systemStatusConfig.offline;
                   const StatusIcon = cfg.icon;
                   const expanded = expandedService === key;
                   return (
-                    <div key={key} className="border border-border/50 rounded-[12px] overflow-hidden">
+                    <div key={key} className="border border-border/50 rounded-[12px] overflow-hidden min-w-0">
                       <button
                         onClick={() => setExpandedService(expanded ? null : key)}
                         aria-expanded={expanded}
-                        className="group flex items-center justify-between w-full p-3 hover:bg-muted/30 transition-all duration-300 ease-out text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+                        className="group flex items-center justify-between gap-2 w-full p-3 hover:bg-muted/30 transition-all duration-300 ease-out text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                       >
-                        <div className="flex items-center gap-2.5">
-                          <div className="w-8 h-8 rounded-[8px] bg-background flex items-center justify-center">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-8 h-8 rounded-[8px] bg-background flex items-center justify-center shrink-0">
                             <Icon className="w-4 h-4 text-muted-foreground group-hover:text-foreground transition-colors duration-300" />
                           </div>
-                          <span className="text-sm font-medium">{systemLabels[key] || key}</span>
+                          <span className="text-sm font-medium truncate">{systemLabels[key] || key}</span>
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 shrink-0">
                           {health.latency !== undefined && (
                             <span className="text-[10px] text-muted-foreground font-mono">{health.latency}ms</span>
                           )}
@@ -755,51 +881,6 @@ export default function ExecutiveWorkspacePage() {
               </div>
             </CardContent>
           </Card>
-
-          {/* Database Overview */}
-          <Card className="card-hover">
-            <CardHeader className="border-b border-border/30 pb-4">
-              <CardTitle className="text-base flex items-center gap-2">
-                <Database className="w-4 h-4 text-primary" />
-                Database Overview
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="pt-4 space-y-3">
-              <div className="grid grid-cols-2 gap-3">
-                <DbStat label="Users" value={stats?.totalUsers ?? 0} />
-                <DbStat label="Questions" value={stats?.questionBank ?? 0} />
-                <DbStat label="Battles" value={stats?.battles ?? 0} />
-                <DbStat label="Messages" value={stats?.messages ?? 0} />
-                <DbStat label="Announcements" value={stats?.announcements ?? 0} />
-                <DbStat label="Conversations" value={stats?.conversations ?? 0} />
-                <DbStat label="Requests" value={stats?.unreadRequests ?? 0} />
-                <DbStat label="AI Requests" value={stats?.aiSummary?.total ?? 0} />
-              </div>
-              <div className="flex items-center justify-between p-3 rounded-[12px] bg-muted/30">
-                <div className="flex items-center gap-2">
-                  <Archive className="w-4 h-4 text-muted-foreground" />
-                  <span className="text-sm font-medium">Last Backup</span>
-                </div>
-                <span className="text-xs font-mono text-muted-foreground">{stats?.lastBackupAt ? formatDate(stats.lastBackupAt) : 'Never'}</span>
-              </div>
-              <div className="flex items-center justify-between p-3 rounded-[12px] bg-muted/30">
-                <div className="flex items-center gap-2">
-                  <HardDrive className="w-4 h-4 text-muted-foreground" />
-                  <span className="text-sm font-medium">Storage</span>
-                </div>
-                <div className="text-right">
-                  {stats?.storage?.configured ? (
-                    <>
-                      <p className="text-xs font-medium text-success">Configured</p>
-                      <p className="text-[10px] font-mono text-muted-foreground max-w-[180px] truncate">{stats.storage.bucket}</p>
-                    </>
-                  ) : (
-                    <p className="text-xs font-medium text-muted-foreground">Spark BYOK (Optional)</p>
-                  )}
-                </div>
-              </div>
-            </CardContent>
-          </Card>
         </div>
       </div>
     </div>
@@ -818,7 +899,7 @@ function StatCard({ icon: Icon, label, value, sub, color, tileClass }: {
     <Card className="group/card card-hover shadow-elevation-small hover:shadow-elevation-medium">
       <CardContent className="p-5">
         <div className="flex items-start justify-between">
-          <div className="space-y-1">
+          <div className="space-y-1 min-w-0">
             <p className="text-2xl font-bold tabular-nums"><AnimatedValue value={value} /></p>
             <p className="text-sm text-muted-foreground">{label}</p>
             {sub && <p className="text-xs text-muted-foreground/70">{sub}</p>}
@@ -843,9 +924,9 @@ function MiniStat({ icon: Icon, label, value }: {
         <div className="w-8 h-8 rounded-[10px] bg-gradient-to-br from-primary/10 to-primary/5 flex items-center justify-center shrink-0 group-hover:scale-110 transition-transform duration-300 ease-out">
           <Icon className="w-3.5 h-3.5 text-primary" />
         </div>
-        <div>
+        <div className="min-w-0">
           <p className="text-sm font-bold leading-tight tabular-nums"><AnimatedValue value={value} /></p>
-          <p className="text-[10px] text-muted-foreground">{label}</p>
+          <p className="text-[11px] text-muted-foreground truncate">{label}</p>
         </div>
       </CardContent>
     </Card>

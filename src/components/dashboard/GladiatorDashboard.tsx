@@ -238,7 +238,7 @@ export default function GladiatorDashboard({ initialRoomCode }: { initialRoomCod
       {/* Stats Row */}
       {stats && (
         <section className="page-section">
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <StatCard icon={Swords} label="Battles" value={stats.totalBattles} iconClass="text-primary" iconBgClass="bg-primary/10 group-hover/card:bg-primary/15" />
             <StatCard icon={Trophy} label="Wins" value={stats.wins} iconClass="text-warning" iconBgClass="bg-warning/10 group-hover/card:bg-warning/15" />
             <StatCard icon={Star} label="Avg Score" value={stats.averageScore} iconClass="text-accent" iconBgClass="bg-accent/10 group-hover/card:bg-accent/15" />

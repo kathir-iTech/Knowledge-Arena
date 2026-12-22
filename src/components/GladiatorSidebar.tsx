@@ -123,16 +123,16 @@ const GladiatorSidebar = () => {
               </div>
               <span className="text-sm font-headline font-semibold text-foreground whitespace-nowrap hidden group-data-[state=expanded]:block tracking-tight">Quorena</span>
             </div>
-            <div className="hidden group-data-[state=expanded]:flex items-center gap-0.5 shrink-0">
+            <div className="hidden md:group-data-[state=expanded]:flex items-center gap-0.5 shrink-0">
               <ThemeToggle compact className="h-8 w-8" />
-              <NotificationBell className="[&_button]:h-8 [&_button]:w-8" />
+              <NotificationBell align="left" compact />
             </div>
           </div>
         </SidebarHeader>
         <SidebarContent className="gap-0.5">
           {user && (
             <div className="mx-2 mb-2 pt-1">
-              <button onClick={() => setAvatarEditorOpen(true)} className="flex items-center gap-3 w-full text-left rounded-[10px] p-2.5 transition-colors hover:bg-sidebar-accent group" aria-label="Change avatar">
+              <button onClick={() => setAvatarEditorOpen(true)} className="flex items-center gap-3 w-full text-left rounded-[10px] p-2 transition-colors hover:bg-sidebar-accent group/avatar" aria-label="Change avatar">
                 <Avatar className="h-9 w-9 shrink-0 ring-2 ring-sidebar-border ring-offset-1 ring-offset-sidebar">
                   {user.avatar?.startsWith('http') ? <AvatarImage src={user.avatar} alt={user.name || ''} /> : null}
                   <AvatarFallback className="bg-sidebar-accent text-sm font-medium">
@@ -141,7 +141,7 @@ const GladiatorSidebar = () => {
                       : (user.avatar || '🎮')}
                   </AvatarFallback>
                 </Avatar>
-                <div className="flex flex-col overflow-hidden hidden group-data-[state=expanded]:flex min-w-0">
+                <div className="overflow-hidden hidden group-data-[state=expanded]:flex flex-col min-w-0">
                   <span className="font-medium text-sm truncate leading-tight text-sidebar-accent-foreground">{user.name || 'User'}</span>
                   <span className="text-[11px] text-sidebar-foreground capitalize leading-tight">Gladiator</span>
                 </div>
@@ -193,7 +193,7 @@ const GladiatorSidebar = () => {
                 aria-label={isInBattle ? 'Logout disabled while in battle' : 'Log Out'}
               >
                 <LogOut className="!size-[18px]" />
-                <span>{isInBattle ? "Logout is disabled while you're in an active battle." : 'Log Out'}</span>
+                <span>Log Out</span>
               </SidebarMenuButton>
               {isInBattle && (
                 <p className="text-[11px] text-muted-foreground px-3 pt-1 leading-tight">Logout is disabled while you&apos;re in an active battle.</p>

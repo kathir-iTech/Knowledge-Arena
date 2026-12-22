@@ -107,7 +107,7 @@ export function UpcomingArenas() {
           </Link>
         ))}
         <Button variant="ghost" size="sm" asChild className="w-full mt-1">
-          <Link href="/gladiator/dashboard">Join an arena now <ChevronRight className="w-3.5 h-3.5 ml-1" /></Link>
+          <Link href="/gladiator/history">View battle history <ChevronRight className="w-3.5 h-3.5 ml-1" /></Link>
         </Button>
       </CardContent>
     </Card>

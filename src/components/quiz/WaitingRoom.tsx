@@ -844,7 +844,7 @@ export default function WaitingRoom({ quiz, isTeacher, joinError, onRetryJoin, i
                             onClick={() => handleDeleteSquad(sq.id)}
                             disabled={isUpdatingSquad}
                             aria-label={`Remove ${sq.name}`}
-                            className="rounded-full p-0.5 hover:bg-destructive/15 hover:text-destructive"
+                            className="rounded-full p-1 hover:bg-destructive/15 hover:text-destructive"
                           >
                             <Trash2 className="w-3 h-3" />
                           </button>
@@ -855,8 +855,8 @@ export default function WaitingRoom({ quiz, isTeacher, joinError, onRetryJoin, i
                       <Input
                         value={newSquadName}
                         onChange={(e) => setNewSquadName(e.target.value)}
-                        placeholder="Add squad name (e.g. Squad Gamma)"
-                        className="h-9 text-xs"
+                        placeholder="New squad name"
+                        className="h-9 flex-1 min-w-0 text-xs"
                         maxLength={32}
                       />
                       <Button type="button" size="sm" variant="outline" onClick={handleCreateSquad} disabled={isUpdatingSquad || !newSquadName.trim()}>

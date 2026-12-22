@@ -7,6 +7,7 @@ import { auditService } from '@/services/audit.service';
 import { getRecommendedModel, resolveModel } from '@/config/gemini-models';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { clearAiPlatformConfigCache } from '@/ai/runtime';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
@@ -138,6 +139,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PUT(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await verifyFirebaseTokenWithRole(req, 'executive');
     if (!auth) {

@@ -36,8 +36,7 @@ export function BulkSelection({ selectedIds, onSelectionChange, allIds, actions,
   return (
     <div className={cn('flex items-center gap-3 flex-wrap', className)}>
       <Checkbox
-        checked={allSelected}
-        data-state={someSelected ? 'indeterminate' : allSelected ? 'checked' : 'unchecked'}
+        checked={allSelected ? true : someSelected ? 'indeterminate' : false}
         onCheckedChange={toggleAll}
         aria-label={allSelected ? 'Deselect all' : 'Select all'}
       />
@@ -45,7 +44,7 @@ export function BulkSelection({ selectedIds, onSelectionChange, allIds, actions,
         {selectedIds.length} of {allIds.length} selected
       </span>
       {selectedIds.length > 0 && (
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {actions.map((action, i) => {
             const Icon = action.icon;
             return (

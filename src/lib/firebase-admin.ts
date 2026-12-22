@@ -1,6 +1,6 @@
 import { initializeApp, getApps, getApp, cert, applicationDefault, type ServiceAccount } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { getFirestore, type Firestore } from 'firebase-admin/firestore';
+import { getFirestore, initializeFirestore, type Firestore } from 'firebase-admin/firestore';
 import { getDatabase, type Database } from 'firebase-admin/database';
 import { firebaseConfig } from '@/firebase/config';
 import { existsSync, readFileSync } from 'fs';
@@ -116,8 +116,18 @@ let _rtdb = globalForFirebase.__firebaseRtdb;
 
 export function getAdminDb() {
   if (_db) return _db;
-  initAdmin();
-  _db = getFirestore();
+  const app = initAdmin();
+  if (isEmulatorMode()) {
+    _db = getFirestore(app);
+  } else {
+    try {
+      // Use HTTP/1.1 REST transport on serverless runtimes to avoid frozen gRPC sockets
+      // hanging past route timeouts; methods needing gRPC (e.g. recursiveDelete) auto-fallback.
+      _db = initializeFirestore(app, { preferRest: true });
+    } catch {
+      _db = getFirestore(app);
+    }
+  }
   globalForFirebase.__firebaseDb = _db;
   return _db;
 }

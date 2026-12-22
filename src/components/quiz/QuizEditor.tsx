@@ -291,7 +291,7 @@ export function QuizEditor({ quizId, initialTitle, initialQuestions, initialAnsw
       )}
 
       <Form {...form}>
-        <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-8 pb-40">
+        <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-8 pb-8">
           <Card>
             <CardHeader>
               <CardTitle className="text-xl font-headline text-primary flex items-center gap-2">
@@ -427,7 +427,7 @@ export function QuizEditor({ quizId, initialTitle, initialQuestions, initialAnsw
             })}
           </div>
 
-          <div className="fixed bottom-0 left-0 right-0 p-4 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] w-full max-w-4xl mx-auto flex flex-col md:flex-row gap-4 z-50 bg-background/80 backdrop-blur-xl border-t border-border/20 md:bg-transparent md:backdrop-blur-none md:border-t-0 md:bottom-6 md:left-1/2 md:-translate-x-1/2 md:p-0 md:pb-0">
+          <div className="sticky bottom-3 z-30 w-full max-w-4xl mx-auto rounded-2xl border border-border/60 bg-background/95 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] shadow-elevation-large backdrop-blur-md flex flex-col md:flex-row gap-3">
             <Button
               type="button"
               variant="secondary"

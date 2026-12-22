@@ -1,17 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
+import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 
 export const runtime = 'nodejs';
 
 export async function POST(req: NextRequest) {
-  const executiveAuth = await verifyFirebaseTokenWithRole(req, 'executive');
-  const commanderAuth = await verifyFirebaseTokenWithRole(req, 'commander');
-  if (!executiveAuth && !commanderAuth) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
+  const auth = await verifyFirebaseTokenWithAnyRole(req, ['executive', 'commander']);
+  if (!auth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
-  const auth = executiveAuth || commanderAuth!;
   const rateLimitResponse = await enforceRateLimit(`msg:${auth.uid}`, Limits.MESSAGE_POST_PER_USER);
   if (rateLimitResponse) return rateLimitResponse;
 

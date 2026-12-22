@@ -295,20 +295,20 @@ export default function QuizResults({ quiz, currentUserId }: { quiz: ValidatedQu
             </p>
           )}
 
-          <div className="flex flex-wrap justify-center gap-3 pt-2">
+          <div className="flex flex-col sm:flex-row flex-wrap justify-center gap-3 pt-2">
             {uid && (
-              <Button variant="outline" size="lg" onClick={() => setShowReview(true)}>
+              <Button variant="outline" size="lg" onClick={() => setShowReview(true)} className="w-full sm:w-auto">
                 <Eye className="mr-2 h-4 w-4" /> Review Answers
               </Button>
             )}
             {uid && (
-              <Button variant="outline" size="lg" onClick={generateMindMap} disabled={mindMapLoading}>
+              <Button variant="outline" size="lg" onClick={generateMindMap} disabled={mindMapLoading} className="w-full sm:w-auto">
                 {mindMapLoading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Network className="mr-2 h-4 w-4" />}
                 {mindMapData ? 'Mind Map' : 'Generate Mind Map'}
               </Button>
             )}
-            <Link href={user?.role === 'commander' || user?.role === 'executive' ? `/${user.role}/dashboard` : user ? '/gladiator/dashboard' : '/'}>
-              <Button size="lg">
+            <Link href={user?.role === 'commander' ? '/commander/dashboard' : user?.role === 'executive' ? '/executive/workspace' : user ? '/gladiator/dashboard' : '/'} className="w-full sm:w-auto">
+              <Button size="lg" className="w-full sm:w-auto">
                 <Home className="mr-2 h-4 w-4" />
                 Dashboard
               </Button>

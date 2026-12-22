@@ -4,8 +4,10 @@ import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { auditService } from '@/services/audit.service';
 import { Timestamp } from 'firebase-admin/firestore';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 const ALLOWED_COLLECTIONS = new Set([
   'users', 'question_bank', 'quizzes',
@@ -40,6 +42,9 @@ function restoreTimestamps(value: unknown, seen = new WeakSet<object>()): unknow
 }
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await verifyFirebaseTokenWithRole(req, 'executive');
     if (!auth) {

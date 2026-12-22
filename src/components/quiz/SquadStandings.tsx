@@ -110,7 +110,7 @@ export function SquadStandings({
                   </p>
                 )}
               </div>
-              <div className="flex items-baseline gap-1.5 shrink-0 sm:text-right">
+              <div className="flex items-baseline justify-end sm:justify-start gap-1.5 shrink-0 border-t border-border/30 pt-2 sm:border-t-0 sm:pt-0 sm:text-right">
                 <span className="font-mono text-base font-bold text-foreground tabular-nums">
                   {sq.derivedScore}
                 </span>

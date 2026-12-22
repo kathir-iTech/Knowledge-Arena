@@ -12,6 +12,7 @@ import { auditService } from '@/services/audit.service';
 import { notificationService } from '@/services/notification.service';
 import { validatePasswordStrength } from '@/lib/password-policy';
 import { revokeUserTokens } from '@/lib/session-cookie';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
@@ -195,6 +196,9 @@ async function provisionUserAccount(input: ProvisionUserInput): Promise<Provisio
 }
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const ip = getClientIp(req);
     const rl = await rateLimiter.check(`admin:${ip}`, Limits.ADMIN_WRITE_PER_IP);
@@ -615,6 +619,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await authenticateExecutive(req);
     if (!auth) {
@@ -777,6 +784,9 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await authenticateExecutive(req);
     if (!auth) {

@@ -110,7 +110,7 @@ export function AchievementsShelf({
         </Badge>
       </CardHeader>
       <CardContent>
-        <div className={cn('grid gap-2.5', compact ? 'grid-cols-2 sm:grid-cols-5' : 'grid-cols-1 sm:grid-cols-2')}>
+        <div className={cn('grid gap-2.5', compact ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5' : 'grid-cols-1 sm:grid-cols-2')}>
           {BADGE_CATALOG.map((item) => {
             const record = unlockedMap.get(item.id);
             const isUnlocked = !!record;
@@ -139,7 +139,7 @@ export function AchievementsShelf({
                     )}
                   </div>
                   <div className="min-w-0 flex-1">
-                    <p className="text-xs font-semibold leading-tight truncate">
+                    <p className="text-xs font-semibold leading-snug break-words">
                       {record?.title || item.title}
                     </p>
                     {!compact && (

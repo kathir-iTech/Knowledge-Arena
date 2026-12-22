@@ -234,23 +234,23 @@ export default function StudentManagementPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
+      <div className="grid grid-cols-3 gap-2 sm:gap-4 mb-6">
         <Card>
-          <CardContent className="py-4 text-center">
-            <p className="text-2xl font-bold">{summary.total}</p>
-            <p className="text-sm text-muted-foreground">Total</p>
+          <CardContent className="py-3 sm:py-4 px-2 sm:px-6 text-center">
+            <p className="text-xl sm:text-2xl font-bold tabular-nums">{summary.total}</p>
+            <p className="text-xs sm:text-sm text-muted-foreground">Total</p>
           </CardContent>
         </Card>
         <Card>
-          <CardContent className="py-4 text-center">
-            <p className="text-2xl font-bold text-success">{summary.active}</p>
-            <p className="text-sm text-muted-foreground">Active</p>
+          <CardContent className="py-3 sm:py-4 px-2 sm:px-6 text-center">
+            <p className="text-xl sm:text-2xl font-bold text-success tabular-nums">{summary.active}</p>
+            <p className="text-xs sm:text-sm text-muted-foreground">Active</p>
           </CardContent>
         </Card>
         <Card>
-          <CardContent className="py-4 text-center">
-            <p className="text-2xl font-bold text-muted-foreground">{summary.disabled}</p>
-            <p className="text-sm text-muted-foreground">Disabled</p>
+          <CardContent className="py-3 sm:py-4 px-2 sm:px-6 text-center">
+            <p className="text-xl sm:text-2xl font-bold text-muted-foreground tabular-nums">{summary.disabled}</p>
+            <p className="text-xs sm:text-sm text-muted-foreground">Disabled</p>
           </CardContent>
         </Card>
       </div>
@@ -271,7 +271,7 @@ export default function StudentManagementPage() {
               key={status}
               onClick={() => setStatusFilter(status)}
               className={cn(
-                'px-3.5 py-1.5 rounded-[10px] text-xs font-medium transition-all duration-300 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background',
+                'px-3.5 py-2 min-h-[36px] rounded-[10px] text-xs font-medium transition-all duration-300 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background',
                 statusFilter === status
                   ? 'bg-primary text-primary-foreground shadow-elevation-small'
                   : 'bg-secondary text-muted-foreground hover:bg-secondary/80'
@@ -350,12 +350,14 @@ export default function StudentManagementPage() {
                     {g.lastActive ? formatDate(g.lastActive) : 'Never'}
                   </span>
                 </div>
-                <div className="flex items-center justify-end gap-1.5 sm:gap-2 shrink-0 flex-wrap">
+                <div className="flex items-center justify-end gap-1 sm:gap-2 shrink-0 flex-wrap border-t border-border/30 pt-2.5 sm:border-t-0 sm:pt-0">
                   <Button
                     variant="ghost"
                     size="sm"
                     onClick={() => setSelectedGladiator(g)}
                     title="Quick profile"
+                    aria-label={`Quick profile for ${g.displayName || g.email}`}
+                    className="min-w-[36px]"
                   >
                     <User className="w-4 h-4" />
                   </Button>
@@ -364,6 +366,8 @@ export default function StudentManagementPage() {
                     size="sm"
                     onClick={() => router.push(`/executive/students/${g.uid}`)}
                     title="View full profile"
+                    aria-label={`View full profile for ${g.displayName || g.email}`}
+                    className="min-w-[36px]"
                   >
                     <ChevronRight className="w-4 h-4" />
                   </Button>
@@ -375,7 +379,9 @@ export default function StudentManagementPage() {
                     size="sm"
                     onClick={() => setToggleConfirmGladiator(g)}
                     title={g.disabled ? 'Re-enable' : 'Disable'}
+                    aria-label={`${g.disabled ? 'Re-enable' : 'Disable'} ${g.displayName || g.email}`}
                     disabled={processingToggle}
+                    className="min-w-[36px]"
                   >
                     {g.disabled ? <Check className="w-4 h-4 text-success" /> : <Ban className="w-4 h-4 text-warning" />}
                   </Button>
@@ -384,7 +390,9 @@ export default function StudentManagementPage() {
                     size="sm"
                     onClick={() => setDeleteConfirmGladiator(g)}
                     title="Delete Permanently"
+                    aria-label={`Delete ${g.displayName || g.email}`}
                     disabled={processingDelete}
+                    className="min-w-[36px]"
                   >
                     <Trash2 className="w-4 h-4 text-destructive" />
                   </Button>

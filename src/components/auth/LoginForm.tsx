@@ -29,6 +29,7 @@ export function LoginForm({ initialValues }: LoginFormProps = {}) {
   const [activeTab, setActiveTab] = useState<'signin' | 'invite'>('signin');
   const [isLoading, setIsLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const [showInvitePassword, setShowInvitePassword] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
   const [inviteCode, setInviteCode] = useState('');
@@ -116,7 +117,7 @@ export function LoginForm({ initialValues }: LoginFormProps = {}) {
             </div>
 
             <Form {...loginForm}>
-              <form onSubmit={loginForm.handleSubmit(onLoginSubmit)} className="space-y-4">
+              <form method="post" onSubmit={loginForm.handleSubmit(onLoginSubmit)} className="space-y-4">
                 <FormField
                   control={loginForm.control}
                   name="email"
@@ -148,7 +149,7 @@ export function LoginForm({ initialValues }: LoginFormProps = {}) {
                           <button
                             type="button"
                             onClick={() => setShowPassword(prev => !prev)}
-                            className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            className="absolute right-0.5 top-1/2 -translate-y-1/2 flex h-10 w-10 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                             aria-label={showPassword ? 'Hide password' : 'Show password'}
                           >
                             {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -184,7 +185,7 @@ export function LoginForm({ initialValues }: LoginFormProps = {}) {
                 Have a code from your Commander? Activate your Gladiator account once and choose your password.
               </p>
             </div>
-            <form onSubmit={onInviteSubmit} className="space-y-3">
+            <form method="post" onSubmit={onInviteSubmit} className="space-y-3">
               <div className="space-y-1">
                 <Label htmlFor="act-code" className="text-sm font-medium">Invite Code</Label>
                 <Input
@@ -221,15 +222,26 @@ export function LoginForm({ initialValues }: LoginFormProps = {}) {
               </div>
               <div className="space-y-1">
                 <Label htmlFor="act-password" className="text-sm font-medium">Choose Password</Label>
-                <Input
-                  id="act-password"
-                  type="password"
-                  placeholder="Min 8 chars, upper, lower, digit, symbol"
-                  value={invitePassword}
-                  onChange={(e) => setInvitePassword(e.target.value)}
-                  required
-                  autoComplete="new-password"
-                />
+                <div className="relative">
+                  <Input
+                    id="act-password"
+                    type={showInvitePassword ? 'text' : 'password'}
+                    placeholder="Min 8 chars, upper, lower, digit, symbol"
+                    className="pr-10"
+                    value={invitePassword}
+                    onChange={(e) => setInvitePassword(e.target.value)}
+                    required
+                    autoComplete="new-password"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowInvitePassword(prev => !prev)}
+                    className="absolute right-0.5 top-1/2 -translate-y-1/2 flex h-10 w-10 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    aria-label={showInvitePassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showInvitePassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
               </div>
               {inviteError && (
                 <p className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive" role="alert">

@@ -6,6 +6,7 @@ import { logAuthFailure } from '@/lib/security-log';
 import { auditService } from '@/services/audit.service';
 import { revokeUserTokens } from '@/lib/session-cookie';
 import { markUidRevokedInCache } from '@/lib/verify-auth';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
@@ -15,6 +16,9 @@ export const runtime = 'nodejs';
 const MAX_AUTH_AGE_MS = 5 * 60 * 1000;
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const authHeader = req.headers.get('Authorization');
     if (!authHeader?.startsWith('Bearer ')) {

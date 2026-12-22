@@ -1,12 +1,11 @@
 'use server';
 /**
  * @fileOverview AI flow for generating multiple-choice questions from PDF, DOCX, TXT, MD, and images.
- * Engine: Google Gemini (Genkit Plugin) — free tier, with multi-model fallback.
+ * Engine: Google Gemini direct REST v1beta API (zero Genkit call overhead), with fast multi-model fallback.
  */
 
-import { ai, createGenkitForKey } from '@/ai/genkit';
+import { ai } from '@/ai/genkit';
 import { z } from 'genkit';
-import { googleAI } from '@genkit-ai/googleai';
 import { unzipSync, strFromU8 } from 'fflate';
 
 import type { PDFDocumentLoadingTask } from 'pdfjs-dist/legacy/build/pdf.mjs';
@@ -44,9 +43,17 @@ import {
   getConfiguredKeys,
 } from '@/ai/key-resolver';
 import {
+  callGeminiRest,
+  GeminiHttpError,
   getAiPlatformConfig,
+  isNotFoundError,
+  isOverloadError,
+  isRestTimeoutError,
   resolveActiveModelChain,
+  sanitizeGeminiErrorMessage,
+  type GeminiRestPart,
 } from '@/ai/runtime';
+import { ACTIVE_MODEL_CHAIN } from '@/config/gemini-models';
 import {
   chunkText,
   isSafeImageDataUri,
@@ -58,7 +65,28 @@ import {
 
 const EXTRACTION_TIMEOUT_MS = 30000;
 const GEMINI_TIMEOUT_MS = 22000;
+const TICK_TOTAL_BUDGET_MS = 42000;
 const MAX_DOCX_DECOMPRESSED_BYTES = 20 * 1024 * 1024;
+
+const QUIZ_RESPONSE_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  properties: {
+    questions: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          text: { type: 'STRING' },
+          options: { type: 'ARRAY', items: { type: 'STRING' } },
+          correctAnswerIndex: { type: 'INTEGER' },
+          explanation: { type: 'STRING' },
+        },
+        required: ['text', 'options', 'correctAnswerIndex', 'explanation'],
+      },
+    },
+  },
+  required: ['questions'],
+};
 
 const QuizQuestionOutputSchema = z.object({
   text: z.string().describe('The question text.'),
@@ -84,11 +112,17 @@ const GenerateQuizFromPDFOutputSchema = z.object({
 });
 export type GenerateQuizFromPDFOutput = z.infer<typeof GenerateQuizFromPDFOutputSchema>;
 
-const MAX_RETRIES_PER_MODEL = 3;
+const MAX_RETRIES_PER_MODEL = 2;
 
-// gemini-2.0-flash / gemini-2.0-flash-lite / all gemini-1.5 models were shut down by Google on 2026-06-01.
-// gemini-3.6-flash (GA 2026-07-21) is the current recommended workhorse model; gemini-3.5-flash is the prior GA.
-const DEFAULT_MODEL_CHAIN = ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-2.5-flash'];
+const DEFAULT_MODEL_CHAIN: string[] = [...ACTIVE_MODEL_CHAIN];
+
+function dataUriToRestPart(uri: string): GeminiRestPart | null {
+  const match = uri.trim().match(/^data:(image\/(?:png|jpe?g|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) return null;
+  const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+  const data = match[2].replace(/\s+/g, '');
+  return { inlineData: { mimeType, data } };
+}
 
 const modelFallbackChain = async (): Promise<string[]> => {
   try {
@@ -154,19 +188,22 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 }
 
 function isAuthError(err: unknown): boolean {
+  if (err instanceof GeminiHttpError && err.category === 'auth') return true;
   const msg = err instanceof Error ? err.message : String(err);
   return (
+    msg.includes('401') ||
     msg.includes('403') ||
     msg.includes('PERMISSION_DENIED') ||
     msg.includes('API key') ||
     msg.includes('not authorized') ||
-    msg.includes('UNAUTHENTICATED')
+    msg.includes('UNAUTHENTICATED') ||
+    msg.includes('API_KEY_INVALID')
   );
 }
 
 function isRateLimitError(err: unknown): boolean {
-  // Delegate to central resolver's robust detection (covers status, details, message), but keep local fallback for raw string checks.
   if (isResolverQuotaError(err)) return true;
+  if (isOverloadError(err)) return true;
   const msg = err instanceof Error ? err.message : String(err);
   const lower = msg.toLowerCase();
   return (
@@ -177,13 +214,13 @@ function isRateLimitError(err: unknown): boolean {
 }
 
 function isTimeoutError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  // Must use includes, not startsWith, because errors are prefixed like "gemini-3.6-flash attempt 1: TIMEOUT:..."
-  return msg.includes('TIMEOUT:');
+  return isRestTimeoutError(err);
 }
 
 function getRetryDelaySeconds(err: unknown): number | null {
-  const ms = parseRetryDelayMs(err);
+  const ms = err instanceof GeminiHttpError && err.retryDelayMs !== null
+    ? err.retryDelayMs
+    : parseRetryDelayMs(err);
   return ms !== null ? Math.ceil(ms / 1000) : null;
 }
 
@@ -232,40 +269,29 @@ function tryParseQuestions(raw: string): { questions: QuizQuestions } | null {
 
 async function callModelWithRetry(promptText: string, modelName: string): Promise<GeminiResult> {
   const errors: string[] = [];
-  const maxAttempts = MAX_RETRIES_PER_MODEL;
-  // Track keys used for this model call to avoid retrying the same exhausted key immediately.
+  const configuredKeys = getConfiguredKeys();
+  const maxAttempts = Math.max(MAX_RETRIES_PER_MODEL, configuredKeys.length);
+  // Track keys used for this model call so we never retry the same exhausted key immediately.
   const keyHistoryForModel = new Set<string>();
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let apiKeyUsed: string | null = null;
     try {
-      // Resolve next available key with quota-aware rotation. Single-key mode returns same key.
       apiKeyUsed = await getGeminiApiKey();
+      if (keyHistoryForModel.has(apiKeyUsed)) break;
       keyHistoryForModel.add(apiKeyUsed);
-      const tmpAi = createGenkitForKey(apiKeyUsed);
-      const _response = await withTimeout(
-        tmpAi.generate({
-          model: googleAI.model(modelName),
-          prompt: promptText,
-          output: {
-            schema: z.object({
-              questions: z.array(QuizQuestionOutputSchema),
-            }),
-          },
-        }),
-        GEMINI_TIMEOUT_MS,
-        `Gemini:${modelName}`
-      );
 
-      const genResponse = _response as { output?: { questions?: unknown[] }; text?: string };
-      const structured = genResponse.output?.questions?.filter(isValidParsedQuestion);
-      if (structured && structured.length > 0) {
-        return { ok: true, output: { questions: structured }, engine: modelName };
-      }
+      const restRes = await callGeminiRest({
+        model: modelName,
+        apiKey: apiKeyUsed,
+        parts: [{ text: promptText }],
+        timeoutMs: GEMINI_TIMEOUT_MS,
+        timeoutLabel: `Gemini:${modelName}`,
+        responseSchema: QUIZ_RESPONSE_SCHEMA,
+      });
 
-      const raw = genResponse.text;
-      if (raw) {
-        const parsed = tryParseQuestions(raw);
+      if (restRes.text) {
+        const parsed = tryParseQuestions(restRes.text);
         if (parsed) {
           return { ok: true, output: parsed, engine: modelName };
         }
@@ -273,66 +299,54 @@ async function callModelWithRetry(promptText: string, modelName: string): Promis
 
       throw new Error(`PARSE_FAILED_${modelName}`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const cleanMsg = sanitizeGeminiErrorMessage(err);
       const retrySec = getRetryDelaySeconds(err);
-      const enriched = retrySec ? `${msg} (retryAfter ${retrySec}s)` : msg;
+      const enriched = retrySec ? `${cleanMsg} (retryAfter ${retrySec}s)` : cleanMsg;
       errors.push(`${modelName} attempt ${attempt}: ${enriched}`);
-      console.error(`[Forge] Gemini call failed (${modelName}, attempt ${attempt}/${maxAttempts})`, '\n' + formatError(err));
+      console.error(`[Forge] Gemini call failed (${modelName}, attempt ${attempt}/${maxAttempts}): ${enriched}`);
 
-      // Auth / invalid-key handling: mark long cooldown (24h) and rotate if spare keys exist, else fail fast.
+      // Fast-skip retired/missing model (404): 0 retries, 0 extra key rotations.
+      if (isNotFoundError(err)) {
+        return { ok: false, reason: 'all_models_failed', errors };
+      }
+
+      // Auth / invalid-key handling: mark long cooldown (24h) and rotate if spare keys exist.
       if (isAuthError(err) || isResolverAuthError(err)) {
         if (apiKeyUsed) markKeyCooldown(apiKeyUsed, 24 * 60 * 60 * 1000);
-        const configured = getConfiguredKeys().length;
-        if (configured > 1 && keyHistoryForModel.size < configured) {
-          // Try next key immediately — don't burn retries on known-invalid key.
+        if (configuredKeys.length > 1 && keyHistoryForModel.size < configuredKeys.length) {
           continue;
         }
         throw err;
       }
 
-      // Quota / 429 handling: mark cooldown and rotate key on next iteration instead of blind same-key retry.
-      if (isResolverQuotaError(err)) {
-        const delayMs = parseRetryDelayMs(err);
+      // Quota / 429 handling: mark cooldown and rotate immediately to next untried key.
+      if ((err instanceof GeminiHttpError && err.category === 'quota') || isResolverQuotaError(err)) {
+        const delayMs = err instanceof GeminiHttpError ? err.retryDelayMs : parseRetryDelayMs(err);
         if (apiKeyUsed) markKeyCooldown(apiKeyUsed, delayMs);
-        // If we have spare keys and haven't exhausted them, retry immediately with next key (no backoff).
-        // Otherwise cap retries: if we already tried all configured keys, return quota_exceeded fast.
-        const configured = getConfiguredKeys().length;
-        if (keyHistoryForModel.size >= configured && configured > 1) {
-          // Already tried every key once for this model — don't burn remaining attempts on same set.
-          // Return early with quota reason so callGeminiWithFallback can surface correctly.
-          return { ok: false, reason: 'quota_exceeded', errors };
-        }
-        if (isTimeoutError(err)) {
-          // quota errors that also look like timeout should not double-count; still treat as quota
-        }
-        if (attempt === maxAttempts) {
-          return { ok: false, reason: 'quota_exceeded', errors };
-        }
-        // For multi-key rotation, don't wait exponential backoff — try next key right away.
-        const keys = getConfiguredKeys();
-        if (keys.length > 1 && keyHistoryForModel.size < keys.length) {
+        if (configuredKeys.length > 1 && keyHistoryForModel.size < configuredKeys.length) {
           continue;
         }
-        // Single-key mode: exponential backoff but capped at 2-3 attempts total (already)
-        await new Promise((r) => setTimeout(r, 1000 * attempt));
-        continue;
+        return { ok: false, reason: 'quota_exceeded', errors };
       }
 
-      // Timeout: do not retry indefinitely; cap at MAX_RETRIES_PER_MODEL with backoff ceiling.
+      // Timeout: move immediately to the next model in the fallback chain.
       if (isTimeoutError(err)) {
-        if (attempt === maxAttempts) {
-          return { ok: false, reason: 'timeout', errors };
-        }
-        await new Promise((r) => setTimeout(r, 1000 * attempt));
-        continue;
+        return { ok: false, reason: 'timeout', errors };
       }
 
-      // Non-quota, non-timeout errors (e.g., 500/503) — still retry with exponential backoff but bounded.
-      if (attempt === maxAttempts) {
+      // 503 / high-demand overload: try at most 1 spare key immediately, then switch model.
+      if (isOverloadError(err)) {
+        if (attempt < 2 && configuredKeys.length > 1 && keyHistoryForModel.size < configuredKeys.length) {
+          continue;
+        }
         return { ok: false, reason: 'all_models_failed', errors };
       }
 
-      await new Promise((r) => setTimeout(r, 1000 * attempt));
+      if (attempt >= MAX_RETRIES_PER_MODEL) {
+        return { ok: false, reason: 'all_models_failed', errors };
+      }
+
+      await new Promise((r) => setTimeout(r, 500));
     }
   }
 
@@ -999,46 +1013,37 @@ async function callVisionWithFallback(
 ): Promise<GeminiResult> {
   const errors: string[] = [];
   const chain = await modelFallbackChain();
+  const configuredKeys = getConfiguredKeys();
+  const parts: GeminiRestPart[] = [{ text: promptText }];
+  for (const imgUri of safeImages) {
+    const inlinePart = dataUriToRestPart(imgUri);
+    if (inlinePart) parts.push(inlinePart);
+  }
+  if (parts.length <= 1) {
+    return { ok: false, reason: 'all_models_failed', errors: ['PDF_UNSUPPORTED: no valid image inputs'] };
+  }
 
   for (const modelName of chain) {
     const keyHistoryForModel = new Set<string>();
-    for (let attempt = 1; attempt <= MAX_RETRIES_PER_MODEL; attempt++) {
+    const maxAttempts = Math.max(MAX_RETRIES_PER_MODEL, configuredKeys.length);
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       let apiKeyUsed: string | null = null;
       try {
-        const parts: VisionPart[] = [{ text: promptText }];
-        for (const imgUri of safeImages) {
-          // Genkit expects { media: { url: dataUri } }, not raw inlineData
-          // (inlineData is the underlying Google API type that caused
-          // "Unsupported Part type" for gemini-3.6-flash).
-          parts.push({ media: { url: imgUri } });
-        }
-
         apiKeyUsed = await getGeminiApiKey();
+        if (keyHistoryForModel.has(apiKeyUsed)) break;
         keyHistoryForModel.add(apiKeyUsed);
-        const tmpAi = createGenkitForKey(apiKeyUsed);
-        const _response = await withTimeout(
-          tmpAi.generate({
-            model: googleAI.model(modelName),
-            prompt: parts,
-            output: {
-              schema: z.object({
-                questions: z.array(QuizQuestionOutputSchema),
-              }),
-            },
-          }),
-          GEMINI_TIMEOUT_MS,
-          `Gemini:${modelName}`
-        );
 
-        const genResponse = _response as { output?: { questions?: unknown[] }; text?: string };
-        const structured = genResponse.output?.questions?.filter(isValidParsedQuestion);
-        if (structured && structured.length > 0) {
-          return { ok: true, output: { questions: structured }, engine: modelName };
-        }
+        const restRes = await callGeminiRest({
+          model: modelName,
+          apiKey: apiKeyUsed,
+          parts,
+          timeoutMs: GEMINI_TIMEOUT_MS,
+          timeoutLabel: `Gemini:${modelName}`,
+          responseSchema: QUIZ_RESPONSE_SCHEMA,
+        });
 
-        const raw = genResponse.text;
-        if (raw) {
-          const parsed = tryParseQuestions(raw);
+        if (restRes.text) {
+          const parsed = tryParseQuestions(restRes.text);
           if (parsed) {
             return { ok: true, output: parsed, engine: modelName };
           }
@@ -1046,40 +1051,50 @@ async function callVisionWithFallback(
 
         throw new Error(`PARSE_FAILED_${modelName}`);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const cleanMsg = sanitizeGeminiErrorMessage(err);
         const retrySec = getRetryDelaySeconds(err);
-        const enriched = retrySec ? `${msg} (retryAfter ${retrySec}s)` : msg;
+        const enriched = retrySec ? `${cleanMsg} (retryAfter ${retrySec}s)` : cleanMsg;
         errors.push(`${modelName} attempt ${attempt}: ${enriched}`);
-        console.error(`[Forge] Gemini vision call failed (${modelName}, attempt ${attempt}/${MAX_RETRIES_PER_MODEL})`, '\n' + formatError(err));
+        console.error(`[Forge] Gemini vision call failed (${modelName}, attempt ${attempt}/${maxAttempts}): ${enriched}`);
 
+        // Fast-skip retired/missing model (404): 0 retries.
+        if (isNotFoundError(err)) {
+          break;
+        }
         if (isAuthError(err) || isResolverAuthError(err)) {
           if (apiKeyUsed) markKeyCooldown(apiKeyUsed, 24 * 60 * 60 * 1000);
-          const configured = getConfiguredKeys().length;
-          if (configured > 1 && keyHistoryForModel.size < configured) {
+          if (configuredKeys.length > 1 && keyHistoryForModel.size < configuredKeys.length) {
             continue;
           }
           throw err;
         }
-        if (isResolverQuotaError(err)) {
-          const delayMs = parseRetryDelayMs(err);
+        if ((err instanceof GeminiHttpError && err.category === 'quota') || isResolverQuotaError(err)) {
+          const delayMs = err instanceof GeminiHttpError ? err.retryDelayMs : parseRetryDelayMs(err);
           if (apiKeyUsed) markKeyCooldown(apiKeyUsed, delayMs);
-          const configured = getConfiguredKeys().length;
-          if (keyHistoryForModel.size >= configured && configured > 1) {
-            break;
-          }
-          if (configured > 1) {
+          if (configuredKeys.length > 1 && keyHistoryForModel.size < configuredKeys.length) {
             continue;
           }
+          break;
         }
-        if (attempt < MAX_RETRIES_PER_MODEL) {
-          await new Promise((r) => setTimeout(r, 1000 * attempt));
+        if (isTimeoutError(err)) {
+          break;
         }
+        if (isOverloadError(err)) {
+          if (attempt < 2 && configuredKeys.length > 1 && keyHistoryForModel.size < configuredKeys.length) {
+            continue;
+          }
+          break;
+        }
+        if (attempt >= MAX_RETRIES_PER_MODEL) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 500));
       }
     }
   }
 
-  const anyQuota = errors.some(e => isRateLimitError(e));
-  const anyTimeout = errors.some(e => isTimeoutError(e));
+  const anyQuota = errors.some((e) => isRateLimitError(e));
+  const anyTimeout = errors.some((e) => isTimeoutError(e));
   if (anyQuota && !anyTimeout) return { ok: false, reason: 'quota_exceeded', errors };
   if (anyTimeout && !anyQuota) return { ok: false, reason: 'timeout', errors };
   return { ok: false, reason: 'all_models_failed', errors };
@@ -1386,7 +1401,7 @@ async function generateContentFromExtracted(
     result = await generatePromptWithImages(combinedText, imageDataUris, difficulty, questionCount);
   } else {
     const MAX_CHUNK = 40000;
-    const chunks = chunkText(combinedText, MAX_CHUNK);
+    const chunks = selectPreferredForgeChunks(chunkText(combinedText, MAX_CHUNK));
     const chunkCount = chunks.length;
 
     if (chunkCount > 1) {
@@ -1397,10 +1412,11 @@ async function generateContentFromExtracted(
       for (let ci = 0; ci < chunks.length; ci++) {
         const remaining = questionCount - allQuestions.length;
         if (remaining <= 0) break;
+        const spreadIdx = spreadChunkIndex(ci, chunkCount);
         const countForChunk = ci === chunks.length - 1 ? remaining : Math.min(remaining, perChunk);
         const avoidStems = allQuestions.slice(-15).map((q) => q.text);
         const chunkResult = await callGeminiWithFallback(
-          buildPrompt(chunks[ci], difficulty, countForChunk, avoidStems)
+          buildPrompt(chunks[spreadIdx], difficulty, countForChunk, avoidStems)
         );
         if (chunkResult.ok) {
           const { kept } = dedupeForgeQuestions(allQuestions as ForgeQuestion[], chunkResult.output.questions as ForgeQuestion[]);
@@ -1543,7 +1559,7 @@ export interface ForgeTickDiagnostics {
   chunkIndex: number;
   totalChunks: number;
   durationMs: number;
-  errorCategory?: 'quota' | 'timeout' | 'auth' | 'other';
+  errorCategory?: 'quota' | 'timeout' | 'auth' | 'not_found' | 'other';
   errorDetail?: string;
 }
 
@@ -1577,10 +1593,7 @@ interface ForgeCreateOutput {
 
 type SingleAttemptResult =
   | { ok: true; questions: QuizQuestions; engine: string; keyIndex: number; durationMs: number }
-  | { ok: false; category: 'quota' | 'timeout' | 'auth' | 'other'; error: string; retryAfterMs?: number; keyIndex: number; durationMs: number };
-
-/** Gemini content parts this file builds: text prompts + image data URIs. */
-type VisionPart = { text: string } | { media: { url: string } };
+  | { ok: false; category: 'quota' | 'timeout' | 'auth' | 'not_found' | 'other'; error: string; retryAfterMs?: number; keyIndex: number; durationMs: number };
 
 function checkForgePayload(documents: Array<{ name?: string; kind: z.infer<typeof ExtractedDocumentSchema>['kind']; text?: string; imageDataUris?: string[] }>):
   | { combinedText: string; imageDataUris: string[] }
@@ -1603,18 +1616,24 @@ function checkForgePayload(documents: Array<{ name?: string; kind: z.infer<typeo
   return { combinedText, imageDataUris };
 }
 
-// Tries healthy free keys immediately on instant quota/auth failures (429/403),
-// while bounding total Gemini call time safely under Vercel's 60s maxDuration.
-async function generateOnceForJob(promptText: string, modelName: string, parts?: VisionPart[]): Promise<SingleAttemptResult> {
+// Tries healthy free keys immediately on instant quota/auth/503 failures (429/403/503),
+// fast-skips 404 models with 0 retries, and stays safely under the caller's remaining budget.
+async function generateOnceForJob(
+  promptText: string,
+  modelName: string,
+  parts?: GeminiRestPart[],
+  deadlineAtMs?: number
+): Promise<SingleAttemptResult> {
   const startedAt = Date.now();
+  const effectiveDeadline = deadlineAtMs ?? startedAt + TICK_TOTAL_BUDGET_MS;
   const configuredKeys = getConfiguredKeys();
   const maxKeyAttempts = Math.max(1, configuredKeys.length);
   const triedKeys = new Set<string>();
   let lastFailure: SingleAttemptResult | null = null;
 
   for (let attempt = 0; attempt < maxKeyAttempts; attempt++) {
-    // Stop before risking a 60s Lambda kill if elapsed time already grew.
-    if (attempt > 0 && Date.now() - startedAt > 20_000) {
+    const remainingBudgetMs = effectiveDeadline - Date.now();
+    if (attempt > 0 && remainingBudgetMs < 6_000) {
       break;
     }
     let apiKey: string | null = null;
@@ -1624,30 +1643,19 @@ async function generateOnceForJob(promptText: string, modelName: string, parts?:
       if (triedKeys.has(apiKey)) break;
       triedKeys.add(apiKey);
       keyIndex = getKeyIndex(apiKey);
-      const tmpAi = createGenkitForKey(apiKey);
-      const remainingBudgetMs = Math.max(10_000, Math.min(GEMINI_TIMEOUT_MS, 42_000 - (Date.now() - startedAt)));
-      const _response = await withTimeout(
-        tmpAi.generate({
-          model: googleAI.model(modelName),
-          prompt: parts ?? promptText,
-          output: {
-            schema: z.object({
-              questions: z.array(QuizQuestionOutputSchema),
-            }),
-          },
-        }),
-        remainingBudgetMs,
-        `Gemini:${modelName}`
-      );
+      const timeoutMs = Math.max(6_000, Math.min(GEMINI_TIMEOUT_MS, remainingBudgetMs));
 
-      const genResponse = _response as { output?: { questions?: unknown[] }; text?: string };
-      const structured = genResponse.output?.questions?.filter(isValidParsedQuestion);
-      if (structured && structured.length > 0) {
-        return { ok: true, questions: structured, engine: modelName, keyIndex, durationMs: Date.now() - startedAt };
-      }
-      const raw = genResponse.text;
-      if (raw) {
-        const parsed = tryParseQuestions(raw);
+      const restRes = await callGeminiRest({
+        model: modelName,
+        apiKey,
+        parts: parts ?? [{ text: promptText }],
+        timeoutMs,
+        timeoutLabel: `Gemini:${modelName}`,
+        responseSchema: QUIZ_RESPONSE_SCHEMA,
+      });
+
+      if (restRes.text) {
+        const parsed = tryParseQuestions(restRes.text);
         if (parsed) {
           return { ok: true, questions: parsed.questions, engine: modelName, keyIndex, durationMs: Date.now() - startedAt };
         }
@@ -1660,16 +1668,22 @@ async function generateOnceForJob(promptText: string, modelName: string, parts?:
         durationMs: Date.now() - startedAt,
       };
     } catch (err) {
-      const msg = errorToString(err);
-      const lower = msg.toLowerCase();
-      const resolverQuota = isResolverQuotaError(err);
+      const cleanMsg = sanitizeGeminiErrorMessage(err);
+      const lower = cleanMsg.toLowerCase();
+
+      // Retired/unavailable model (404): fast-skip immediately with zero retries on other keys.
+      if (isNotFoundError(err)) {
+        return { ok: false, category: 'not_found', error: cleanMsg, keyIndex, durationMs: Date.now() - startedAt };
+      }
 
       if (isAuthError(err) || isResolverAuthError(err) || lower.includes('api_key_invalid')) {
         if (apiKey) markKeyCooldown(apiKey, 24 * 60 * 60 * 1000);
-        lastFailure = { ok: false, category: 'auth', error: msg, keyIndex, durationMs: Date.now() - startedAt };
+        lastFailure = { ok: false, category: 'auth', error: cleanMsg, keyIndex, durationMs: Date.now() - startedAt };
         if (hasAvailableGeminiKey()) continue;
         return lastFailure;
       }
+
+      const resolverQuota = (err instanceof GeminiHttpError && err.category === 'quota') || isResolverQuotaError(err);
       if (
         resolverQuota ||
         lower.includes('quota') ||
@@ -1682,18 +1696,27 @@ async function generateOnceForJob(promptText: string, modelName: string, parts?:
         lower.includes('all_gemini_keys_exhausted') ||
         lower.includes('all ai capacity exhausted')
       ) {
-        const delayMs = parseRetryDelayMs(err);
+        const delayMs = err instanceof GeminiHttpError ? err.retryDelayMs : parseRetryDelayMs(err);
         if (apiKey) markKeyCooldown(apiKey, delayMs);
-        lastFailure = { ok: false, category: 'quota', error: msg, retryAfterMs: delayMs ?? undefined, keyIndex, durationMs: Date.now() - startedAt };
+        lastFailure = { ok: false, category: 'quota', error: cleanMsg, retryAfterMs: delayMs ?? undefined, keyIndex, durationMs: Date.now() - startedAt };
         if (hasAvailableGeminiKey() && !lower.includes('all_gemini_keys_exhausted')) {
           continue;
         }
         return lastFailure;
       }
-      if (isTimeoutError(err)) {
-        return { ok: false, category: 'timeout', error: msg, keyIndex, durationMs: Date.now() - startedAt };
+
+      if (isOverloadError(err)) {
+        lastFailure = { ok: false, category: 'other', error: cleanMsg, keyIndex, durationMs: Date.now() - startedAt };
+        if (attempt === 0 && maxKeyAttempts > 1 && effectiveDeadline - Date.now() > 8_000) {
+          continue;
+        }
+        return lastFailure;
       }
-      return { ok: false, category: 'other', error: msg, keyIndex, durationMs: Date.now() - startedAt };
+
+      if (isTimeoutError(err)) {
+        return { ok: false, category: 'timeout', error: cleanMsg, keyIndex, durationMs: Date.now() - startedAt };
+      }
+      return { ok: false, category: 'other', error: cleanMsg, keyIndex, durationMs: Date.now() - startedAt };
     }
   }
 
@@ -1709,6 +1732,7 @@ async function generateOnceForJob(promptText: string, modelName: string, parts?:
 
 function compileForgeError(attempt: Extract<SingleAttemptResult, { ok: false }>): string {
   const suffix = attempt.retryAfterMs ? ` Retry after ~${Math.round(attempt.retryAfterMs / 1000)}s.` : '';
+  const cleanDetail = sanitizeGeminiErrorMessage(attempt.error, 180);
   switch (attempt.category) {
     case 'quota':
       return `FORGE_QUOTA: AI generation temporarily unavailable due to quota limits.${suffix}`;
@@ -1716,8 +1740,10 @@ function compileForgeError(attempt: Extract<SingleAttemptResult, { ok: false }>)
       return `FORGE_TIMEOUT: AI generation timed out after ${Math.round(GEMINI_TIMEOUT_MS / 1000)}s.${suffix} Your document may be very large or complex.`;
     case 'auth':
       return `FORGE_AUTH: AI is not configured correctly (invalid API key).${suffix} Contact your administrator.`;
+    case 'not_found':
+      return `FORGE_OTHER: Model unavailable (HTTP 404). ${cleanDetail}`;
     default:
-      return `FORGE_OTHER: AI generation failed. ${attempt.error}`;
+      return `FORGE_OTHER: AI generation failed. ${cleanDetail}`;
   }
 }
 
@@ -1950,8 +1976,6 @@ export async function runForgeTick(input: RunForgeTickInput): Promise<ForgeTickO
     const payload: PayloadParts = await forgeJobService.loadPayload(jobId);
     const normalizedText = payload.text.replace(/\s+/g, ' ').trim();
     const chain = await modelFallbackChain();
-    const modelIndex = job.cursor.modelIndex % Math.max(1, chain.length);
-    const modelName = chain[modelIndex];
     const remaining = job.questionCount - job.generatedCount;
     const requested = Math.min(FORGE_TICK_QA, remaining);
 
@@ -1977,21 +2001,51 @@ export async function runForgeTick(input: RunForgeTickInput): Promise<ForgeTickO
     const existingQuestions = ((job.questions as ForgeQuestion[] | undefined) ?? []) as ForgeQuestion[];
     const avoidStems = existingQuestions.slice(-15).map((q) => q.text);
 
-    const resolvedAttempt = tickImages.length > 0
-      ? await (() => {
-          const visionPrompt = buildVisionPrompt(chunkContent, job.difficulty, requested, avoidStems);
-          return generateOnceForJob(
-            visionPrompt,
-            modelName,
-            [{ text: visionPrompt }, ...tickImages.map((uri) => ({ media: { url: uri } }))]
-          );
-        })()
-      : await generateOnceForJob(buildPrompt(chunkContent, job.difficulty, requested, avoidStems), modelName);
+    const tickDeadlineMs = now + TICK_TOTAL_BUDGET_MS;
+    const startModelIndex = job.cursor.modelIndex % Math.max(1, chain.length);
+    const tickPrompt = tickImages.length > 0
+      ? buildVisionPrompt(chunkContent, job.difficulty, requested, avoidStems)
+      : buildPrompt(chunkContent, job.difficulty, requested, avoidStems);
+    const tickParts: GeminiRestPart[] | undefined = tickImages.length > 0
+      ? [
+          { text: tickPrompt },
+          ...tickImages
+            .map(dataUriToRestPart)
+            .filter((p): p is GeminiRestPart => p !== null),
+        ]
+      : undefined;
+
+    let resolvedAttempt: SingleAttemptResult | null = null;
+    let triedModelIndex = startModelIndex;
+    let modelName = chain[startModelIndex];
+
+    for (let offset = 0; offset < chain.length; offset++) {
+      if (offset > 0 && tickDeadlineMs - Date.now() < 7_000) {
+        break;
+      }
+      triedModelIndex = (startModelIndex + offset) % Math.max(1, chain.length);
+      modelName = chain[triedModelIndex];
+      const attemptResult = await generateOnceForJob(tickPrompt, modelName, tickParts, tickDeadlineMs);
+      resolvedAttempt = attemptResult;
+      if (attemptResult.ok) break;
+      // Rotate directly to next model on 404/503/other/quota/timeout while tick budget allows.
+      if (attemptResult.category === 'auth' && !hasAvailableGeminiKey()) break;
+    }
+
+    if (!resolvedAttempt) {
+      resolvedAttempt = {
+        ok: false,
+        category: 'other',
+        error: 'No Gemini models available to run this tick.',
+        keyIndex: -1,
+        durationMs: Date.now() - now,
+      };
+    }
 
     const nextChunkIndex = (rawChunkIdx + 1) % Math.max(1, cycleSize);
     const nextCursor = {
       chunkIndex: nextChunkIndex,
-      modelIndex: resolvedAttempt.ok ? modelIndex : (modelIndex + 1) % Math.max(1, chain.length),
+      modelIndex: resolvedAttempt.ok ? triedModelIndex : (triedModelIndex + 1) % Math.max(1, chain.length),
       ticks: job.cursor.ticks + 1,
     };
 
@@ -2107,7 +2161,7 @@ export async function runForgeTick(input: RunForgeTickInput): Promise<ForgeTickO
     const final = consecutiveFailures >= FORGE_MAX_CONSECUTIVE_FAILURES;
     const nextCursor = {
       chunkIndex: job.cursor.chunkIndex,
-      modelIndex: (job.cursor.modelIndex + 1) % 3,
+      modelIndex: (job.cursor.modelIndex + 1) % Math.max(1, ACTIVE_MODEL_CHAIN.length),
       ticks: job.cursor.ticks + 1,
     };
     const nextAttemptAt = final ? 0 : now + FORGE_GENERIC_BACKOFF_MS;

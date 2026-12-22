@@ -143,13 +143,13 @@ function BattleHistoryCard({ quiz }: { quiz: ValidatedQuiz }) {
   return (
     <Card>
       <CardContent className="p-5">
-        <div className="flex items-start justify-between gap-4">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 sm:gap-4">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 mb-1">
-              <span className="text-card-title font-headline tracking-tight truncate block">{quiz.title}</span>
+            <div className="flex flex-wrap items-center gap-2 mb-1">
+              <span className="text-card-title font-headline tracking-tight break-words">{quiz.title}</span>
               <Badge variant="default" className="text-[10px] shrink-0">COMPLETED</Badge>
             </div>
-            <div className="flex items-center gap-3 text-xs text-muted-foreground mt-1.5 flex-wrap">
+            <div className="flex items-center gap-x-3 gap-y-1.5 text-xs text-muted-foreground mt-1.5 flex-wrap">
               <span className="font-mono text-[11px] bg-muted/50 px-2 py-0.5 rounded-[6px]">{quiz.id}</span>
               <span className="flex items-center gap-1">
                 <Users className="w-3 h-3" />
@@ -171,14 +171,14 @@ function BattleHistoryCard({ quiz }: { quiz: ValidatedQuiz }) {
               )}
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <Button size="sm" variant="outline" onClick={exportCSV}>
+          <div className="flex flex-wrap items-center gap-2 shrink-0 border-t border-border/30 pt-3 sm:border-t-0 sm:pt-0">
+            <Button size="sm" variant="outline" onClick={exportCSV} className="flex-1 sm:flex-none">
               <Download className="w-3.5 h-3.5 mr-1" /> CSV
             </Button>
-            <Button asChild size="sm" variant="default">
+            <Button asChild size="sm" variant="default" className="flex-1 sm:flex-none">
               <Link href={`/commander/analysis/${quiz.id}`}><BarChart3 className="w-3.5 h-3.5 mr-1" /> Analysis</Link>
             </Button>
-            <Button asChild size="sm" variant="outline">
+            <Button asChild size="sm" variant="outline" className="flex-1 sm:flex-none">
               <Link href={`/battle/${quiz.id}`}>View</Link>
             </Button>
           </div>

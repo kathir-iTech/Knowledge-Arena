@@ -3,8 +3,10 @@ import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { auditService } from '@/services/audit.service';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 interface BackupData {
   metadata: {
@@ -19,6 +21,9 @@ interface BackupData {
 }
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   const auth = await verifyFirebaseTokenWithRole(req, 'executive');
   if (!auth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -54,7 +59,7 @@ export async function POST(req: NextRequest) {
     const e = err as { message?: string };
     console.error(`[Backup Export] Failed to export collection "${name}":`, e?.message);
     backup.data[name] = [];
-    backup.warnings.push(`Failed to export collection "${name}": ${e?.message || 'unknown error'}`);
+    backup.warnings.push(`Failed to export collection "${name}"`);
       }
     }
 

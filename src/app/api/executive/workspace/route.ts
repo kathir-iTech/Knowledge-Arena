@@ -6,6 +6,7 @@ import { getConfiguredKeys, getKeyHealth } from '@/ai/key-resolver';
 import { QUIZ_WAITING, QUIZ_READY, QUIZ_LIVE, QUIZ_PAUSED, QUIZ_FINISHED, PS_BLOCKED } from '@/lib/constants';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 interface HealthCheck {
   status: 'healthy' | 'warning' | 'offline';
@@ -135,10 +136,12 @@ export async function GET(req: NextRequest) {
     const newUsersToday = allUserDocs.filter(d => (d.data().createdAt || 0) >= dayStart.getTime()).length;
     const newUsersThisWeek = allUserDocs.filter(d => (d.data().createdAt || 0) >= weekStart.getTime()).length;
 
-    // Questions imported (from question_bank) — any source other than manually added
+    // Questions imported (from question_bank) — any AI/PDF source other than manually added
+    const AI_QUESTION_SOURCES = new Set(['ai', 'ai_pdf_forge', 'ai_forge', 'pdf', 'pdf_forge', 'gemini']);
     const aiImportedCount = questionsSnap.docs.filter(d => {
       const data = d.data();
-      return data.createdBy === 'ai_import' || ['ai', 'ai_pdf_forge', 'pdf'].includes(data.source);
+      const src = typeof data.source === 'string' ? data.source.trim().toLowerCase() : '';
+      return data.createdBy === 'ai_import' || AI_QUESTION_SOURCES.has(src);
     }).length;
     const questionsAddedThisWeek = questionsSnap.docs.filter(d => {
       const t = d.data().createdAt?.toMillis?.() ?? d.data().createdAt ?? 0;

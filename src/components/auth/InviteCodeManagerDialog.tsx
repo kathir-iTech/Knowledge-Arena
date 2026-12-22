@@ -274,7 +274,7 @@ export function InviteCodeManagerDialog({
                           <Badge variant="outline" className="text-[11px]">@{inv.institutionDomain}</Badge>
                         )}
                       </div>
-                      <p className="text-xs text-muted-foreground truncate">
+                      <p className="text-xs text-muted-foreground break-words">
                         {inv.label} · {inv.usedCount}/{inv.maxUses} used · Expires {new Date(inv.expiresAt).toLocaleString()}
                       </p>
                     </div>
@@ -288,9 +288,11 @@ export function InviteCodeManagerDialog({
                           type="button"
                           variant="ghost"
                           size="sm"
-                          className="text-destructive hover:text-destructive"
+                          className="text-destructive hover:text-destructive min-w-[36px]"
                           disabled={revokingCode === inv.code}
                           onClick={() => handleRevoke(inv.code)}
+                          aria-label={`Revoke invite ${formatCodeDisplay(inv.code)}`}
+                          title="Revoke invite code"
                         >
                           {revokingCode === inv.code ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
                         </Button>

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { auditService } from '@/services/audit.service';
 import { notificationService } from '@/services/notification.service';
@@ -81,6 +82,9 @@ export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const { id: convId } = await context.params;
     const verified = await verifyParticipant(req, convId);

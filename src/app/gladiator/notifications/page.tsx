@@ -349,11 +349,11 @@ export default function GladiatorNotificationsPage() {
                     <Button
                       variant="ghost"
                       size="icon"
-                      className="w-7 h-7 text-muted-foreground hover:text-destructive"
+                      className="h-10 w-10 touch-target text-muted-foreground hover:text-destructive"
                       onClick={e => { e.stopPropagation(); handleDelete(n.id); }}
                       aria-label="Delete notification"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="w-4 h-4" />
                     </Button>
                   </div>
                 </CardContent>

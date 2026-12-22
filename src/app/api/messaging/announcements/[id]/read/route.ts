@@ -1,11 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 
 export const runtime = 'nodejs';
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   const commanderAuth = await verifyFirebaseTokenWithRole(req, 'commander');
   if (!commanderAuth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

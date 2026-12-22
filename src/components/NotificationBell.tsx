@@ -19,7 +19,7 @@ function formatRelative(ms: number): string {
   return `${Math.floor(hrs / 24)}d ago`;
 }
 
-export function NotificationBell({ className }: { className?: string }) {
+export function NotificationBell({ className, align = 'right', compact = false }: { className?: string; align?: 'left' | 'right'; compact?: boolean }) {
   const { user } = useAuth();
   const { notifications, notifCount, markRead, markAllRead } = useRealtimeNotifications({ includeMessages: false });
   const [open, setOpen] = useState(false);
@@ -59,7 +59,7 @@ export function NotificationBell({ className }: { className?: string }) {
         variant="ghost"
         size="icon"
         onClick={() => setOpen((v) => !v)}
-        className="relative h-9 w-9 touch-target"
+        className={cn('relative touch-target', compact ? 'h-8 w-8' : 'h-9 w-9')}
         aria-label={notifCount > 0 ? `Notifications (${notifCount} unread)` : 'Notifications'}
         aria-expanded={open}
         aria-haspopup="dialog"
@@ -76,15 +76,18 @@ export function NotificationBell({ className }: { className?: string }) {
         <div
           role="dialog"
           aria-label="Recent notifications"
-          className="absolute right-0 top-11 z-50 w-80 max-w-[calc(100vw-2rem)] rounded-[14px] border border-border/60 bg-popover text-popover-foreground shadow-elevation-large overflow-hidden animate-in"
+          className={cn(
+            'absolute top-11 z-50 w-80 max-w-[calc(100vw-2rem)] rounded-[14px] border border-border/60 bg-popover text-popover-foreground shadow-elevation-large overflow-hidden animate-in',
+            align === 'left' ? 'left-0' : 'right-0'
+          )}
         >
-          <div className="flex items-center justify-between border-b border-border/50 px-3.5 py-2.5">
+          <div className="flex items-center justify-between gap-2 border-b border-border/50 px-3.5 py-2.5">
             <span className="text-sm font-semibold">Notifications</span>
             {notifCount > 0 && (
               <button
                 type="button"
                 onClick={() => void markAllRead()}
-                className="inline-flex items-center gap-1 text-xs text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded"
               >
                 <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
                 Mark all read

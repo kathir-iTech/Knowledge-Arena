@@ -357,7 +357,7 @@ export default function CommanderManagementPage() {
               key={status}
               onClick={() => setStatusFilter(status)}
               className={cn(
-                'px-3.5 py-1.5 rounded-[10px] text-xs font-medium transition-all duration-300 ease-out',
+                'px-3.5 py-2 min-h-[36px] rounded-[10px] text-xs font-medium transition-all duration-300 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background',
                 statusFilter === status
                   ? 'bg-primary text-primary-foreground shadow-elevation-small'
                   : 'bg-secondary text-muted-foreground hover:bg-secondary/80'
@@ -478,12 +478,14 @@ export default function CommanderManagementPage() {
                     {c.lastActive ? formatDate(c.lastActive) : 'Never'}
                   </span>
                 </div>
-                <div className="flex items-center justify-end gap-1.5 sm:gap-2 shrink-0 flex-wrap">
+                <div className="flex items-center justify-end gap-1 sm:gap-2 shrink-0 flex-wrap border-t border-border/30 pt-2.5 sm:border-t-0 sm:pt-0">
                   <Button
                     variant="ghost"
                     size="sm"
                     onClick={() => router.push(`/executive/commanders/${c.uid}`)}
                     title="View Profile"
+                    aria-label={`View profile for ${c.displayName}`}
+                    className="min-w-[36px]"
                   >
                     <ChevronRight className="w-4 h-4" />
                   </Button>
@@ -497,6 +499,8 @@ export default function CommanderManagementPage() {
                         size="sm"
                         onClick={() => setShowResetDialog(c)}
                         title="Reset Password"
+                        aria-label={`Reset password for ${c.displayName}`}
+                        className="min-w-[36px]"
                       >
                         <Key className="w-4 h-4" />
                       </Button>
@@ -505,7 +509,9 @@ export default function CommanderManagementPage() {
                         size="sm"
                         onClick={() => setToggleConfirmCommander(c)}
                         title={c.disabled ? 'Enable' : 'Disable'}
+                        aria-label={`${c.disabled ? 'Enable' : 'Disable'} ${c.displayName}`}
                         disabled={processingToggle}
+                        className="min-w-[36px]"
                       >
                         {c.disabled ? <Check className="w-4 h-4" /> : <Ban className="w-4 h-4" />}
                       </Button>
@@ -514,7 +520,9 @@ export default function CommanderManagementPage() {
                         size="sm"
                         onClick={() => setDeleteConfirmCommander(c)}
                         title="Delete Permanently"
+                        aria-label={`Delete ${c.displayName}`}
                         disabled={processingDelete}
+                        className="min-w-[36px]"
                       >
                         <Trash2 className="w-4 h-4 text-destructive" />
                       </Button>

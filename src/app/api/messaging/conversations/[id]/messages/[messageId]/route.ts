@@ -1,18 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
+import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 
 export const runtime = 'nodejs';
 
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string; messageId: string }> }) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
-    const executiveAuth = await verifyFirebaseTokenWithRole(req, 'executive');
-    const commanderAuth = await verifyFirebaseTokenWithRole(req, 'commander');
-    if (!executiveAuth && !commanderAuth) {
+    const auth = await verifyFirebaseTokenWithAnyRole(req, ['executive', 'commander']);
+    if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
-    const auth = executiveAuth || commanderAuth!;
+    const isExecutive = auth.role === 'executive';
     const rateLimitResponse = await enforceRateLimit(`msg:${auth.uid}`, Limits.MESSAGE_POST_PER_USER);
     if (rateLimitResponse) return rateLimitResponse;
 
@@ -26,7 +29,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     }
 
     const convData = conv.data()!;
-    if (!executiveAuth && !convData.participants?.includes(auth.uid)) {
+    if (!isExecutive && !convData.participants?.includes(auth.uid)) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 
@@ -37,7 +40,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     }
 
     const msgData = msg.data()!;
-    if (!executiveAuth && msgData.senderId !== auth.uid) {
+    if (!isExecutive && msgData.senderId !== auth.uid) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 
@@ -62,13 +65,15 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
 }
 
 export async function DELETE(req: NextRequest, { params }: { params: Promise<{ id: string; messageId: string }> }) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
-    const executiveAuth = await verifyFirebaseTokenWithRole(req, 'executive');
-    const commanderAuth = await verifyFirebaseTokenWithRole(req, 'commander');
-    if (!executiveAuth && !commanderAuth) {
+    const auth = await verifyFirebaseTokenWithAnyRole(req, ['executive', 'commander']);
+    if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
-    const auth = executiveAuth || commanderAuth!;
+    const isExecutive = auth.role === 'executive';
     const rateLimitResponse = await enforceRateLimit(`msg:${auth.uid}`, Limits.MESSAGE_POST_PER_USER);
     if (rateLimitResponse) return rateLimitResponse;
 
@@ -82,7 +87,7 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
     }
 
     const convData = conv.data()!;
-    if (!executiveAuth && !convData.participants?.includes(auth.uid)) {
+    if (!isExecutive && !convData.participants?.includes(auth.uid)) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 
@@ -93,7 +98,7 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
     }
 
     const msgData = msg.data()!;
-    if (!executiveAuth && msgData.senderId !== auth.uid) {
+    if (!isExecutive && msgData.senderId !== auth.uid) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 

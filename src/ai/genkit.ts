@@ -13,6 +13,9 @@ import { googleAI } from '@genkit-ai/googleai';
  * this singleton, so quota rotation works correctly.
  */
 import { getConfiguredKeys } from './key-resolver';
+import { getRecommendedModel } from '@/config/gemini-models';
+
+const DEFAULT_GENKIT_MODEL = getRecommendedModel().id;
 
 function resolveInitialApiKey(): string | undefined {
   const keys = getConfiguredKeys();
@@ -29,8 +32,8 @@ export const ai = genkit({
   plugins: [
     googleAI(apiKey ? { apiKey } : undefined)
   ],
-  // gemini-2.0-flash was shut down by Google on 2026-06-01; gemini-3.6-flash is the current GA replacement.
-  model: googleAI.model('gemini-3.6-flash'),
+  // Uses the verified recommended model from src/config/gemini-models.ts.
+  model: googleAI.model(DEFAULT_GENKIT_MODEL),
 });
 
 /**
@@ -41,6 +44,6 @@ export const ai = genkit({
 export function createGenkitForKey(apiKeyForRequest: string) {
   return genkit({
     plugins: [googleAI({ apiKey: apiKeyForRequest })],
-    model: googleAI.model('gemini-3.6-flash'),
+    model: googleAI.model(DEFAULT_GENKIT_MODEL),
   });
 }

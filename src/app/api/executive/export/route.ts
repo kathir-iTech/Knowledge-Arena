@@ -4,6 +4,7 @@ import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getAdminDb } from '@/lib/firebase-admin';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 function toCSV(data: Record<string, unknown>[]): string {
   if (!data.length) return '';

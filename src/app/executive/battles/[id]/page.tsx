@@ -227,11 +227,11 @@ export default function ExecutiveBattleDetailPage({ params }: { params: Promise<
 
       {/* Timeline */}
       <Card className="card-hover">
-        <CardHeader className="flex flex-row items-center justify-between border-b border-border/30 pb-4">
-          <CardTitle className="text-base flex items-center gap-2">
+        <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-border/30 pb-4">
+          <CardTitle className="text-base flex items-center gap-2 shrink-0">
             <Clock className="w-4 h-4 text-primary" /> Timeline
           </CardTitle>
-          <div className="flex items-center gap-3 text-[10px] text-muted-foreground font-mono">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground font-mono">
             <span>Created {formatDate(battle.createdAt)}</span>
             <span>Started {formatDate(battle.startedAt)}</span>
             <span>Ended {formatDate(battle.endedAt)}</span>
@@ -304,7 +304,7 @@ export default function ExecutiveBattleDetailPage({ params }: { params: Promise<
                 )}>
                   <div className={cn(
                     'w-7 h-7 rounded-[8px] flex items-center justify-center text-xs font-bold shrink-0',
-                    idx === 0 ? 'bg-warning text-background' : idx === 1 ? 'bg-muted-foreground/30 text-background' : idx === 2 ? 'bg-accent/60 text-background' : 'bg-background text-muted-foreground'
+                    idx === 0 ? 'bg-warning text-warning-foreground' : idx === 1 ? 'bg-secondary text-foreground border border-border/60' : idx === 2 ? 'bg-accent/80 text-accent-foreground' : 'bg-background text-muted-foreground'
                   )}>
                     {idx + 1}
                   </div>
@@ -420,7 +420,7 @@ export default function ExecutiveBattleDetailPage({ params }: { params: Promise<
             </CardTitle>
           </CardHeader>
           <CardContent className="pt-4">
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
               {Object.entries(battle.config).map(([key, val]) => (
                 <div key={key} className="p-2.5 rounded-[10px] bg-muted/30">
                   <p className="text-[10px] text-muted-foreground capitalize">{key.replace(/([A-Z])/g, ' $1')}</p>

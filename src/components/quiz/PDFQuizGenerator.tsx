@@ -236,6 +236,10 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
     setResumableJob(null);
     setIsGenerating(true);
     setError(null);
+    setFailedStepInfo(null);
+    setStepError(null);
+    setExtractionDetail(null);
+    setTruncationNote(null);
     setStage('generating');
     setActiveStep(2);
     let timedOut = false;
@@ -243,6 +247,9 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       timedOut = true;
       setIsGenerating(false);
       setStage('error');
+      setStepError(2);
+      setFailedStepInfo({ step: 2, guidance: 'The request timed out. Try reducing the question count or using smaller files.' });
+      setExtractionDetail(null);
       setError('Generation timed out after 15 minutes.');
     }, CLIENT_TIMEOUT_MS);
     try {
@@ -255,6 +262,7 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       if (tickResult && tickResult.status === 'done' && tickResult.questions?.length > 0) {
         setStage('complete');
         setActiveStep(-1);
+        setExtractionDetail(null);
         toast({ title: 'Generation Resumed & Complete', description: `Loaded ${tickResult.questions.length} questions.` });
         onQuestionsGenerated(tickResult.questions, saved.difficulty, undefined, saved.questionCount, category, 'Resumed PDF Forge Job');
       } else {
@@ -264,6 +272,9 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       clearTimeout(timerId);
       if (!mountedRef.current) return;
       setStage('error');
+      setStepError(2);
+      setExtractionDetail(null);
+      setFailedStepInfo({ step: 2, guidance: 'Please retry or start a new generation job.' });
       setError(err instanceof Error ? err.message : 'Could not resume job.');
     } finally {
       setIsGenerating(false);
@@ -277,6 +288,7 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
     setError(null);
     setFailedStepInfo(null);
     setStepError(null);
+    setResumableJob(null);
     setStage('reading');
     setActiveStep(0);
     setFileStatuses(files.map(f => ({ name: f.name, status: 'pending' as const })));
@@ -399,6 +411,7 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
         setStage('complete');
         setActiveStep(-1);
         setFileStatuses([]);
+        setExtractionDetail(null);
         const truncatedHint = localTruncationNote ? ` (${localTruncationNote})` : '';
         const warningHint = forgeWarnings && forgeWarnings.length > 0 ? ` · ${forgeWarnings.length} quality note(s)` : '';
         toast({ title: "Generation Complete", description: `Created ${generated.length} questions from ${files.length} document(s).${truncatedHint}${warningHint}` });
@@ -458,7 +471,9 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
         msg = "A file exceeds the maximum size limit on the server.";
         failedStep = 0; guidance = 'Use files under 10MB each.';
       } else if (raw.includes("PDF_FORGE_RATE_LIMITED") || raw.includes("FORGE_RATE_LIMITED")) {
-        msg = "Rate limit reached (10 per minute). Please wait before trying again.";
+        msg = raw.includes("PDF_FORGE_RATE_LIMITED")
+          ? "Rate limit reached (5 per minute). Please wait before trying again."
+          : "Rate limit reached (10 per minute). Please wait before trying again.";
         failedStep = 1; guidance = 'Wait a minute before retrying.';
       } else if (raw.includes("INVALID_PDF_DATA")) {
         msg = "Invalid file data. Please try uploading the file again.";
@@ -491,8 +506,16 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
         msg = "This generation job is no longer available. Please retry.";
         failedStep = 1; guidance = 'Start a new generation.';
       } else if (raw.includes("FORGE_OTHER")) {
-        msg = "The AI could not produce questions this round. Please retry in a moment.";
-        failedStep = 2; guidance = 'Retry generation; if it persists, try fewer questions or smaller files.';
+        if (/503|high demand|overloaded|service unavailable/i.test(raw)) {
+          msg = "AI models are temporarily experiencing high demand. Please retry in a moment.";
+          failedStep = 2; guidance = 'Retry in a few seconds — another fast model will be tried automatically.';
+        } else if (/404|not found|no longer available/i.test(raw)) {
+          msg = "Configured AI model is currently unavailable. Please retry or contact your administrator.";
+          failedStep = 2; guidance = 'An executive can switch the default model in Workspace Settings.';
+        } else {
+          msg = "The AI could not produce questions this round. Please retry in a moment.";
+          failedStep = 2; guidance = 'Retry generation; if it persists, try fewer questions or smaller files.';
+        }
       } else if (/unexpected response|FUNCTION_INVOCATION_TIMEOUT|504/i.test(raw)) {
         msg = "The AI server took too long to respond on that batch. Click Retry to resume with 5 questions or a smaller section.";
         failedStep = 2; guidance = 'Click Retry or reduce to 5 questions.';
@@ -505,6 +528,7 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
 
       setStepError(failedStep);
       setFailedStepInfo({ step: failedStep, guidance });
+      setExtractionDetail(null);
       // Mark per-file error if extraction failed
       if (failedStep === 0) {
         setFileStatuses(prev => prev.map(s => s.status === 'reading' ? { ...s, status: 'error' as const } : s));
@@ -592,7 +616,9 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
         )}
 
         <div className="space-y-4">
-          <Label className="text-lg font-medium">1. Source Material ({files.length > 0 ? `${files.length} file(s)` : ''})</Label>
+          <Label className="text-lg font-medium">
+            1. Source Material{files.length > 0 ? ` (${files.length} file(s))` : ''}
+          </Label>
           {files.length === 0 ? (
             <div className={cn(
               "border-2 border-dashed border-border/30 rounded-lg p-12 transition-all hover:border-primary/30 cursor-pointer flex flex-col items-center justify-center gap-4 text-center relative focus-within:outline-none focus-within:ring-2 focus-within:ring-ring",
@@ -709,7 +735,13 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
             onClick={handleGenerate}
             disabled={isGenerating || !files.length || !difficulty}
             size="lg"
-            className="w-full h-20 text-xl font-headline"
+            aria-busy={isGenerating}
+            className={cn(
+              "w-full h-20 text-xl font-headline",
+              isGenerating
+                ? "disabled:opacity-95 disabled:bg-primary disabled:text-primary-foreground"
+                : "disabled:opacity-100 disabled:bg-muted disabled:text-foreground/70 disabled:border disabled:border-border disabled:shadow-none"
+            )}
           >
             {isGenerating ? (
               <div className="flex flex-col items-center">
@@ -762,12 +794,20 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
                   ))}
                 </div>
               )}
-              {extractionDetail && (
-                <div className="flex items-center gap-1.5 text-[11px] text-primary font-medium">
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                  {extractionDetail}
-                </div>
-              )}
+              {extractionDetail && (() => {
+                const isRetrying = /retrying|reconnecting|switching/i.test(extractionDetail);
+                return (
+                  <div className={cn(
+                    "flex items-center gap-1.5 text-[11px] font-medium rounded-md px-2.5 py-1.5",
+                    isRetrying
+                      ? "bg-warning/15 text-foreground border border-warning/40"
+                      : "text-primary"
+                  )}>
+                    <Loader2 className={cn("w-3 h-3 animate-spin shrink-0", isRetrying && "text-warning")} />
+                    <span className="min-w-0 break-words">{extractionDetail}</span>
+                  </div>
+                );
+              })()}
               <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
                 <Loader2 className="w-3 h-3 animate-spin" />
                 Processing in small batches — you can keep this tab open for live progress.
@@ -788,7 +828,13 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
                 </p>
               )}
               <div className="flex flex-wrap gap-2">
-                <Button variant="outline" size="sm" onClick={handleGenerate} disabled={isGenerating || !files.length || !difficulty} className="w-fit">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleGenerate}
+                  disabled={isGenerating || !files.length || !difficulty}
+                  className="w-fit font-medium border-foreground/25 bg-card text-foreground hover:bg-secondary disabled:opacity-70"
+                >
                   <RefreshCw className="w-3 h-3 mr-2" /> Retry
                 </Button>
                 {failedStepInfo?.step === 0 && (

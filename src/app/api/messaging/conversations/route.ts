@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import type { DocumentData } from 'firebase-admin/firestore';
-import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
+import { verifyFirebaseTokenWithAnyRole, verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { auditService } from '@/services/audit.service';
@@ -10,12 +11,10 @@ export const runtime = 'nodejs';
 
 export async function GET(req: NextRequest) {
   try {
-    const executiveAuth = await verifyFirebaseTokenWithRole(req, 'executive');
-    const commanderAuth = await verifyFirebaseTokenWithRole(req, 'commander');
-    if (!executiveAuth && !commanderAuth) {
+    const auth = await verifyFirebaseTokenWithAnyRole(req, ['executive', 'commander']);
+    if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
-    const auth = executiveAuth || commanderAuth!;
 
     const db = getAdminDb();
     const snapshot = await db.collection('conversations')
@@ -69,6 +68,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   const executiveAuth = await verifyFirebaseTokenWithRole(req, 'executive');
   if (!executiveAuth) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
