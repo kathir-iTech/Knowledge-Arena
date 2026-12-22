@@ -13,8 +13,17 @@ export async function POST(req: NextRequest) {
   const originBlock = assertTrustedOrigin(req);
   if (originBlock) return originBlock;
 
+  let body: unknown;
   try {
-    const body = await req.json();
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 });
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return NextResponse.json({ error: 'Invalid request body.' }, { status: 400 });
+  }
+
+  try {
     const { type, identifier } = body as { type?: unknown; identifier?: unknown };
 
     if (typeof type !== 'string' || !VALID_TYPES.includes(type as CheckType)) {

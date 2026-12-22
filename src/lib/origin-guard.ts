@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 
 const DEFAULT_ALLOWED_HOSTS = ['knowledge-arena.vercel.app'] as const;
@@ -72,6 +73,14 @@ export function getAllowedAppHosts(req: NextRequest): Set<string> {
   return allowed;
 }
 
+function matchesBearerSecret(authHeader: string | undefined, secret: string | undefined): boolean {
+  if (!authHeader || !secret) return false;
+  const expected = Buffer.from(`Bearer ${secret}`, 'utf8');
+  const actual = Buffer.from(authHeader, 'utf8');
+  if (actual.length !== expected.length) return false;
+  return timingSafeEqual(actual, expected);
+}
+
 /**
  * Validates that incoming browser requests originate from a trusted app host
  * while permitting authenticated CRON_SECRET jobs and non-browser / same-origin calls.
@@ -79,7 +88,7 @@ export function getAllowedAppHosts(req: NextRequest): Set<string> {
 export function isTrustedAppOrigin(req: NextRequest): boolean {
   const cronSecret = process.env.CRON_SECRET?.trim();
   const authHeader = req.headers.get('authorization')?.trim();
-  if (cronSecret && authHeader === `Bearer ${cronSecret}`) {
+  if (matchesBearerSecret(authHeader, cronSecret)) {
     return true;
   }
 

@@ -163,6 +163,14 @@ function classifyHttpError(status: number, bodyText: string): GeminiErrorCategor
   return 'other';
 }
 
+export function omitsDeprecatedSamplingParams(model: string): boolean {
+  const normalized = model.trim().toLowerCase();
+  if (normalized === 'gemini-3.5-flash-lite' || normalized.includes('flash-lite-latest')) {
+    return true;
+  }
+  return /^gemini-(?:3\.(?:[6-9]|\d{2,})|[4-9]\d*)(?:[.-]|$)/.test(normalized);
+}
+
 export async function callGeminiRest(opts: {
   model: string;
   apiKey: string;
@@ -187,7 +195,9 @@ export async function callGeminiRest(opts: {
   if (typeof opts.maxOutputTokens === 'number') {
     generationConfig.maxOutputTokens = opts.maxOutputTokens;
   }
-  if (typeof opts.temperature === 'number') {
+  // Google deprecates temperature/top_p/top_k starting with gemini-3.5-flash-lite
+  // and gemini-3.6+ (including gemini-4* and rolling flash-lite-latest aliases).
+  if (typeof opts.temperature === 'number' && !omitsDeprecatedSamplingParams(opts.model)) {
     generationConfig.temperature = opts.temperature;
   }
 

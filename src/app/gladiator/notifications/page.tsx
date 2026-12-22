@@ -312,6 +312,7 @@ export default function GladiatorNotificationsPage() {
                 role="button"
                 tabIndex={0}
                 onKeyDown={e => {
+                  if (e.target !== e.currentTarget) return;
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     void handleNotificationClick(n);
@@ -322,7 +323,7 @@ export default function GladiatorNotificationsPage() {
               >
                 <CardContent className="p-4 flex items-start gap-3">
                   <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <span onClick={e => e.stopPropagation()}>
+                    <span className="inline-flex shrink-0" onClick={e => e.stopPropagation()}>
                       <BulkSelectionCheckbox id={n.id} selectedIds={selectedIds} onSelectionChange={setSelectedIds} />
                     </span>
                     <div className={cn("shrink-0 w-9 h-9 rounded-[8px] flex items-center justify-center", config.color)}>

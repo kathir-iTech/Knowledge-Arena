@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { NextRequest } from 'next/server';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
+import { POST as rateLimitPost } from '@/app/api/rate-limit/check/route';
 
 function walkRoutes(dir: string): string[] {
   const out: string[] = [];
@@ -18,7 +19,7 @@ function walkRoutes(dir: string): string[] {
   return out;
 }
 
-test('all mutating API route handlers enforce origin checks', () => {
+test('all mutating API route handlers enforce origin checks before auth or body parsing', () => {
   const apiDir = path.join(process.cwd(), 'src', 'app', 'api');
   const routeFiles = walkRoutes(apiDir);
   assert.ok(routeFiles.length > 0, 'Expected API route files to exist');
@@ -27,18 +28,51 @@ test('all mutating API route handlers enforce origin checks', () => {
   for (const file of routeFiles) {
     const src = fs.readFileSync(file, 'utf8');
     const rel = path.relative(process.cwd(), file);
-    const handlers = [...src.matchAll(/export\s+async\s+function\s+(POST|PUT|PATCH|DELETE)\s*\([^)]*\)\s*\{/g)];
+
+    if (/export\s+(?:const|let|var)\s+(?:POST|PUT|PATCH|DELETE)\b/.test(src)) {
+      violations.push(`${rel} (unsupported non-function mutating export)`);
+    }
+    for (const m of src.matchAll(/export\s+function\s+(POST|PUT|PATCH|DELETE)\b/g)) {
+      violations.push(`${rel} (${m[1]} non-async export)`);
+    }
+
+    const handlers = [...src.matchAll(/export\s+async\s+function\s+(POST|PUT|PATCH|DELETE)\s*\(([^)]*)\)\s*\{/g)];
     for (const match of handlers) {
       const startIdx = match.index ?? 0;
-      const bodyPreview = src.slice(startIdx, startIdx + 360);
+      const nextExport = src.indexOf('\nexport ', startIdx + 10);
+      const handlerBody = src.slice(startIdx, nextExport > -1 ? nextExport : src.length);
+      const paramName = (match[2].split(/[,:]/)[0] || 'req').trim();
+      const bodyPreview = handlerBody.slice(0, 500);
+      const assertRe = new RegExp(`const\\s+(\\w+)\\s*=\\s*assertTrustedOrigin\\(\\s*${paramName}\\s*\\)`);
+      const sameOriginRe = new RegExp(`if\\s*\\(\\s*!isSameOriginRequest\\(\\s*${paramName}\\s*\\)\\s*\\)`);
+      const assertMatch = bodyPreview.match(assertRe);
+      const returnsOnAssert = assertMatch
+        ? new RegExp(`if\\s*\\(\\s*${assertMatch[1]}\\s*\\)\\s*return\\s+${assertMatch[1]}`).test(bodyPreview)
+        : false;
+      const hasDirectGuard = returnsOnAssert || sameOriginRe.test(bodyPreview);
       const delegatesToGuarded =
-        /return\s+(?:POST|PUT|PATCH|DELETE)\s*\(\s*req\s*\)/.test(bodyPreview) &&
-        (src.includes('assertTrustedOrigin(req)') || src.includes('isSameOriginRequest(req)'));
-      const callsGuard =
-        bodyPreview.includes('assertTrustedOrigin(req)') ||
-        bodyPreview.includes('isSameOriginRequest(req)');
-      if (!callsGuard && !delegatesToGuarded) {
+        new RegExp(`return\\s+(?:POST|PUT|PATCH|DELETE)\\(\\s*${paramName}\\s*\\)`).test(bodyPreview) &&
+        (src.includes(`assertTrustedOrigin(${paramName})`) || src.includes(`isSameOriginRequest(${paramName})`));
+
+      if (!hasDirectGuard && !delegatesToGuarded) {
         violations.push(`${rel} (${match[1]})`);
+        continue;
+      }
+
+      if (hasDirectGuard) {
+        const guardIdx = Math.min(
+          ...[handlerBody.indexOf('assertTrustedOrigin('), handlerBody.indexOf('isSameOriginRequest(')].filter(
+            (i) => i >= 0
+          )
+        );
+        const authIdx = handlerBody.indexOf('verifyFirebase');
+        const jsonIdx = handlerBody.indexOf('.json(');
+        if (authIdx >= 0 && authIdx < guardIdx) {
+          violations.push(`${rel} (${match[1]} auth before origin guard)`);
+        }
+        if (jsonIdx >= 0 && jsonIdx < guardIdx) {
+          violations.push(`${rel} (${match[1]} body parse before origin guard)`);
+        }
       }
     }
   }
@@ -46,11 +80,11 @@ test('all mutating API route handlers enforce origin checks', () => {
   assert.deepEqual(
     violations,
     [],
-    `Mutating API handlers missing origin guard: ${violations.join(', ')}`
+    `Mutating API handlers missing valid early origin guard: ${violations.join(', ')}`
   );
 });
 
-test('assertTrustedOrigin blocks foreign, null, and cross-site requests and allows trusted ones', () => {
+test('assertTrustedOrigin blocks foreign, null, empty, referer, wrong-secret, and cross-site requests and allows trusted ones', () => {
   const foreign = new NextRequest('https://knowledge-arena.vercel.app/api/battle/join', {
     method: 'POST',
     headers: { origin: 'https://evil.example' },
@@ -64,6 +98,18 @@ test('assertTrustedOrigin blocks foreign, null, and cross-site requests and allo
     headers: { origin: 'null' },
   });
   assert.equal(assertTrustedOrigin(nullOrigin)?.status, 403);
+
+  const emptyOrigin = new NextRequest('https://knowledge-arena.vercel.app/api/rate-limit/check', {
+    method: 'POST',
+    headers: { origin: '' },
+  });
+  assert.equal(assertTrustedOrigin(emptyOrigin)?.status, 403);
+
+  const foreignReferer = new NextRequest('https://knowledge-arena.vercel.app/api/battle/join', {
+    method: 'POST',
+    headers: { referer: 'https://evil.example/phish' },
+  });
+  assert.equal(assertTrustedOrigin(foreignReferer)?.status, 403);
 
   const crossSite = new NextRequest('https://knowledge-arena.vercel.app/api/arena/notify', {
     method: 'POST',
@@ -93,8 +139,51 @@ test('assertTrustedOrigin blocks foreign, null, and cross-site requests and allo
       },
     });
     assert.equal(assertTrustedOrigin(cronReq), null);
+
+    const badSecretReq = new NextRequest('https://knowledge-arena.vercel.app/api/forge/jobs', {
+      method: 'POST',
+      headers: {
+        origin: 'https://evil.example',
+        authorization: 'Bearer test-cron-secret-valuX',
+      },
+    });
+    assert.equal(assertTrustedOrigin(badSecretReq)?.status, 403);
+
+    const wrongLenSecretReq = new NextRequest('https://knowledge-arena.vercel.app/api/forge/jobs', {
+      method: 'POST',
+      headers: {
+        origin: 'https://evil.example',
+        authorization: 'Bearer short',
+      },
+    });
+    assert.equal(assertTrustedOrigin(wrongLenSecretReq)?.status, 403);
   } finally {
     if (prevSecret === undefined) delete process.env.CRON_SECRET;
     else process.env.CRON_SECRET = prevSecret;
+  }
+});
+
+test('POST /api/rate-limit/check returns 400 without console.error on empty, malformed, or non-object JSON', async () => {
+  const originalError = console.error;
+  const logged: unknown[][] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args);
+  };
+  try {
+    for (const rawBody of ['', '{invalid', 'null', '[]', '"hello"']) {
+      const req = new NextRequest('https://knowledge-arena.vercel.app/api/rate-limit/check', {
+        method: 'POST',
+        headers: {
+          origin: 'https://knowledge-arena.vercel.app',
+          'content-type': 'application/json',
+        },
+        body: rawBody,
+      });
+      const res = await rateLimitPost(req);
+      assert.equal(res.status, 400, `Expected 400 for body=${JSON.stringify(rawBody)}`);
+    }
+    assert.deepEqual(logged, [], 'Malformed client JSON should not emit console.error logs');
+  } finally {
+    console.error = originalError;
   }
 });

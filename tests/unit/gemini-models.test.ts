@@ -9,10 +9,12 @@ import {
   resolveModel,
 } from '@/config/gemini-models';
 import {
+  callGeminiRest,
   clearAiPlatformConfigCache,
   isNotFoundError,
   isOverloadError,
   isRestTimeoutError,
+  omitsDeprecatedSamplingParams,
   resolveActiveModelChain,
   runWithAiModelAndKeyRotation,
   sanitizeGeminiErrorMessage,
@@ -37,17 +39,67 @@ test('ACTIVE_MODEL_CHAIN is the single source of truth with verified active mode
     assert.equal(resolveModel(deprecatedId), 'gemini-3.1-flash-lite');
   }
 
-  for (const legacyId of ['gemini-3.6-flash', 'gemini-3.5-flash']) {
-    const model = getModel(legacyId);
-    assert.ok(model);
-    assert.equal(model.available, true);
-    assert.equal(model.recommended, false);
-  }
+  const deprecatedFlash35 = getModel('gemini-3.5-flash');
+  assert.ok(deprecatedFlash35);
+  assert.equal(deprecatedFlash35.deprecated, true);
+  assert.equal(deprecatedFlash35.available, false);
+  assert.equal(resolveModel('gemini-3.5-flash'), 'gemini-3.1-flash-lite');
+
+  const flash36 = getModel('gemini-3.6-flash');
+  assert.ok(flash36);
+  assert.equal(flash36.available, true);
+  assert.equal(flash36.recommended, false);
 
   const availableIds = getAvailableModels().map((m) => m.id);
   assert.equal(availableIds[0], 'gemini-3.1-flash-lite');
   assert.ok(!availableIds.some((id) => id.startsWith('gemini-2.5')));
   assert.ok(SHUTDOWN_MODEL_PREFIXES.includes('gemini-2.5'));
+});
+
+test('callGeminiRest omits deprecated sampling temperature for gemini-3.5-flash-lite, latest aliases, and gemini-3.6+/4 models', async () => {
+  assert.equal(omitsDeprecatedSamplingParams('gemini-3.5-flash-lite'), true);
+  assert.equal(omitsDeprecatedSamplingParams('gemini-flash-lite-latest'), true);
+  assert.equal(omitsDeprecatedSamplingParams('gemini-3.6-flash'), true);
+  assert.equal(omitsDeprecatedSamplingParams('gemini-3.8-flash'), true);
+  assert.equal(omitsDeprecatedSamplingParams('gemini-4-argon'), true);
+  assert.equal(omitsDeprecatedSamplingParams('gemini-3.1-flash-lite'), false);
+
+  const prevFetch = globalThis.fetch;
+  const sentConfigs: Array<{ model: string; hasTemp: boolean }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const model = url.match(/models\/([^:]+):generateContent/)?.[1] ?? 'unknown';
+    const body = JSON.parse(String(init?.body ?? '{}')) as { generationConfig?: Record<string, unknown> };
+    sentConfigs.push({
+      model,
+      hasTemp: Boolean(body.generationConfig && 'temperature' in body.generationConfig),
+    });
+    return new Response(
+      JSON.stringify({ candidates: [{ content: { parts: [{ text: 'OK' }] } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    for (const model of ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-3.1-flash-lite']) {
+      await callGeminiRest({
+        model,
+        apiKey: 'fake-key',
+        parts: [{ text: 'ping' }],
+        timeoutMs: 2000,
+        temperature: 0.3,
+      });
+    }
+    assert.deepEqual(sentConfigs, [
+      { model: 'gemini-3.5-flash-lite', hasTemp: false },
+      { model: 'gemini-flash-lite-latest', hasTemp: false },
+      { model: 'gemini-3.6-flash', hasTemp: false },
+      { model: 'gemini-3.8-flash', hasTemp: false },
+      { model: 'gemini-3.1-flash-lite', hasTemp: true },
+    ]);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });
 
 test('sanitizeGeminiErrorMessage strips verbose Google SDK URL prefixes and secrets', () => {
