@@ -7,10 +7,14 @@ import { isBattleTerminal } from '@/lib/battle-machine';
 import { writeBattleLog, getMsOrNull, isCreator, battleErrorResponse } from '@/lib/battle-server';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { logSecurityViolation } from '@/lib/security-log';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await verifyFirebaseToken(req);
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

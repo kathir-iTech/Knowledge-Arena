@@ -18,10 +18,14 @@ import {
   sweepStaleLiveArena,
   getMsOrNull,
 } from '@/lib/battle-server';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await verifyFirebaseTokenWithAnyRole(req, ['gladiator']);
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

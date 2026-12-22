@@ -4,10 +4,14 @@ import { getAdminDb } from '@/lib/firebase-admin';
 import { COLLECTIONS } from '@/lib/constants';
 import { notificationService } from '@/services/notification.service';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await verifyFirebaseTokenWithAnyRole(req, ['commander', 'executive']);
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

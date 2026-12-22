@@ -11,12 +11,16 @@ import { mapAiRouteError } from '@/lib/ai-route-utils';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
 import { createHash } from 'crypto';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
 const MINDMAP_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const authHeader = req.headers.get('authorization');
     const idToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';

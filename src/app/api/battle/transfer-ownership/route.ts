@@ -7,10 +7,14 @@ import { COLLECTIONS, PS_BLOCKED, ROLE_COMMANDER } from '@/lib/constants';
 import { isBattleTerminal } from '@/lib/battle-machine';
 import { writeBattleLog, isCreator, battleErrorResponse } from '@/lib/battle-server';
 import { notificationService } from '@/services/notification.service';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await verifyFirebaseTokenWithRole(req, 'commander');
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

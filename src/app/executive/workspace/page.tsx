@@ -479,19 +479,19 @@ export default function ExecutiveWorkspacePage() {
       </div>
 
       {/* Three-column middle section */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 xl:gap-6">
         {/* Recent Battles */}
         <Card className="card-hover">
-          <CardHeader className="flex flex-row items-center justify-between gap-2 border-b border-border/30 pb-4">
-            <CardTitle className="text-base flex items-center gap-2 min-w-0">
+          <CardHeader className="flex flex-row items-center justify-between gap-1.5 border-b border-border/30 px-4 py-4">
+            <CardTitle className="text-sm xl:text-[15px] flex items-center gap-1.5 min-w-0">
               <Swords className="w-4 h-4 text-primary shrink-0" />
               <span className="truncate whitespace-nowrap">Recent Battles</span>
             </CardTitle>
-            <Button variant="ghost" size="sm" className="shrink-0 px-2" onClick={() => router.push('/executive/battles')}>
-              View All <ChevronRight className="w-3.5 h-3.5 ml-1" />
+            <Button variant="ghost" size="sm" className="shrink-0 gap-0.5 px-2 text-xs" onClick={() => router.push('/executive/battles')}>
+              View All <ChevronRight className="w-3.5 h-3.5" />
             </Button>
           </CardHeader>
-          <CardContent className="pt-4">
+          <CardContent className="px-4 pt-4">
             {stats?.recentBattles && stats.recentBattles.length > 0 ? (
               <div className="space-y-1">
                 {stats.recentBattles.map(battle => (
@@ -519,16 +519,16 @@ export default function ExecutiveWorkspacePage() {
 
         {/* Recent Requests */}
         <Card className="card-hover">
-          <CardHeader className="flex flex-row items-center justify-between gap-2 border-b border-border/30 pb-4">
-            <CardTitle className="text-base flex items-center gap-2 min-w-0">
+          <CardHeader className="flex flex-row items-center justify-between gap-1.5 border-b border-border/30 px-4 py-4">
+            <CardTitle className="text-sm xl:text-[15px] flex items-center gap-1.5 min-w-0">
               <Inbox className="w-4 h-4 text-primary shrink-0" />
               <span className="truncate whitespace-nowrap">Recent Requests</span>
             </CardTitle>
-            <Button variant="ghost" size="sm" className="shrink-0 px-2" onClick={() => router.push('/executive/requests')}>
-              View All <ChevronRight className="w-3.5 h-3.5 ml-1" />
+            <Button variant="ghost" size="sm" className="shrink-0 gap-0.5 px-2 text-xs" onClick={() => router.push('/executive/requests')}>
+              View All <ChevronRight className="w-3.5 h-3.5" />
             </Button>
           </CardHeader>
-          <CardContent className="pt-4">
+          <CardContent className="px-4 pt-4">
             {stats?.recentRequests && stats.recentRequests.length > 0 ? (
               <div className="space-y-1">
                 {stats.recentRequests.map(req => (
@@ -557,16 +557,16 @@ export default function ExecutiveWorkspacePage() {
 
         {/* Recent Notifications */}
         <Card className="card-hover">
-          <CardHeader className="flex flex-row items-center justify-between gap-2 border-b border-border/30 pb-4">
-            <CardTitle className="text-base flex items-center gap-2 min-w-0">
+          <CardHeader className="flex flex-row items-center justify-between gap-1.5 border-b border-border/30 px-4 py-4">
+            <CardTitle className="text-sm xl:text-[15px] flex items-center gap-1.5 min-w-0">
               <Bell className="w-4 h-4 text-primary shrink-0" />
               <span className="truncate whitespace-nowrap">Recent Notifications</span>
             </CardTitle>
-            <Button variant="ghost" size="sm" className="shrink-0 px-2" onClick={() => router.push('/executive/notifications')}>
-              View All <ChevronRight className="w-3.5 h-3.5 ml-1" />
+            <Button variant="ghost" size="sm" className="shrink-0 gap-0.5 px-2 text-xs" onClick={() => router.push('/executive/notifications')}>
+              View All <ChevronRight className="w-3.5 h-3.5" />
             </Button>
           </CardHeader>
-          <CardContent className="pt-4">
+          <CardContent className="px-4 pt-4">
             {recentNotifications.length > 0 ? (
               <div className="space-y-1">
                 {recentNotifications.map(n => (

@@ -23,6 +23,7 @@ import {
   isSubmissionTimestampFresh,
   submissionKey,
 } from '@/lib/submit-answer';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
@@ -47,6 +48,9 @@ function safeEqual(hexA: string, hexB: string): boolean {
 }
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await verifyFirebaseTokenWithAnyRole(req, ['gladiator', 'commander']);
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

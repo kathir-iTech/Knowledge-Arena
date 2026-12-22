@@ -180,7 +180,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
           AI Copilot
           <Badge variant="outline" className="text-[10px] ml-auto">Gemini AI</Badge>
           {compact && (
-            <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => setExpanded(false)}>
+            <Button type="button" variant="ghost" size="sm" className="h-9 px-2.5 text-xs" onClick={() => setExpanded(false)}>
               Minimize
             </Button>
           )}
@@ -246,7 +246,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
                 type="button"
                 disabled={isInputDisabled}
                 onClick={() => setMessage(s)}
-                className="text-[11px] px-2 py-1 rounded-full border border-border bg-background hover:bg-muted transition-colors disabled:opacity-50 disabled:pointer-events-none"
+                className="min-h-9 text-xs px-3 py-1.5 rounded-full border border-border bg-background hover:bg-muted transition-colors disabled:opacity-50 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
               >
                 {s}
               </button>
@@ -278,7 +278,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-7 px-2 text-[11px]"
+                className="h-9 px-2.5 text-xs"
                 onClick={handleUndo}
                 disabled={stackIndex <= 0 || loading}
                 aria-label="Undo Copilot suggestion"
@@ -289,7 +289,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-7 px-2 text-[11px]"
+                className="h-9 px-2.5 text-xs"
                 onClick={handleRedo}
                 disabled={stackIndex < 0 || stackIndex >= generationStack.length - 1 || loading}
                 aria-label="Redo Copilot suggestion"
@@ -303,8 +303,8 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
             <div className="flex items-start gap-2 p-3 rounded-[10px] bg-primary/5 border border-primary/15">
               <Lightbulb className="w-4 h-4 text-primary mt-0.5 shrink-0" />
               <p className="text-sm leading-relaxed">{result.suggestion}</p>
-              <Button type="button" variant="ghost" size="icon" className="h-6 w-6 shrink-0" onClick={() => handleCopy(result.suggestion)}>
-                {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+              <Button type="button" variant="ghost" size="icon" className="h-9 w-9 shrink-0" onClick={() => handleCopy(result.suggestion)} aria-label="Copy suggestion">
+                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               </Button>
             </div>
             {result.generatedQuestion && (

@@ -25,10 +25,14 @@ import {
   toCatBank,
 } from '@/lib/battle-server';
 import { logSecurityEventThrottled } from '@/lib/security-log';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   const auth = await verifyFirebaseToken(req);
   if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 

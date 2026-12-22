@@ -205,13 +205,10 @@ export default function QuizResults({ quiz, currentUserId }: { quiz: ValidatedQu
             </div>
           </div>
 
-          {uid && (
+          {uid && !ranked.some(p => p.user_id === uid) && (
             <div className="flex justify-center text-sm">
               <div className="inline-flex items-center gap-1.5 bg-muted/50 px-3 py-1.5 rounded-full ring-1 ring-border/20">
-                {(() => {
-                  const myScore = ranked.find(p => p.user_id === uid);
-                  return myScore ? <><Award className="w-3.5 h-3.5 text-primary" /> {myScore.score} pts &middot; #{currentRank}</> : 'Spectator';
-                })()}
+                Spectator
               </div>
             </div>
           )}

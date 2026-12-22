@@ -2,12 +2,16 @@ import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { decodeSetId, fetchSetDocs, summarizeSet } from '@/lib/quiz-sets';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
 const MAX_SETS = 50;
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await verifyFirebaseTokenWithRole(req, 'executive');
     if (!auth) {

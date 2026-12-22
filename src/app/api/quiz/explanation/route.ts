@@ -11,6 +11,7 @@ import { mapAiRouteError } from '@/lib/ai-route-utils';
 import { createHash } from 'crypto';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
@@ -25,6 +26,9 @@ function contentVersionHash(text: string, options: string[], correctIdx: number)
 }
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const authHeader = req.headers.get('authorization');
     const idToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';

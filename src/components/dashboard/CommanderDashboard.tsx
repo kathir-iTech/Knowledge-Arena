@@ -722,7 +722,7 @@ export default function CommanderDashboard() {
               { key: 'archived', label: 'Archived' },
             ].map(({ key, label }) => (
               <button key={key} onClick={() => setFilterKey(key as FilterKey)}
-                className={cn("px-3.5 py-1.5 rounded-[10px] text-xs font-medium transition-all duration-300 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+                className={cn("min-h-9 px-3.5 py-1.5 rounded-[10px] text-xs font-medium transition-all duration-300 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
                   filterKey === key ? "bg-primary text-primary-foreground shadow-elevation-small ring-1 ring-primary/30" : "bg-secondary text-muted-foreground hover:bg-secondary/80 hover:text-foreground hover:shadow-elevation-small"
                 )}
                 aria-pressed={filterKey === key}

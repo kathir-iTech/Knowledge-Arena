@@ -6,10 +6,14 @@ import { getAdminDb } from '@/lib/firebase-admin';
 import { COLLECTIONS, QUIZ_ARCHIVED } from '@/lib/constants';
 import { assertQuizTransition } from '@/lib/battle-machine';
 import { writeBattleLog, isCreator, battleErrorResponse } from '@/lib/battle-server';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await verifyFirebaseTokenWithRole(req, 'commander');
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

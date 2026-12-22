@@ -213,13 +213,13 @@ export default function ExecutiveRequestsPage() {
             className="pl-9"
           />
         </div>
-        <div className="flex gap-1.5">
+        <div className="flex flex-wrap gap-1.5">
           {['all', 'pending', 'approved', 'rejected', 'completed'].map(status => (
             <button
               key={status}
               onClick={() => setStatusFilter(status)}
               className={cn(
-                'px-3 py-1.5 rounded-[10px] text-xs font-medium transition-all duration-300 ease-out',
+                'min-h-9 px-3 py-1.5 rounded-[10px] text-xs font-medium transition-all duration-300 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background',
                 statusFilter === status
                   ? 'bg-primary text-primary-foreground shadow-elevation-small'
                   : 'bg-secondary text-muted-foreground hover:bg-secondary/80'

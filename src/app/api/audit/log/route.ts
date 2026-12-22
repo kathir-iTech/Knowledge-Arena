@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
 import { auditService } from '@/services/audit.service';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
@@ -35,6 +36,9 @@ const MAX_TARGET_LENGTH = 256;
 const MAX_METADATA_JSON_CHARS = 8192;
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await verifyFirebaseTokenWithAnyRole(req, ['executive', 'commander']);
     if (!auth) {

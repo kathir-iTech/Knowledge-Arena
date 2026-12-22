@@ -1,6 +1,7 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { rateLimiter, Limits, getClientIp, buildRateLimitHeaders } from '@/lib/rate-limiter';
 import { logSecurityEventThrottled } from '@/lib/security-log';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
@@ -8,7 +9,10 @@ const VALID_TYPES = ['login', 'signup', 'login_failed'] as const;
 type CheckType = (typeof VALID_TYPES)[number];
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-export async function POST(req: Request) {
+export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const body = await req.json();
     const { type, identifier } = body as { type?: unknown; identifier?: unknown };

@@ -11,6 +11,7 @@ import {
   normalizeGovernanceConfig,
 } from '@/lib/battle-server';
 import { logSecurityEventThrottled } from '@/lib/security-log';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
@@ -50,6 +51,9 @@ function sanitizeVector(raw: unknown): AnomalyVector {
  * marks a participant `flagged` when commander `anti_cheat_strictness === 'auto_flag'`.
  */
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await verifyFirebaseTokenWithAnyRole(req, ['gladiator', 'commander']);
     if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

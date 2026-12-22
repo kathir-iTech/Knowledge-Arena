@@ -1,7 +1,8 @@
 'use client';
 
 import React from 'react';
-import { Checkbox } from '@/components/ui/checkbox';
+import * as CheckboxPrimitive from '@radix-ui/react-checkbox';
+import { Check, Minus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
@@ -21,6 +22,36 @@ interface BulkSelectionProps {
   className?: string;
 }
 
+function TouchCheckbox({
+  checked,
+  onCheckedChange,
+  ariaLabel,
+  className,
+}: {
+  checked: boolean | 'indeterminate';
+  onCheckedChange: () => void;
+  ariaLabel: string;
+  className?: string;
+}) {
+  return (
+    <CheckboxPrimitive.Root
+      checked={checked}
+      onCheckedChange={onCheckedChange}
+      aria-label={ariaLabel}
+      className={cn(
+        'group peer inline-flex h-9 w-9 -m-1.5 touch-target shrink-0 items-center justify-center rounded-md ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50',
+        className
+      )}
+    >
+      <span className="flex h-4 w-4 items-center justify-center rounded-sm border border-primary transition-colors group-data-[state=checked]:bg-primary group-data-[state=checked]:text-primary-foreground group-data-[state=indeterminate]:bg-primary group-data-[state=indeterminate]:text-primary-foreground">
+        <CheckboxPrimitive.Indicator className="flex items-center justify-center text-current">
+          {checked === 'indeterminate' ? <Minus className="h-3.5 w-3.5" /> : <Check className="h-3.5 w-3.5" />}
+        </CheckboxPrimitive.Indicator>
+      </span>
+    </CheckboxPrimitive.Root>
+  );
+}
+
 export function BulkSelection({ selectedIds, onSelectionChange, allIds, actions, className }: BulkSelectionProps) {
   const allSelected = allIds.length > 0 && selectedIds.length === allIds.length;
   const someSelected = selectedIds.length > 0 && !allSelected;
@@ -35,10 +66,10 @@ export function BulkSelection({ selectedIds, onSelectionChange, allIds, actions,
 
   return (
     <div className={cn('flex items-center gap-3 flex-wrap', className)}>
-      <Checkbox
+      <TouchCheckbox
         checked={allSelected ? true : someSelected ? 'indeterminate' : false}
         onCheckedChange={toggleAll}
-        aria-label={allSelected ? 'Deselect all' : 'Select all'}
+        ariaLabel={allSelected ? 'Deselect all' : 'Select all'}
       />
       <span className="text-sm text-muted-foreground">
         {selectedIds.length} of {allIds.length} selected
@@ -85,11 +116,10 @@ export function BulkSelectionCheckbox({
   };
 
   return (
-    <Checkbox
+    <TouchCheckbox
       checked={checked}
       onCheckedChange={toggle}
-      aria-label={`Select item ${id}`}
-      className="shrink-0"
+      ariaLabel={`Select item ${id}`}
     />
   );
 }

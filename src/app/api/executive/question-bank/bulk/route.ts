@@ -7,12 +7,16 @@ import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { fetchSetDocs } from '@/lib/quiz-sets';
 import { auditService } from '@/services/audit.service';
 import { buildSearchTokens } from '@/lib/quiz-sets';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
 const ALLOWED_DIFFICULTIES = new Set(['easy', 'moderate', 'medium', 'hard']);
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   try {
     const auth = await verifyFirebaseTokenWithRole(req, 'executive');
     if (!auth) {

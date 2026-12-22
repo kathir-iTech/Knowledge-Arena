@@ -6,10 +6,14 @@ import { canJoinArena, isBattleActive } from '@/lib/battle-machine';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { quizConfigRef, normalizeGovernanceConfig, governanceConfigFrom } from '@/lib/battle-server';
 import { logSecurityEventThrottled } from '@/lib/security-log';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
 export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+
   const auth = await verifyFirebaseToken(req);
   if (!auth) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
