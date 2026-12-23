@@ -93,8 +93,7 @@ export const arenaCreationService = {
       if (commanderSnap.exists()) {
         const raw = commanderSnap.data()?.institution_domain;
         if (typeof raw === 'string' && raw.trim() !== '') {
-          const t = raw.trim().toLowerCase();
-          if (/^[a-z0-9.-]+\.[a-z]{2,}$/.test(t)) allowedDomain = t;
+          allowedDomain = raw.trim().toLowerCase();
         }
         // fallback for legacy commanders without field: keep open (null) — the
         // backfill script should set psgitech.ac.in for the real account.
@@ -130,6 +129,7 @@ export const arenaCreationService = {
         score: 0,
         status: PS_PLAYING,
         violations_count: 0,
+        ready: false,
         lastSeen: serverTimestamp(),
       },
     });

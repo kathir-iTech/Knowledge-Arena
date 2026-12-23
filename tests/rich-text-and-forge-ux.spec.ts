@@ -280,6 +280,15 @@ test.describe('Forge UX & Rich Text Inline Code', () => {
       await page.screenshot({ path: join(SHOT_DIR, 'after_question_review_inline_code_desktop_dark.png'), fullPage: true });
     }
 
+    // Also verify CREATE ARENA writes cleanly under real firestore.rules (regression guard for participant ready: false).
+    await page.getByRole('button', { name: /CREATE ARENA/i }).first().click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible({ timeout: 10000 });
+    await dialog.getByLabel(/Arena Designation/i).fill('Java OOP Arena');
+    await dialog.getByRole('button', { name: /CREATE ARENA/i }).click();
+    await expect(page).toHaveURL(/\/battle\/[A-Z0-9]{6}$/, { timeout: 20000 });
+    await expect(page.getByText(/Missing or insufficient permissions/i)).toHaveCount(0);
+
     expect(errors, errors.join('\n')).toHaveLength(0);
     expect(unexpectedHttp, unexpectedHttp.join('\n')).toHaveLength(0);
   });
