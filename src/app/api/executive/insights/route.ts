@@ -100,7 +100,10 @@ export async function GET(req: NextRequest) {
     const last24h = aiLogs.filter(l => l.createdAt >= dayAgo);
     const keyRequests24h = last24h.length;
     const keyErrors24h = last24h.filter(l => !l.success).length;
-    const keyHealth24h = keyRequests24h > 0 ? Math.round(((keyRequests24h - keyErrors24h) / keyRequests24h) * 100) / 100 : 1;
+    const keyHealth24h =
+      keyRequests24h > 0
+        ? Math.round(((keyRequests24h - keyErrors24h) / keyRequests24h) * 100) / 100
+        : null;
     let keyHealth: Array<{ index: number; preview: string; inCooldown: boolean; cooldownRemainingMs: number }> = [];
     try {
       const { getKeyHealth } = await import('@/ai/key-resolver');

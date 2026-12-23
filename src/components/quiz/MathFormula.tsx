@@ -1,6 +1,7 @@
 'use client';
 
 import React from 'react';
+import { tokenizeRichText } from '@/components/quiz/rich-text-tokens';
 
 const LATEX_SYMBOLS: Record<string, string> = {
   '\\alpha': 'α',
@@ -185,18 +186,42 @@ export function MathFormula({ tex, block = false }: { tex: string; block?: boole
 }
 
 /**
- * Renders inline plain text mixed with $$...$$ or $...$ math segments.
+ * Renders inline plain text mixed with `code`, ```code blocks```, $$...$$, or $...$ math segments
+ * as pure React nodes (no dangerouslySetInnerHTML).
  */
 export function MathText({ text }: { text: string }) {
-  const parts = text.split(/(\$\$[^$]+\$\$|\$[^$\n]+\$)/g);
+  const tokens = tokenizeRichText(text);
   return (
     <>
-      {parts.map((part, i) => {
-        if ((part.startsWith('$$') && part.endsWith('$$') && part.length > 4) ||
-            (part.startsWith('$') && part.endsWith('$') && part.length > 2)) {
-          return <MathFormula key={i} tex={part} block={part.startsWith('$$')} />;
+      {tokens.map((tok, i) => {
+        if (tok.type === 'math-block') {
+          return <MathFormula key={i} tex={tok.value} block />;
         }
-        return <React.Fragment key={i}>{part}</React.Fragment>;
+        if (tok.type === 'math-inline') {
+          return <MathFormula key={i} tex={tok.value} block={false} />;
+        }
+        if (tok.type === 'codeblock') {
+          return (
+            <pre
+              key={i}
+              data-lang={tok.lang || undefined}
+              className="my-2 overflow-x-auto rounded-lg border border-border/60 bg-muted/80 px-3 py-2 text-left font-mono text-[0.85em] leading-relaxed"
+            >
+              <code>{tok.value}</code>
+            </pre>
+          );
+        }
+        if (tok.type === 'code') {
+          return (
+            <code
+              key={i}
+              className="rounded border border-border/50 bg-muted/80 px-1.5 py-0.5 font-mono text-[0.88em] break-words"
+            >
+              {tok.value}
+            </code>
+          );
+        }
+        return <React.Fragment key={i}>{tok.value}</React.Fragment>;
       })}
     </>
   );

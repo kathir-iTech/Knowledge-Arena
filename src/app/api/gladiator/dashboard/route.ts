@@ -67,7 +67,7 @@ export async function GET(req: NextRequest) {
     const totalBattles = participantsSnap.docs.length;
     if (totalBattles === 0) {
       return NextResponse.json({
-        stats: { totalBattles: 0, finishedCount: 0, wins: 0, averageScore: 0, accuracy: 0 },
+        stats: { totalBattles: 0, finishedCount: 0, wins: 0, averageScore: 0, accuracy: 0, answersRecorded: 0 },
         recentBattles: [],
         activeBattle: null,
         practiceArenas,
@@ -98,9 +98,11 @@ export async function GET(req: NextRequest) {
       const quizData = quizMap.get(quizId);
       if (!quizData) continue;
 
-      totalScore += (p.data.score as number) || 0;
       const isFinished = p.data.status === PS_FINISHED || quizData.status === QUIZ_FINISHED;
-      if (isFinished) finishedCount++;
+      if (isFinished) {
+        totalScore += (p.data.score as number) || 0;
+        finishedCount++;
+      }
       recentBattles.push({
         quizId,
         title: (quizData.title as string) || 'Untitled',
@@ -115,8 +117,87 @@ export async function GET(req: NextRequest) {
     }
 
     const avgScore = finishedCount > 0 ? Math.round(totalScore / finishedCount) : 0;
-    const wins = recentBattles.filter(b => b.status === QUIZ_FINISHED && b.score > 0).length;
     recentBattles.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+
+    // Compute real wins (top score > 0 among non-creator participants) and real
+    // answer accuracy (correct / answered across submissions) on the last 10 finished battles.
+    const finishedBattles = recentBattles
+      .filter(b => b.status === QUIZ_FINISHED)
+      .slice(0, 10);
+    let wins = 0;
+    let totalAnswered = 0;
+    let totalCorrect = 0;
+
+    if (finishedBattles.length > 0) {
+      const [participantSnaps, answerKeySnaps] = await Promise.all([
+        Promise.allSettled(
+          finishedBattles.map(b =>
+            db.collection(COLLECTIONS.QUIZZES).doc(b.quizId).collection(COLLECTIONS.PARTICIPANTS)
+              .select('user_id', 'score')
+              .get()
+          )
+        ),
+        Promise.allSettled(
+          finishedBattles.map(b =>
+            db.collection(COLLECTIONS.QUIZZES).doc(b.quizId).collection(COLLECTIONS.ANSWER_KEYS).get()
+          )
+        ),
+      ]);
+
+      const submissionRefs: Array<{ ref: FirebaseFirestore.DocumentReference; correctIdx: number }> = [];
+
+      finishedBattles.forEach((battle, idx) => {
+        const quizData = quizMap.get(battle.quizId);
+        const creatorId = typeof quizData?.created_by === 'string' ? quizData.created_by : '';
+
+        const pSnap = participantSnaps[idx];
+        if (pSnap?.status === 'fulfilled' && !pSnap.value.empty) {
+          let maxScore = 0;
+          let myScore = 0;
+          for (const doc of pSnap.value.docs) {
+            const pData = doc.data();
+            const uid = typeof pData.user_id === 'string' && pData.user_id ? pData.user_id : doc.id;
+            if (creatorId && uid === creatorId) continue;
+            const score = typeof pData.score === 'number' && Number.isFinite(pData.score) ? pData.score : 0;
+            if (score > maxScore) maxScore = score;
+            if (uid === auth.uid) myScore = score;
+          }
+          if (myScore > 0 && myScore >= maxScore) {
+            wins++;
+          }
+        }
+
+        const kSnap = answerKeySnaps[idx];
+        if (kSnap?.status === 'fulfilled' && !kSnap.value.empty) {
+          for (const kDoc of kSnap.value.docs) {
+            const correctIdx = kDoc.data()?.correct_option_index;
+            if (typeof correctIdx !== 'number') continue;
+            submissionRefs.push({
+              ref: db
+                .collection(COLLECTIONS.QUIZZES)
+                .doc(battle.quizId)
+                .collection(COLLECTIONS.QUESTIONS)
+                .doc(kDoc.id)
+                .collection(COLLECTIONS.SUBMISSIONS)
+                .doc(auth.uid),
+              correctIdx,
+            });
+          }
+        }
+      });
+
+      for (let i = 0; i < submissionRefs.length; i += 100) {
+        const chunk = submissionRefs.slice(i, i + 100);
+        const snaps = await db.getAll(...chunk.map(item => item.ref)).catch(() => []);
+        snaps.forEach((snap, idx) => {
+          if (!snap.exists) return;
+          const selected = snap.data()?.selected_option;
+          if (typeof selected !== 'number') return;
+          totalAnswered++;
+          if (selected === chunk[idx].correctIdx) totalCorrect++;
+        });
+      }
+    }
 
     return NextResponse.json({
       stats: {
@@ -124,7 +205,8 @@ export async function GET(req: NextRequest) {
         finishedCount,
         wins,
         averageScore: avgScore,
-        accuracy: totalBattles > 0 ? Math.round((wins / totalBattles) * 100) : 0,
+        accuracy: totalAnswered > 0 ? Math.round((totalCorrect / totalAnswered) * 100) : 0,
+        answersRecorded: totalAnswered,
       },
       recentBattles: recentBattles.slice(0, 10),
       activeBattle: activeBattleId ? { id: activeBattleId, title: activeBattleTitle } : null,

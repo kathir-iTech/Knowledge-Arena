@@ -43,6 +43,41 @@ export interface PreparedDocument {
 
 export type ProgressCallback = (msg: string) => void;
 
+export interface PrepareProgressEvent {
+  fileName: string;
+  fileIndex: number;
+  totalFiles: number;
+  phase: 'reading' | 'scanned' | 'preparing' | 'skipped' | 'done';
+  message: string;
+  page?: number;
+  totalPages?: number;
+  charsExtracted?: number;
+  scannedPages?: number;
+  percent?: number;
+}
+
+export type ProgressEventCallback = (event: PrepareProgressEvent) => void;
+
+export interface PrepareDocumentsOptions {
+  pdfJs?: PdfJsModule;
+  now?: () => number;
+  maxTotalChars?: number;
+}
+
+/** Minimum interval between intermediate page progress emissions (real elapsed time). */
+export const PROGRESS_THROTTLE_MS = 80;
+
+/** Formats extracted character counts cleanly for progress displays. */
+export function formatCharCount(chars: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(chars) ? chars : 0));
+  if (safe < 1000) return `${safe} chars`;
+  if (safe < 1_000_000) {
+    const k = safe / 1000;
+    return `${safe >= 100_000 ? Math.round(k) : Number(k.toFixed(1))}k chars`;
+  }
+  return `${Number((safe / 1_000_000).toFixed(1))}M chars`;
+}
+
 export class PrepareError extends Error {
   constructor(code: string, message: string) {
     super(message);
@@ -279,10 +314,21 @@ async function renderScannedPage(page: PdfPage, pageNumber: number): Promise<str
   }
 }
 
-async function extractPdfFile(file: File, onProgress: ProgressCallback, remainingImageSlots: number): Promise<PreparedDocument> {
+async function extractPdfFile(
+  file: File,
+  onProgress: ProgressCallback,
+  remainingImageSlots: number,
+  onProgressEvent?: ProgressEventCallback,
+  meta?: { fileIndex: number; totalFiles: number; maxChars?: number; pdfJs?: PdfJsModule; now?: () => number }
+): Promise<PreparedDocument> {
+  const fileIndex = meta?.fileIndex ?? 0;
+  const totalFiles = meta?.totalFiles ?? 1;
+  const charBudget = Math.max(1000, meta?.maxChars ?? MAX_TEXT_CHARS);
+  const nowFn = meta?.now ?? Date.now;
+
   let pdfjs: PdfJsModule;
   try {
-    pdfjs = await getPdfJs();
+    pdfjs = meta?.pdfJs ?? await getPdfJs();
   } catch (err) {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       throw new PrepareError(
@@ -332,12 +378,26 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
   const textByPage: string[] = [];
   const imageDataUris: string[] = [];
   let scannedTruncated = false;
+  let charsExtracted = 0;
+  let scannedPages = 0;
+  let lastEmitAt = nowFn();
+
+  const initialMsg = totalPages > 1 ? `Reading page 1 of ${totalPages}...` : `Reading ${file.name}...`;
+  onProgress(initialMsg);
+  onProgressEvent?.({
+    fileName: file.name,
+    fileIndex,
+    totalFiles,
+    phase: 'reading',
+    message: initialMsg,
+    page: 1,
+    totalPages,
+    charsExtracted: 0,
+    scannedPages: 0,
+    percent: 0,
+  });
 
   for (let pageNumber = 1; pageNumber <= totalPages; pageNumber++) {
-    if (pageNumber === 1 || pageNumber % 10 === 0 || pageNumber === totalPages) {
-      onProgress(totalPages > 1 ? `Reading page ${pageNumber} of ${totalPages}...` : `Reading ${file.name}...`);
-    }
-
     const page = await doc.getPage(pageNumber);
     let pageText = '';
     try {
@@ -355,8 +415,22 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
 
     const isScanned = pageText.length < SCAN_TEXT_THRESHOLD;
     if (isScanned) {
+      scannedPages++;
       if (imageDataUris.length < scannedPageCap) {
-        onProgress(`Analyzing scanned page ${pageNumber}...`);
+        const scannedMsg = `Analyzing scanned page ${pageNumber} of ${totalPages}...`;
+        onProgress(scannedMsg);
+        onProgressEvent?.({
+          fileName: file.name,
+          fileIndex,
+          totalFiles,
+          phase: 'scanned',
+          message: scannedMsg,
+          page: pageNumber,
+          totalPages,
+          charsExtracted,
+          scannedPages,
+          percent: Math.round((pageNumber / totalPages) * 100),
+        });
         const dataUri = await renderScannedPage(page, pageNumber);
         if (dataUri) imageDataUris.push(dataUri);
       } else {
@@ -364,6 +438,39 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
       }
     } else {
       textByPage.push(pageText);
+      charsExtracted += pageText.length;
+    }
+
+    const now = nowFn();
+    const shouldEmit =
+      pageNumber === 1 ||
+      pageNumber === totalPages ||
+      now - lastEmitAt >= PROGRESS_THROTTLE_MS;
+
+    if (shouldEmit) {
+      lastEmitAt = now;
+      const percent = Math.round((pageNumber / totalPages) * 100);
+      const scannedSuffix = scannedPages > 0 ? ` · ${scannedPages} scanned` : '';
+      const msg = totalPages > 1
+        ? `Reading page ${pageNumber} of ${totalPages} (${formatCharCount(charsExtracted)}${scannedSuffix})`
+        : `Reading ${file.name} (${formatCharCount(charsExtracted)}${scannedSuffix})`;
+      onProgress(msg);
+      onProgressEvent?.({
+        fileName: file.name,
+        fileIndex,
+        totalFiles,
+        phase: 'reading',
+        message: msg,
+        page: pageNumber,
+        totalPages,
+        charsExtracted,
+        scannedPages,
+        percent,
+      });
+      // Yield one macrotask in browsers so throttled progress bars repaint smoothly during huge PDFs.
+      if (typeof window !== 'undefined' && pageNumber < totalPages) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
     }
   }
 
@@ -371,13 +478,13 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
     await loadingTask.destroy();
   } catch {}
 
-  const { text, compacted, sampledPages } = compactFullDocumentPages(textByPage, MAX_TEXT_CHARS);
+  const { text, compacted, sampledPages } = compactFullDocumentPages(textByPage, charBudget);
   const pageCapHit = pageCount > MAX_TEXT_PAGES;
   const anyTruncated = compacted || pageCapHit || scannedTruncated;
 
   let truncatedNote: string | undefined;
   if (compacted) {
-    truncatedNote = `Full document scanned (${pageCount} pages); balanced ${sampledPages} sections (~${Math.round(MAX_TEXT_CHARS / 1000)}k chars) across start to end.`;
+    truncatedNote = `Full document scanned (${pageCount} pages); balanced ${sampledPages} sections (~${Math.round(charBudget / 1000)}k chars) across start to end.`;
   } else if (pageCapHit) {
     truncatedNote = `First ${MAX_TEXT_PAGES} pages of this ${pageCount}-page document were used.`;
   } else if (scannedTruncated) {
@@ -385,6 +492,19 @@ async function extractPdfFile(file: File, onProgress: ProgressCallback, remainin
       ? `Only the first ${scannedPageCap} scanned page(s) were analyzed as images.`
       : 'Image slot budget reached across uploaded documents.';
   }
+
+  onProgressEvent?.({
+    fileName: file.name,
+    fileIndex,
+    totalFiles,
+    phase: 'done',
+    message: `Extracted ${formatCharCount(text.length)} from ${file.name}`,
+    page: totalPages,
+    totalPages,
+    charsExtracted: text.length,
+    scannedPages,
+    percent: 100,
+  });
 
   return {
     name: file.name,
@@ -516,35 +636,108 @@ function splitForTransport(doc: PreparedDocument): PreparedDocument[] {
   return entries;
 }
 
-export async function prepareDocuments(files: File[], onProgress: ProgressCallback): Promise<PreparedDocument[]> {
+export async function prepareDocuments(
+  files: File[],
+  onProgress: ProgressCallback,
+  onProgressEvent?: ProgressEventCallback,
+  options?: PrepareDocumentsOptions
+): Promise<PreparedDocument[]> {
   const prepared: PreparedDocument[] = [];
+  const totalFiles = files.length;
+  const maxTotalChars = options?.maxTotalChars ?? MAX_TEXT_CHARS;
   let totalImageCount = 0;
-  for (const file of files) {
+  let totalTextChars = 0;
+
+  for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
+    const file = files[fileIndex];
     const kind = classifyFile(file);
     if (!kind) {
-      onProgress(`Unsupported file skipped: ${file.name}`);
+      const skippedMsg = `Unsupported file skipped: ${file.name}`;
+      onProgress(skippedMsg);
+      onProgressEvent?.({
+        fileName: file.name,
+        fileIndex,
+        totalFiles,
+        phase: 'skipped',
+        message: skippedMsg,
+      });
       continue;
     }
+
+    const remainingFiles = Math.max(1, totalFiles - fileIndex);
+    const remainingCharBudget = Math.max(1000, maxTotalChars - totalTextChars);
+    const perFileCharBudget = totalFiles === 1
+      ? maxTotalChars
+      : Math.max(1000, Math.floor(remainingCharBudget / remainingFiles));
+
     switch (kind) {
-      case 'pdf':
-        prepared.push(await extractPdfFile(file, onProgress, MAX_TOTAL_IMAGES - totalImageCount));
+      case 'pdf': {
+        const doc = await extractPdfFile(
+          file,
+          onProgress,
+          MAX_TOTAL_IMAGES - totalImageCount,
+          onProgressEvent,
+          { fileIndex, totalFiles, maxChars: perFileCharBudget, pdfJs: options?.pdfJs, now: options?.now }
+        );
+        prepared.push(doc);
+        totalTextChars += doc.text.length;
         break;
-      case 'docx':
-        onProgress(`Reading ${file.name}...`);
-        prepared.push(await extractDocxFile(file));
+      }
+      case 'docx': {
+        const msg = `Reading ${file.name}...`;
+        onProgress(msg);
+        onProgressEvent?.({ fileName: file.name, fileIndex, totalFiles, phase: 'reading', message: msg });
+        const doc = await extractDocxFile(file);
+        if (doc.text.length > perFileCharBudget) {
+          doc.text = sliceTextByChars(doc.text, perFileCharBudget);
+          doc.truncated = true;
+          doc.truncatedNote = `Trimmed ${file.name} to fit the shared document text budget (~${Math.round(perFileCharBudget / 1000)}k chars).`;
+        }
+        prepared.push(doc);
+        totalTextChars += doc.text.length;
+        onProgressEvent?.({
+          fileName: file.name,
+          fileIndex,
+          totalFiles,
+          phase: 'done',
+          message: `Extracted ${formatCharCount(doc.text.length)} from ${file.name}`,
+          charsExtracted: doc.text.length,
+          percent: 100,
+        });
         break;
+      }
       case 'txt':
-        onProgress(`Reading ${file.name}...`);
-        prepared.push(await extractTxtOrMd(file, 'txt'));
+      case 'md': {
+        const msg = `Reading ${file.name}...`;
+        onProgress(msg);
+        onProgressEvent?.({ fileName: file.name, fileIndex, totalFiles, phase: 'reading', message: msg });
+        const doc = await extractTxtOrMd(file, kind);
+        if (doc.text.length > perFileCharBudget) {
+          doc.text = sliceTextByChars(doc.text, perFileCharBudget);
+          doc.truncated = true;
+          doc.truncatedNote = `Trimmed ${file.name} to fit the shared document text budget (~${Math.round(perFileCharBudget / 1000)}k chars).`;
+        }
+        prepared.push(doc);
+        totalTextChars += doc.text.length;
+        onProgressEvent?.({
+          fileName: file.name,
+          fileIndex,
+          totalFiles,
+          phase: 'done',
+          message: `Extracted ${formatCharCount(doc.text.length)} from ${file.name}`,
+          charsExtracted: doc.text.length,
+          percent: 100,
+        });
         break;
-      case 'md':
-        onProgress(`Reading ${file.name}...`);
-        prepared.push(await extractTxtOrMd(file, 'md'));
-        break;
+      }
       case 'image': {
-        onProgress(`Preparing ${file.name}...`);
+        const msg = `Preparing ${file.name}...`;
+        onProgress(msg);
+        onProgressEvent?.({ fileName: file.name, fileIndex, totalFiles, phase: 'preparing', message: msg });
         if (totalImageCount >= MAX_TOTAL_IMAGES) {
-          onProgress(`Skipped ${file.name} — image limit reached (${MAX_TOTAL_IMAGES}).`);
+          const skipMsg = `Skipped ${file.name} — image limit reached (${MAX_TOTAL_IMAGES}).`;
+          onProgress(skipMsg);
+          onProgressEvent?.({ fileName: file.name, fileIndex, totalFiles, phase: 'skipped', message: skipMsg });
           continue;
         }
         const reencoded = await reencodeImageToJpeg(await readAsDataUri(file));
@@ -555,6 +748,14 @@ export async function prepareDocuments(files: File[], onProgress: ProgressCallba
           imageDataUris: [reencoded],
           pageCount: 1,
           truncated: false,
+        });
+        onProgressEvent?.({
+          fileName: file.name,
+          fileIndex,
+          totalFiles,
+          phase: 'done',
+          message: `Prepared ${file.name}`,
+          percent: 100,
         });
         break;
       }

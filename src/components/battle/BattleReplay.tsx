@@ -7,6 +7,7 @@ import { Badge } from '@/components/ui/badge';
 import { Slider } from '@/components/ui/slider';
 import { History, Play, Pause, StepBack, StepForward, RotateCcw, Trophy, CheckCircle2, XCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { MathText } from '@/components/quiz/MathFormula';
 
 export interface ReplayQuestion {
   id: string;
@@ -431,7 +432,7 @@ export function BattleReplay({ questions, participants, timeline = [], engagemen
               <div key={q.id} className="border border-border/50 rounded-[10px] overflow-hidden">
                 <div className="px-3 py-2 bg-muted/20 flex items-center gap-2 flex-wrap">
                   <span className="text-[10px] font-bold text-muted-foreground">Q{qi + 1}</span>
-                  <span className="text-xs font-medium truncate flex-1 min-w-0">{q.text || 'Untitled question'}</span>
+                  <span className="text-xs font-medium truncate flex-1 min-w-0">{q.text ? <MathText text={q.text} /> : 'Untitled question'}</span>
                   <span className="text-[10px] font-mono text-muted-foreground tabular-nums">{answered}/{finalSubmitted} answered · {correct} correct</span>
                 </div>
                 <div className="p-2 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-1.5">

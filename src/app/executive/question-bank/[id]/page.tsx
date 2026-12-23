@@ -13,6 +13,7 @@ import {
   BookOpen, CheckCircle2, AlertTriangle, RefreshCw, Trash2, Clock, Tag, User,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { MathText } from '@/components/quiz/MathFormula';
 
 interface QuestionDetail {
   id: string;
@@ -178,7 +179,7 @@ export default function ExecutiveQuestionDetailPage({ params }: { params: Promis
           </CardTitle>
         </CardHeader>
         <CardContent className="pt-4 space-y-4">
-          <p className="text-base font-medium">{question.text || 'No question text'}</p>
+          <p className="text-base font-medium leading-relaxed">{question.text ? <MathText text={question.text} /> : 'No question text'}</p>
           {question.tags && (
             <div className="flex items-center gap-2 flex-wrap">
               {question.tags.split(',').map((tag, i) => (
@@ -200,7 +201,7 @@ export default function ExecutiveQuestionDetailPage({ params }: { params: Promis
                 )}>
                   {String.fromCharCode(65 + oi)}
                 </div>
-                <span className="min-w-0 flex-1">{opt}</span>
+                <span className="min-w-0 flex-1 break-words"><MathText text={opt} /></span>
                 {question.correctAnswerIndex === oi && (
                   <span className="shrink-0 flex items-center gap-1 text-[10px] font-medium text-success">
                     <CheckCircle2 className="w-3.5 h-3.5" /> Correct
@@ -212,7 +213,7 @@ export default function ExecutiveQuestionDetailPage({ params }: { params: Promis
           {question.explanation && (
             <div className="p-3 rounded-[10px] bg-accent/10 border border-accent/25 dark:bg-accent/15 text-sm">
               <p className="text-[10px] font-semibold text-accent uppercase tracking-wider mb-1">Explanation</p>
-              <p className="text-muted-foreground">{question.explanation}</p>
+              <div className="text-muted-foreground leading-relaxed"><MathText text={question.explanation} /></div>
             </div>
           )}
         </CardContent>

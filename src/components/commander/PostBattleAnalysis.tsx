@@ -11,6 +11,7 @@ import { LoadingScreen } from '@/components/LoadingScreen';
 import { Download, BarChart3, Clock, Target, TrendingUp, Users, ShieldAlert, Shield } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { BattleReplay } from '@/components/battle/BattleReplay';
+import { MathText } from '@/components/quiz/MathFormula';
 
 interface BreakdownItem {
   questionId: string;
@@ -242,7 +243,7 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
               <div key={q.questionId} className="p-3 rounded-[12px] border border-border/40 bg-muted/20">
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex-1 min-w-0">
-                    <p className="text-sm font-medium">Q{idx + 1}: {q.text}</p>
+                    <p className="text-sm font-medium leading-relaxed">Q{idx + 1}: <MathText text={q.text} /></p>
                     <div className="flex flex-wrap gap-2 mt-2 text-xs">
                       <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-success/10 text-success border border-success/20">
                         <Users className="w-3 h-3" /> {q.correctCount}/{q.submittedCount} correct ({q.submittedCount ? Math.round((q.correctCount / q.submittedCount) * 100) : 0}%)
@@ -252,7 +253,7 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
                       </span>
                       {q.mostCommonWrongAnswer && (
                         <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-destructive/10 text-destructive border border-destructive/20">
-                          Most wrong: &quot;{q.mostCommonWrongAnswer.option}&quot; ×{q.mostCommonWrongAnswer.count}
+                          Most wrong: &quot;<MathText text={q.mostCommonWrongAnswer.option} />&quot; ×{q.mostCommonWrongAnswer.count}
                         </span>
                       )}
                     </div>
@@ -262,7 +263,7 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
                         const count = q.optionCounts[String(oi)] || 0;
                         return (
                           <div key={oi} className={`px-2 py-1 rounded-[8px] border text-xs flex items-center justify-between ${isCorrect ? 'bg-success/10 border-success/30' : 'bg-background border-border/40'}`}>
-                            <span className="truncate">{String.fromCharCode(65 + oi)}: {opt.slice(0, 24)}</span>
+                            <span className="truncate">{String.fromCharCode(65 + oi)}: <MathText text={opt} /></span>
                             <Badge variant="outline" className="text-[10px] h-4 ml-1">{count}</Badge>
                           </div>
                         );

@@ -11,6 +11,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Search, BookOpen, Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { COLLECTIONS } from '@/lib/constants';
+import { MathText } from '@/components/quiz/MathFormula';
 
 export interface BankQuestion {
   id: string;
@@ -168,7 +169,7 @@ export function QuestionBankImportModal({ open, onOpenChange, onImport }: Questi
                     {selected.has(q.id) && <Check className="w-3 h-3" />}
                   </div>
                   <div className="flex-1 min-w-0">
-                    <p className="text-sm font-medium leading-relaxed line-clamp-2">{q.text}</p>
+                    <p className="text-sm font-medium leading-relaxed line-clamp-2"><MathText text={q.text} /></p>
                     <div className="flex flex-wrap gap-1.5 mt-1.5">
                       {q.difficulty && (
                         <Badge variant="outline" className={cn('text-[10px] h-5', DIFFICULTY_COLORS[q.difficulty] || '')}>

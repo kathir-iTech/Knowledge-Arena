@@ -58,22 +58,27 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'INVALID_INPUT' }, { status: 400 });
   }
 
-  const result = await createForgeJob({
-    documents: (body.documents ?? []) as Parameters<typeof createForgeJob>[0]['documents'],
-    difficulty: body.difficulty ?? 'moderate',
-    questionCount: Number(body.questionCount ?? 10),
-    idToken,
-  });
+  try {
+    const result = await createForgeJob({
+      documents: (body.documents ?? []) as Parameters<typeof createForgeJob>[0]['documents'],
+      difficulty: body.difficulty ?? 'moderate',
+      questionCount: Number(body.questionCount ?? 10),
+      idToken,
+    });
 
-  if (result.error) {
-    return NextResponse.json(
-      { ...result, keyCount: getConfiguredKeys().length },
-      { status: mapCreateErrorStatus(result.error) }
-    );
+    if (result.error) {
+      return NextResponse.json(
+        { ...result, keyCount: getConfiguredKeys().length },
+        { status: mapCreateErrorStatus(result.error) }
+      );
+    }
+
+    return NextResponse.json({
+      ...result,
+      keyCount: getConfiguredKeys().length,
+    });
+  } catch (err) {
+    console.error('[Forge Jobs POST] Error:', err instanceof Error ? err.message : String(err));
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
-
-  return NextResponse.json({
-    ...result,
-    keyCount: getConfiguredKeys().length,
-  });
 }

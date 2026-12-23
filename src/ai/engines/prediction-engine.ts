@@ -84,7 +84,7 @@ export function buildFallbackPredictionSummary(metrics: PredictionMetrics): Pred
 
   const predictedEngagement =
     metrics.totalParticipants === 0
-      ? 25
+      ? 0
       : clampEngagement(metrics.averageCompletionRate * 0.7 + Math.min(30, metrics.totalParticipants * 2));
 
   const trend =

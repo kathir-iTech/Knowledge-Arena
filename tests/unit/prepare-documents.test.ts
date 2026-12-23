@@ -5,9 +5,12 @@ import {
   chunkImageDataUris,
   cleanExtractedPageText,
   compactFullDocumentPages,
+  formatCharCount,
   getPdfJs,
   prepareDocuments,
+  PROGRESS_THROTTLE_MS,
   resetPdfJsCacheForTest,
+  type PrepareProgressEvent,
 } from '@/lib/prepare-documents';
 
 test('getPdfJs clears cached rejection so subsequent retry attempts succeed', async () => {
@@ -87,4 +90,77 @@ test('compactFullDocumentPages strips repeated headers and keeps start-to-end co
   assert.ok(result.text.includes('MST chapter'), 'should keep final chapter');
   assert.ok(!result.text.includes('PSG iTech 25CS301 Study Guide'), 'should strip repeated running header');
   assert.ok(result.text.length <= 1500);
+});
+
+test('formatCharCount formats extracted character totals cleanly', () => {
+  assert.equal(formatCharCount(0), '0 chars');
+  assert.equal(formatCharCount(950), '950 chars');
+  assert.equal(formatCharCount(12_400), '12.4k chars');
+  assert.equal(formatCharCount(182_600), '183k chars');
+  assert.equal(formatCharCount(1_250_000), '1.3M chars');
+});
+
+test('prepareDocuments emits real time-throttled PDF progress instead of 10-page steps', async () => {
+  const totalPages = 15;
+  let clock = 1000;
+  const fakePdfJs = {
+    getDocument: () => ({
+      promise: Promise.resolve({
+        numPages: totalPages,
+        getPage: async (n: number) => ({
+          getViewport: () => ({ width: 600, height: 800 }),
+          getTextContent: async () => {
+            // Advance fake clock 45ms per page so emissions happen on elapsed time (~every 2 pages), not % 10.
+            clock += 45;
+            return { items: [{ str: `Page ${n} substantive lecture content about polymorphism and interfaces.` }] };
+          },
+          render: () => ({ promise: Promise.resolve() }),
+        }),
+      }),
+      destroy: async () => {},
+    }),
+    GlobalWorkerOptions: { workerSrc: '' },
+  };
+
+  const events: PrepareProgressEvent[] = [];
+  const messages: string[] = [];
+  const pdfFile = new File(['%PDF-1.4 fake'], 'oops.pdf', { type: 'application/pdf' });
+
+  const docs = await prepareDocuments(
+    [pdfFile],
+    (msg) => messages.push(msg),
+    (evt) => events.push(evt),
+    { pdfJs: fakePdfJs, now: () => clock }
+  );
+
+  assert.equal(docs.length, 1);
+  assert.equal(docs[0]?.pageCount, totalPages);
+
+  const readingEvents = events.filter((e) => e.phase === 'reading');
+  const pagesEmitted = [...new Set(readingEvents.map((e) => e.page))];
+  assert.equal(pagesEmitted[0], 1);
+  assert.equal(pagesEmitted[pagesEmitted.length - 1], totalPages);
+  // Must emit non-multiples-of-10 intermediate pages driven by PROGRESS_THROTTLE_MS.
+  assert.ok(
+    pagesEmitted.some((p) => p !== undefined && p !== 1 && p !== totalPages && p % 10 !== 0),
+    `expected smooth elapsed-time pages beyond % 10, got ${JSON.stringify(pagesEmitted)}`
+  );
+  assert.ok(PROGRESS_THROTTLE_MS >= 50 && PROGRESS_THROTTLE_MS <= 150);
+
+  const doneEvent = events.find((e) => e.phase === 'done');
+  assert.ok(doneEvent);
+  assert.equal(doneEvent.page, totalPages);
+  assert.equal(doneEvent.totalPages, totalPages);
+  assert.equal(doneEvent.percent, 100);
+  assert.equal(doneEvent.charsExtracted, docs[0]?.text.length);
+  assert.ok(messages.some((m) => m.includes('Reading page')));
+});
+
+test('prepareDocuments budgets combined character count across multiple uploaded text files', async () => {
+  const f1 = new File(['A'.repeat(2000)], 'part1.txt', { type: 'text/plain' });
+  const f2 = new File(['B'.repeat(2000)], 'part2.txt', { type: 'text/plain' });
+  const docs = await prepareDocuments([f1, f2], () => {}, undefined, { maxTotalChars: 2500 });
+  const totalLen = docs.reduce((sum, d) => sum + d.text.length, 0);
+  assert.ok(totalLen <= 2500, `expected combined <= 2500 chars, got ${totalLen}`);
+  assert.equal(docs.some((d) => d.truncated), true);
 });

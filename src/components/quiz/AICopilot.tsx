@@ -13,6 +13,7 @@ import { useAiReadinessStatus } from '@/hooks/useAiReadinessStatus';
 import { Sparkles, Send, Loader2, Lightbulb, Copy, Check, Wand2, MessageSquare, Undo2, Redo2, AlertCircle, ExternalLink } from 'lucide-react';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
+import { MathText } from '@/components/quiz/MathFormula';
 
 export interface CopilotQuestion {
   text: string;
@@ -312,7 +313,7 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
                 <p className="text-xs font-semibold text-primary flex items-center gap-1.5">
                   <Wand2 className="w-3 h-3" /> Suggested Question
                 </p>
-                <p className="text-sm font-medium leading-relaxed">{result.generatedQuestion.text}</p>
+                <p className="text-sm font-medium leading-relaxed"><MathText text={result.generatedQuestion.text} /></p>
                 <div className="grid grid-cols-1 gap-1.5">
                   {result.generatedQuestion.options.map((opt, i) => (
                     <div
@@ -325,13 +326,13 @@ export function AICopilot({ titleContext, questionContext, domain: domainProp, d
                       )}
                     >
                       <span className="font-mono font-bold">{String.fromCharCode(65 + i)}</span>
-                      <span className="flex-1">{opt}</span>
+                      <span className="flex-1"><MathText text={opt} /></span>
                       {i === result.generatedQuestion!.correctAnswerIndex && <Badge variant="outline" className="text-[10px] h-4 border-success/40 text-success">Correct</Badge>}
                     </div>
                   ))}
                 </div>
                 {result.generatedQuestion.explanation && (
-                  <p className="text-xs text-muted-foreground italic bg-muted/20 p-2 rounded-[8px]">{result.generatedQuestion.explanation}</p>
+                  <p className="text-xs text-muted-foreground italic bg-muted/20 p-2 rounded-[8px]"><MathText text={result.generatedQuestion.explanation} /></p>
                 )}
                 <div className="flex gap-2">
                   {onApplyQuestion && (

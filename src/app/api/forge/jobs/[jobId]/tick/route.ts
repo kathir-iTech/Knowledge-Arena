@@ -17,30 +17,35 @@ export async function POST(
   req: NextRequest,
   context: { params: Promise<{ jobId: string }> }
 ) {
-  const originBlock = assertTrustedOrigin(req);
-  if (originBlock) return originBlock;
+  try {
+    const originBlock = assertTrustedOrigin(req);
+    if (originBlock) return originBlock;
 
-  const auth = await verifyFirebaseTokenWithAnyRole(req, ['executive', 'commander']);
-  if (!auth) {
-    return NextResponse.json({ error: 'UNAUTHORIZED' }, { status: 401 });
-  }
+    const auth = await verifyFirebaseTokenWithAnyRole(req, ['executive', 'commander']);
+    if (!auth) {
+      return NextResponse.json({ error: 'UNAUTHORIZED' }, { status: 401 });
+    }
 
-  const idToken = extractBearer(req);
-  if (!idToken) {
-    return NextResponse.json({ error: 'UNAUTHORIZED' }, { status: 401 });
-  }
+    const idToken = extractBearer(req);
+    if (!idToken) {
+      return NextResponse.json({ error: 'UNAUTHORIZED' }, { status: 401 });
+    }
 
-  const { jobId } = await context.params;
-  if (!jobId || jobId.length > 128) {
-    return NextResponse.json({ error: 'INVALID_INPUT' }, { status: 400 });
-  }
+    const { jobId } = await context.params;
+    if (!jobId || jobId.length > 128) {
+      return NextResponse.json({ error: 'INVALID_INPUT' }, { status: 400 });
+    }
 
-  const result = await runForgeTick({ jobId, idToken });
-  if (result.status === 'not_found') {
-    return NextResponse.json(result, { status: 404 });
+    const result = await runForgeTick({ jobId, idToken });
+    if (result.status === 'not_found') {
+      return NextResponse.json({ ...result, expired: true }, { status: 404 });
+    }
+    if (result.error === 'UNAUTHORIZED') {
+      return NextResponse.json(result, { status: 401 });
+    }
+    return NextResponse.json(result, { status: 200 });
+  } catch (err) {
+    console.error('[Forge Tick POST] Error:', err instanceof Error ? err.message : String(err));
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
-  if (result.error === 'UNAUTHORIZED') {
-    return NextResponse.json(result, { status: 401 });
-  }
-  return NextResponse.json(result, { status: 200 });
 }

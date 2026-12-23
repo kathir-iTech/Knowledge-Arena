@@ -247,8 +247,8 @@ export default function GladiatorHistoryPage() {
                     <Sparkline values={percentileSeries} label="Rolling percentile sparkline over finished battles" />
                   </div>
                   <div>
-                    <p className="text-[11px] uppercase tracking-widest text-muted-foreground">Accuracy trajectory</p>
-                    <Sparkline values={accuracySeries} label="Accuracy trajectory over finished battles" />
+                    <p className="text-[11px] uppercase tracking-widest text-muted-foreground">Score vs winner</p>
+                    <Sparkline values={accuracySeries} label="Score as percentage of winner over finished battles" />
                   </div>
                 </CardContent>
               </Card>

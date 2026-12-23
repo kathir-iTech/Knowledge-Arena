@@ -47,8 +47,13 @@ export async function GET(req: NextRequest) {
         getAdminDb().collection('quizzes').doc(q.id).collection('participants').select('user_id', 'score').get()
           .then(snap => {
             snap.docs.forEach(p => {
-              totalParticipants.add(p.data().user_id);
-              if (p.data().score > 0) finishedScores.push(p.data().score);
+              const pData = p.data();
+              const uid = pData.user_id || p.id;
+              if (q.created_by && uid === q.created_by) return;
+              totalParticipants.add(uid);
+              if (typeof pData.score === 'number' && Number.isFinite(pData.score)) {
+                finishedScores.push(pData.score);
+              }
             });
           })
           .catch(() => {})

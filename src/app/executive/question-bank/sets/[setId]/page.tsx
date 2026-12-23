@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { QuestionPreviewModal } from '@/components/quiz/QuestionPreviewModal';
+import { MathText } from '@/components/quiz/MathFormula';
 
 interface SetQuestion {
   id: string;
@@ -483,7 +484,7 @@ export default function QuizSetDetailPage({ params }: { params: Promise<{ setId:
                       {qi + 1}
                     </span>
                     <div className="min-w-0">
-                      <p className="text-sm font-medium leading-relaxed">{q.text}</p>
+                      <p className="text-sm font-medium leading-relaxed"><MathText text={q.text} /></p>
                       <div className="mt-1.5 flex items-center gap-2 flex-wrap">
                         <Badge variant="outline" className={cn('text-[10px] h-5 capitalize', difficultyColor[q.difficulty] || '')}>{q.difficulty}</Badge>
                         <span className="text-[11px] text-muted-foreground">{q.options.length} options</span>
@@ -508,7 +509,7 @@ export default function QuizSetDetailPage({ params }: { params: Promise<{ setId:
                           )}>
                             {String.fromCharCode(65 + oi)}
                           </div>
-                          <span className="min-w-0 flex-1">{opt}</span>
+                          <span className="min-w-0 flex-1 break-words"><MathText text={opt} /></span>
                           {q.correctAnswerIndex === oi && (
                             <span className="shrink-0 flex items-center gap-1 text-[10px] font-medium text-success">
                               <CheckCircle2 className="w-3.5 h-3.5" /> Correct
@@ -520,7 +521,7 @@ export default function QuizSetDetailPage({ params }: { params: Promise<{ setId:
                     {q.explanation && (
                       <div className="p-3 rounded-[10px] bg-muted/30 border border-border/50 text-sm">
                         <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1">Explanation</p>
-                        <p className="text-muted-foreground">{q.explanation}</p>
+                        <div className="text-muted-foreground leading-relaxed"><MathText text={q.explanation} /></div>
                       </div>
                     )}
                     <div className="flex items-center gap-2 flex-wrap">

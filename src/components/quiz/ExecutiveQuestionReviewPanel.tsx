@@ -16,6 +16,7 @@ import { useFirebase } from '@/firebase';
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogAction, AlertDialogCancel } from '@/components/ui/alert-dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { validateQuiz, type QuizValidationIssue } from '@/lib/quiz-validator';
+import { MathText } from '@/components/quiz/MathFormula';
 
 interface Question {
   id: string;
@@ -498,7 +499,7 @@ export function ExecutiveQuestionReviewPanel({
                 <CardHeader className="flex flex-row items-center justify-between pb-2">
                   <div className="flex items-center gap-3">
                     <span className="font-mono text-primary font-bold">Q{index + 1}</span>
-                    <CardTitle className="text-lg font-medium">{q.text}</CardTitle>
+                    <CardTitle className="text-lg font-medium leading-snug"><MathText text={q.text} /></CardTitle>
                   </div>
                   <div className="flex gap-1">
                     <Button
@@ -560,8 +561,8 @@ export function ExecutiveQuestionReviewPanel({
                         )}
                       >
                         <span className="text-muted-foreground font-mono">{String.fromCharCode(65 + i)}</span>
-                        {opt}
-                        {q.correctAnswerIndex === i && <CheckCircle2 className="ml-auto w-4 h-4 text-primary" />}
+                        <span className="flex-1 min-w-0 break-words"><MathText text={opt} /></span>
+                        {q.correctAnswerIndex === i && <CheckCircle2 className="ml-auto w-4 h-4 text-primary shrink-0" />}
                       </div>
                     ))}
                   </div>
@@ -603,7 +604,7 @@ export function ExecutiveQuestionReviewPanel({
                   </button>
                   {expandedId === q.id && (
                     <div className="p-3 bg-primary/5 rounded-lg border border-primary/10 text-xs text-muted-foreground italic leading-relaxed">
-                      {q.explanation}
+                      <MathText text={q.explanation} />
                     </div>
                   )}
                 </CardContent>

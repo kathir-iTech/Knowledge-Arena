@@ -28,7 +28,16 @@ export function getSessionToken(quizId: string): string {
   try {
     let token = sessionStorage.getItem(key);
     if (!token) {
-      token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+      try {
+        if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+          token = crypto.randomUUID();
+        }
+      } catch {
+        // fall through
+      }
+      if (!token) {
+        token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+      }
       sessionStorage.setItem(key, token);
     }
     return token;

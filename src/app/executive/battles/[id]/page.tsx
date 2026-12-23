@@ -12,6 +12,7 @@ import { useRouter } from 'next/navigation';
 import { Trophy, Users, CheckCircle2, XCircle, Timer, Target, Shield, ChevronRight, AlertTriangle, RefreshCw, Activity, Clock, BarChart3, Award, Crown } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { BattleReplay } from '@/components/battle/BattleReplay';
+import { MathText } from '@/components/quiz/MathFormula';
 
 interface BattleParticipant {
   userId: string;
@@ -354,7 +355,7 @@ export default function ExecutiveBattleDetailPage({ params }: { params: Promise<
                     >
                       <span className="text-xs font-bold text-muted-foreground shrink-0 mt-0.5">Q{qi + 1}</span>
                       <div className="min-w-0 flex-1">
-                        <p className="text-sm font-medium line-clamp-2">{q.text || 'Untitled question'}</p>
+                        <p className="text-sm font-medium line-clamp-2">{q.text ? <MathText text={q.text} /> : 'Untitled question'}</p>
                         <p className="text-[10px] text-muted-foreground mt-1">
                           {answered} answered · {correctCount} correct
                           {q.correctAnswerIndex != null && <span className="ml-2 text-success">Key: option {q.correctAnswerIndex + 1}</span>}
@@ -376,7 +377,7 @@ export default function ExecutiveBattleDetailPage({ params }: { params: Promise<
                                 'shrink-0 w-4 h-4 rounded-full flex items-center justify-center text-[9px] font-bold',
                                 q.correctAnswerIndex === oi ? 'bg-success text-background' : 'bg-muted text-muted-foreground'
                               )}>{String.fromCharCode(65 + oi)}</span>
-                              <span className="min-w-0 flex-1">{opt}</span>
+                              <span className="min-w-0 flex-1 break-words"><MathText text={opt} /></span>
                               {q.correctAnswerIndex === oi && <CheckCircle2 className="w-3.5 h-3.5 text-success shrink-0" />}
                             </div>
                           ))}

@@ -8,12 +8,65 @@ import { Label } from '@/components/ui/label';
 import { Slider } from '@/components/ui/slider';
 import { FileText, Loader2, Upload, X, Sparkles, AlertCircle, Key, RefreshCw, Check, Clock } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { prepareDocuments, PrepareError, type PreparedDocument } from '@/lib/prepare-documents';
+import { prepareDocuments, PrepareError, formatCharCount, type PreparedDocument, type PrepareProgressEvent } from '@/lib/prepare-documents';
 import type { ForgeTickOutput } from '@/ai/flows/generate-quiz-pdf-flow';
+import { FORGE_JOB_TTL_MS } from '@/lib/constants';
 import { useToast } from '@/hooks/use-toast';
 import { useFirebase } from '@/firebase';
 import { useAuth } from '@/hooks/useAuth';
 import { useAiReadinessStatus } from '@/hooks/useAiReadinessStatus';
+
+interface StoredForgeJob {
+  jobId: string;
+  updatedAt: number | null;
+  questionCount?: number;
+  difficulty?: 'easy' | 'moderate' | 'hard';
+  generatedCount?: number;
+  legacy?: boolean;
+}
+
+function readStoredForgeJob(key: string): StoredForgeJob | null {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    if (raw.startsWith('{')) {
+      const parsed = JSON.parse(raw) as Partial<StoredForgeJob>;
+      if (typeof parsed?.jobId === 'string' && parsed.jobId.trim()) {
+        return {
+          jobId: parsed.jobId.trim(),
+          updatedAt: typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : null,
+          questionCount: typeof parsed.questionCount === 'number' ? parsed.questionCount : undefined,
+          difficulty: parsed.difficulty === 'easy' || parsed.difficulty === 'moderate' || parsed.difficulty === 'hard' ? parsed.difficulty : undefined,
+          generatedCount: typeof parsed.generatedCount === 'number' ? parsed.generatedCount : undefined,
+        };
+      }
+      return null;
+    }
+    return { jobId: raw.trim(), updatedAt: null, legacy: true };
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredForgeJob(key: string, entry: { jobId: string; questionCount: number; difficulty: 'easy' | 'moderate' | 'hard'; generatedCount?: number }): void {
+  try {
+    localStorage.setItem(
+      key,
+      JSON.stringify({
+        jobId: entry.jobId,
+        updatedAt: Date.now(),
+        questionCount: entry.questionCount,
+        difficulty: entry.difficulty,
+        generatedCount: entry.generatedCount ?? 0,
+      })
+    );
+  } catch {}
+}
+
+function clearStoredForgeJob(key: string | null): void {
+  if (!key) return;
+  try { localStorage.removeItem(key); } catch {}
+}
 
 interface GeneratedQuestion {
   text: string;
@@ -73,6 +126,13 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
   const [fileStatuses, setFileStatuses] = useState<Array<{ name: string; status: 'pending' | 'reading' | 'done' | 'error' }>>([]);
   const [failedStepInfo, setFailedStepInfo] = useState<{ step: number; guidance: string } | null>(null);
   const [extractionDetail, setExtractionDetail] = useState<string | null>(null);
+  const [extractionProgress, setExtractionProgress] = useState<PrepareProgressEvent | null>(null);
+  const [genProgress, setGenProgress] = useState<{
+    generatedCount: number;
+    questionCount: number;
+    progressNote: string;
+    isRetrying: boolean;
+  } | null>(null);
   const [truncationNote, setTruncationNote] = useState<string | null>(null);
   const [resumableJob, setResumableJob] = useState<{ jobId: string; generatedCount: number; questionCount: number; difficulty: 'easy' | 'moderate' | 'hard' } | null>(null);
   const mountedRef = useRef(true);
@@ -83,34 +143,50 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
   useEffect(() => {
     if (!activeJobKey || !auth.currentUser || isGenerating) return;
     let cancelled = false;
-    const savedId = (() => {
-      try { return localStorage.getItem(activeJobKey); } catch { return null; }
-    })();
-    if (!savedId) return;
+    const stored = readStoredForgeJob(activeJobKey);
+    if (!stored) return;
+    // Skip network request completely for entries past FORGE_JOB_TTL_MS (zero 404 noise).
+    if (stored.updatedAt !== null && Date.now() - stored.updatedAt > FORGE_JOB_TTL_MS) {
+      clearStoredForgeJob(activeJobKey);
+      return;
+    }
     (async () => {
       try {
         const token = await auth.currentUser?.getIdToken();
         if (!token || cancelled) return;
-        const res = await fetch(`/api/forge/jobs/${encodeURIComponent(savedId)}`, {
+        const res = await fetch(`/api/forge/jobs/${encodeURIComponent(stored.jobId)}`, {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (!res.ok) {
           if (res.status === 404 || res.status === 403) {
-            try { localStorage.removeItem(activeJobKey); } catch {}
+            clearStoredForgeJob(activeJobKey);
           }
           return;
         }
-        const data = await res.json();
-        if (cancelled) return;
+        const data = await res.json().catch(() => null);
+        if (cancelled || !data) return;
+        if (data.expired === true) {
+          clearStoredForgeJob(activeJobKey);
+          return;
+        }
         if (data.status === 'queued' || data.status === 'running' || (data.status === 'done' && Array.isArray(data.questions) && data.questions.length > 0)) {
+          const resolvedDiff = (data.difficulty === 'easy' || data.difficulty === 'hard') ? data.difficulty : 'moderate';
+          const resolvedCount = Number(data.questionCount || 10);
+          const resolvedGenerated = Number(data.generatedCount || 0);
+          writeStoredForgeJob(activeJobKey, {
+            jobId: stored.jobId,
+            questionCount: resolvedCount,
+            difficulty: resolvedDiff,
+            generatedCount: resolvedGenerated,
+          });
           setResumableJob({
-            jobId: savedId,
-            generatedCount: Number(data.generatedCount || 0),
-            questionCount: Number(data.questionCount || 10),
-            difficulty: (data.difficulty === 'easy' || data.difficulty === 'hard') ? data.difficulty : 'moderate',
+            jobId: stored.jobId,
+            generatedCount: resolvedGenerated,
+            questionCount: resolvedCount,
+            difficulty: resolvedDiff,
           });
         } else {
-          try { localStorage.removeItem(activeJobKey); } catch {}
+          clearStoredForgeJob(activeJobKey);
         }
       } catch {
         // ignore transient resume check failures
@@ -171,6 +247,8 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
 
   const pollForgeJobTicks = async (
     jobId: string,
+    targetDifficulty: 'easy' | 'moderate' | 'hard',
+    targetCount: number,
     isTimedOut: () => boolean
   ): Promise<ForgeTickOutput | null> => {
     let tick: ForgeTickOutput | null = null;
@@ -206,23 +284,46 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
           /unexpected response|failed to fetch|load failed|networkerror|network error|HTTP_504|HTTP_502|HTTP_503/i.test(msg);
         if (isTransientTransport && transportRetries < MAX_TRANSPORT_RETRIES && mountedRef.current && !isTimedOut()) {
           transportRetries++;
-          setExtractionDetail(`AI Forge reconnecting (${transportRetries}/${MAX_TRANSPORT_RETRIES})...`);
+          const reconnectMsg = `AI Forge reconnecting (${transportRetries}/${MAX_TRANSPORT_RETRIES})...`;
+          setExtractionDetail(reconnectMsg);
+          setGenProgress((prev) => ({
+            generatedCount: prev?.generatedCount ?? 0,
+            questionCount: prev?.questionCount ?? targetCount,
+            progressNote: reconnectMsg,
+            isRetrying: true,
+          }));
           await new Promise(r => setTimeout(r, 2500));
           continue;
         }
         throw tickErr;
       }
-      if (tick.status === 'done' || tick.status === 'failed' || tick.status === 'not_found') break;
+      if (tick.status === 'done' || tick.status === 'failed' || tick.status === 'not_found') {
+        if (tick.status === 'not_found') clearStoredForgeJob(activeJobKey);
+        break;
+      }
       if (!mountedRef.current || isTimedOut()) break;
+      if (activeJobKey) {
+        writeStoredForgeJob(activeJobKey, {
+          jobId,
+          questionCount: tick.questionCount || targetCount,
+          difficulty: targetDifficulty,
+          generatedCount: tick.generatedCount,
+        });
+      }
       const diag = tick.diagnostics;
       const diagHint = diag
         ? ` · ${diag.model}${diag.keyIndex >= 0 ? ` (Key ${diag.keyIndex + 1}/${diag.keyCount})` : ''}`
         : '';
-      setExtractionDetail(
-        tick.progressNote && tick.progressNote !== 'Working…'
-          ? `AI Forge: ${tick.progressNote}${diagHint}`
-          : `AI Forge: ${tick.generatedCount}/${tick.questionCount} questions${diagHint}`
-      );
+      const note = tick.progressNote && tick.progressNote !== 'Working…'
+        ? `AI Forge: ${tick.progressNote}${diagHint}`
+        : `AI Forge: ${tick.generatedCount}/${tick.questionCount} questions${diagHint}`;
+      setExtractionDetail(note);
+      setGenProgress({
+        generatedCount: tick.generatedCount,
+        questionCount: tick.questionCount || targetCount,
+        progressNote: note,
+        isRetrying: /retrying|reconnecting|switching/i.test(note),
+      });
       const delay = Math.min(Math.max(tick.retryAfterMs ?? 1500, 1000), 60000);
       await new Promise(r => setTimeout(r, delay));
     }
@@ -239,6 +340,13 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
     setFailedStepInfo(null);
     setStepError(null);
     setExtractionDetail(null);
+    setExtractionProgress(null);
+    setGenProgress({
+      generatedCount: saved.generatedCount,
+      questionCount: saved.questionCount,
+      progressNote: `Resuming job (${saved.generatedCount}/${saved.questionCount} questions)…`,
+      isRetrying: false,
+    });
     setTruncationNote(null);
     setStage('generating');
     setActiveStep(2);
@@ -250,19 +358,20 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       setStepError(2);
       setFailedStepInfo({ step: 2, guidance: 'The request timed out. Try reducing the question count or using smaller files.' });
       setExtractionDetail(null);
+      setExtractionProgress(null);
+      setGenProgress(null);
       setError('Generation timed out after 15 minutes.');
     }, CLIENT_TIMEOUT_MS);
     try {
-      const tickResult = await pollForgeJobTicks(saved.jobId, () => timedOut);
+      const tickResult = await pollForgeJobTicks(saved.jobId, saved.difficulty, saved.questionCount, () => timedOut);
       clearTimeout(timerId);
       if (timedOut || !mountedRef.current) return;
-      if (activeJobKey) {
-        try { localStorage.removeItem(activeJobKey); } catch {}
-      }
+      clearStoredForgeJob(activeJobKey);
       if (tickResult && tickResult.status === 'done' && tickResult.questions?.length > 0) {
         setStage('complete');
         setActiveStep(-1);
         setExtractionDetail(null);
+        setGenProgress(null);
         toast({ title: 'Generation Resumed & Complete', description: `Loaded ${tickResult.questions.length} questions.` });
         onQuestionsGenerated(tickResult.questions, saved.difficulty, undefined, saved.questionCount, category, 'Resumed PDF Forge Job');
       } else {
@@ -271,9 +380,11 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
     } catch (err) {
       clearTimeout(timerId);
       if (!mountedRef.current) return;
+      clearStoredForgeJob(activeJobKey);
       setStage('error');
       setStepError(2);
       setExtractionDetail(null);
+      setGenProgress(null);
       setFailedStepInfo({ step: 2, guidance: 'Please retry or start a new generation job.' });
       setError(err instanceof Error ? err.message : 'Could not resume job.');
     } finally {
@@ -299,6 +410,9 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       setIsGenerating(false);
       setStage('error');
       setStepError(2);
+      setExtractionProgress(null);
+      setGenProgress(null);
+      setExtractionDetail(null);
       setFailedStepInfo({ step: 2, guidance: 'The request timed out. Try reducing the question count or using smaller files.' });
       setError("Generation timed out after 15 minutes. Try with fewer questions or smaller files.");
     }, CLIENT_TIMEOUT_MS);
@@ -307,16 +421,32 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       setStage('reading');
       setActiveStep(0);
       setExtractionDetail(null);
+      setExtractionProgress(null);
+      setGenProgress(null);
       setTruncationNote(null);
 
-      // Step 0: Client-side document preparation across all files together so
-      // shared image limits and transport-split chunks stay coherent.
-      setFileStatuses(files.map(f => ({ name: f.name, status: 'reading' as const })));
-      const documents = await prepareDocuments(files, (msg) => {
-        if (mountedRef.current && !timedOut) setExtractionDetail(msg);
-      });
+      // Step 0: Client-side document preparation with real time-throttled progress events.
+      const documents = await prepareDocuments(
+        files,
+        (msg) => {
+          if (mountedRef.current && !timedOut) setExtractionDetail(msg);
+        },
+        (evt) => {
+          if (!mountedRef.current || timedOut) return;
+          setExtractionProgress(evt);
+          setExtractionDetail(evt.message);
+          setFileStatuses((prev) =>
+            prev.map((entry, idx) => {
+              if (idx !== evt.fileIndex) return entry;
+              if (evt.phase === 'done') return { ...entry, status: 'done' as const };
+              if (evt.phase === 'skipped') return { ...entry, status: 'error' as const };
+              return { ...entry, status: 'reading' as const };
+            })
+          );
+        }
+      );
       if (mountedRef.current && !timedOut) {
-        setFileStatuses(files.map(f => ({ name: f.name, status: 'done' as const })));
+        setFileStatuses((prev) => prev.map((entry) => (entry.status === 'error' ? entry : { ...entry, status: 'done' as const })));
       }
 
       const hasContent = documents.some(d => d.text.trim().length > 0 || d.imageDataUris.length > 0);
@@ -338,6 +468,13 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       // codes, structured diagnostics, and job persistence across reloads).
       setStage('generating');
       setActiveStep(2);
+      setExtractionProgress(null);
+      setGenProgress({
+        generatedCount: 0,
+        questionCount,
+        progressNote: 'Starting AI Forge job…',
+        isRetrying: false,
+      });
       const createRes = await fetch('/api/forge/jobs', {
         method: 'POST',
         headers: {
@@ -376,24 +513,27 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       } else if (created.jobId) {
         const jobId = created.jobId;
         if (activeJobKey) {
-          try { localStorage.setItem(activeJobKey, jobId); } catch {}
+          writeStoredForgeJob(activeJobKey, {
+            jobId,
+            questionCount,
+            difficulty,
+            generatedCount: 0,
+          });
         }
         setResumableJob(null);
-        const tickResult = await pollForgeJobTicks(jobId, () => timedOut);
+        const tickResult = await pollForgeJobTicks(jobId, difficulty, questionCount, () => timedOut);
         if (timedOut) { clearTimeout(timerId); return; }
         if (mountedRef.current && tickResult && tickResult.status === 'done' && tickResult.questions && tickResult.questions.length > 0) {
           generated = tickResult.questions;
           forgeWarnings = tickResult.warnings ?? forgeWarnings;
-          if (activeJobKey) {
-            try { localStorage.removeItem(activeJobKey); } catch {}
-          }
+          clearStoredForgeJob(activeJobKey);
         } else {
           const diag = tickResult?.diagnostics;
           const diagSuffix = diag
             ? ` [${diag.model}, key ${diag.keyIndex >= 0 ? diag.keyIndex + 1 : '?'}/${diag.keyCount}, section ${diag.chunkIndex + 1}/${diag.totalChunks}]`
             : '';
-          if (activeJobKey && tickResult?.status === 'failed') {
-            try { localStorage.removeItem(activeJobKey); } catch {}
+          if (activeJobKey && (tickResult?.status === 'failed' || tickResult?.status === 'not_found')) {
+            clearStoredForgeJob(activeJobKey);
           }
           throw new Error(`${tickResult?.error || 'AI_FAILED'}${diagSuffix}`);
         }
@@ -402,16 +542,15 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       }
 
       if (generated && generated.length > 0) {
-        // Step 3: Reviewing answers (brief)
         if (!mountedRef.current || timedOut) { clearTimeout(timerId); return; }
         setActiveStep(3);
-        await new Promise(r => setTimeout(r, 400));
         clearTimeout(timerId);
-        if (!mountedRef.current || timedOut) return;
         setStage('complete');
         setActiveStep(-1);
         setFileStatuses([]);
         setExtractionDetail(null);
+        setExtractionProgress(null);
+        setGenProgress(null);
         const truncatedHint = localTruncationNote ? ` (${localTruncationNote})` : '';
         const warningHint = forgeWarnings && forgeWarnings.length > 0 ? ` · ${forgeWarnings.length} quality note(s)` : '';
         toast({ title: "Generation Complete", description: `Created ${generated.length} questions from ${files.length} document(s).${truncatedHint}${warningHint}` });
@@ -529,6 +668,8 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       setStepError(failedStep);
       setFailedStepInfo({ step: failedStep, guidance });
       setExtractionDetail(null);
+      setExtractionProgress(null);
+      setGenProgress(null);
       // Mark per-file error if extraction failed
       if (failedStep === 0) {
         setFileStatuses(prev => prev.map(s => s.status === 'reading' ? { ...s, status: 'error' as const } : s));
@@ -574,9 +715,7 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
                 size="sm"
                 variant="outline"
                 onClick={() => {
-                  if (activeJobKey) {
-                    try { localStorage.removeItem(activeJobKey); } catch {}
-                  }
+                  clearStoredForgeJob(activeJobKey);
                   setResumableJob(null);
                 }}
               >
@@ -794,7 +933,81 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
                   ))}
                 </div>
               )}
-              {extractionDetail && (() => {
+              {/* Real extraction progress bar (time-throttled page + character count) */}
+              {stage === 'reading' && extractionProgress && typeof extractionProgress.page === 'number' && typeof extractionProgress.totalPages === 'number' && extractionProgress.totalPages > 0 && (() => {
+                const percent = Math.max(0, Math.min(100, Math.round((extractionProgress.page / extractionProgress.totalPages) * 100)));
+                const chars = extractionProgress.charsExtracted ?? 0;
+                const scanned = extractionProgress.scannedPages ?? 0;
+                return (
+                  <div className="space-y-1.5" data-testid="pdf-extraction-progress">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-foreground truncate">
+                        Reading page {extractionProgress.page} of {extractionProgress.totalPages}
+                      </span>
+                      <span className="font-mono text-[11px] text-muted-foreground shrink-0">
+                        {percent}% · {formatCharCount(chars)}
+                        {scanned > 0 ? ` · ${scanned} scanned` : ''}
+                      </span>
+                    </div>
+                    <div
+                      className="h-2 w-full overflow-hidden rounded-full bg-muted"
+                      role="progressbar"
+                      aria-label="Document extraction progress"
+                      aria-valuenow={percent}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div
+                        className="h-full bg-primary transition-[width] duration-150 ease-out"
+                        style={{ width: `${percent}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
+              {/* Real generation progress bar (from server /tick responses only) */}
+              {stage === 'generating' && genProgress && genProgress.questionCount > 0 && (() => {
+                const hasCounts = genProgress.generatedCount > 0;
+                const percent = hasCounts
+                  ? Math.max(0, Math.min(100, Math.round((genProgress.generatedCount / genProgress.questionCount) * 100)))
+                  : 0;
+                return (
+                  <div className="space-y-1.5" data-testid="forge-generation-progress">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-foreground truncate">
+                        {hasCounts ? `Generated ${genProgress.generatedCount} of ${genProgress.questionCount} questions` : 'Waiting for first batch…'}
+                      </span>
+                      {hasCounts && (
+                        <span className="font-mono text-[11px] text-muted-foreground shrink-0">{percent}%</span>
+                      )}
+                    </div>
+                    {hasCounts ? (
+                      <div
+                        className="h-2 w-full overflow-hidden rounded-full bg-muted"
+                        role="progressbar"
+                        aria-label="Question generation progress"
+                        aria-valuenow={percent}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                      >
+                        <div
+                          className="h-full bg-primary transition-[width] duration-200 ease-out"
+                          style={{ width: `${percent}%` }}
+                        />
+                      </div>
+                    ) : (
+                      <div
+                        className="h-2 w-full overflow-hidden rounded-full bg-muted"
+                        role="progressbar"
+                        aria-label="Question generation in progress"
+                      >
+                        <div className="h-full w-1/3 rounded-full bg-primary/60 animate-pulse" />
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+              {extractionDetail && stage !== 'reading' && (() => {
                 const isRetrying = /retrying|reconnecting|switching/i.test(extractionDetail);
                 return (
                   <div className={cn(

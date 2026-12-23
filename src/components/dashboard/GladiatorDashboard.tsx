@@ -30,9 +30,10 @@ const STATUS_VARIANT: Record<string, 'default' | 'secondary' | 'success' | 'warn
 
 function AnimatedValue({ value, suffix = '' }: { value: string | number; suffix?: string }) {
   const [display, setDisplay] = useState(0);
+  const isNonNumeric = typeof value === 'string' && Number.isNaN(parseFloat(value));
   const num = typeof value === 'string' ? parseFloat(value) || 0 : value;
   useEffect(() => {
-    if (!num) { setDisplay(0); return; }
+    if (isNonNumeric || !num) { setDisplay(0); return; }
     const duration = Math.min(1000, Math.max(400, num * 20));
     const start = performance.now();
     let frame: number;
@@ -45,7 +46,8 @@ function AnimatedValue({ value, suffix = '' }: { value: string | number; suffix?
     };
     frame = requestAnimationFrame(animate);
     return () => cancelAnimationFrame(frame);
-  }, [num]);
+  }, [isNonNumeric, num]);
+  if (isNonNumeric) return <span>{value}</span>;
   return <span>{display}{suffix}</span>;
 }
 
@@ -55,6 +57,7 @@ interface DashboardStats {
   wins: number;
   averageScore: number;
   accuracy: number;
+  answersRecorded?: number;
 }
 
 interface RecentBattle {
@@ -242,7 +245,14 @@ export default function GladiatorDashboard({ initialRoomCode }: { initialRoomCod
             <StatCard icon={Swords} label="Battles" value={stats.totalBattles} iconClass="text-primary" iconBgClass="bg-primary/10 group-hover/card:bg-primary/15" />
             <StatCard icon={Trophy} label="Wins" value={stats.wins} iconClass="text-warning" iconBgClass="bg-warning/10 group-hover/card:bg-warning/15" />
             <StatCard icon={Star} label="Avg Score" value={stats.averageScore} iconClass="text-accent" iconBgClass="bg-accent/10 group-hover/card:bg-accent/15" />
-            <StatCard icon={Zap} label="Accuracy" value={stats.accuracy} suffix="%" iconClass="text-success" iconBgClass="bg-success/10 group-hover/card:bg-success/15" />
+            <StatCard
+              icon={Zap}
+              label="Accuracy"
+              value={stats.answersRecorded === 0 ? '—' : stats.accuracy}
+              suffix={stats.answersRecorded === 0 ? '' : '%'}
+              iconClass="text-success"
+              iconBgClass="bg-success/10 group-hover/card:bg-success/15"
+            />
           </div>
         </section>
       )}
