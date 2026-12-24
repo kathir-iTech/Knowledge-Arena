@@ -90,6 +90,10 @@ function withCspResponse(request: NextRequest): NextResponse {
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
+  if (pathname === '/api/mcp') {
+    return NextResponse.next();
+  }
+
   const isApiOrAsset =
     pathname.startsWith(API_ROUTE_PREFIX) ||
     pathname.startsWith('/_next/') ||

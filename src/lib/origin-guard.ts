@@ -86,6 +86,10 @@ function matchesBearerSecret(authHeader: string | undefined, secret: string | un
  * while permitting authenticated CRON_SECRET jobs and non-browser / same-origin calls.
  */
 export function isTrustedAppOrigin(req: NextRequest): boolean {
+  if (req.nextUrl.pathname === '/api/mcp') {
+    return true;
+  }
+
   const cronSecret = process.env.CRON_SECRET?.trim();
   const authHeader = req.headers.get('authorization')?.trim();
   if (matchesBearerSecret(authHeader, cronSecret)) {
