@@ -46,6 +46,7 @@ export type BattleLogEvent =
   | 'gladiator_ready'
   | 'gladiator_blocked'
   | 'gladiator_unblocked'
+  | 'violation_recorded'
   | 'unexpected_error';
 
 export type BattleRole = 'commander' | 'gladiator' | 'executive';
@@ -144,6 +145,64 @@ export function normalizeGovernanceConfig(raw?: DocumentData | null): Governance
     negative_marking: typeof raw.negative_marking === 'boolean' ? raw.negative_marking : false,
     anti_cheat_strictness: raw.anti_cheat_strictness === 'auto_flag' ? 'auto_flag' : 'warn_only',
   };
+}
+
+export function extractEmailDomain(email: unknown): string {
+  if (typeof email !== 'string') return '';
+  const trimmed = email.trim().toLowerCase();
+  const parts = trimmed.split('@');
+  return parts.length === 2 && parts[0].length > 0 && parts[1].length > 0 ? parts[1] : '';
+}
+
+export function canGladiatorAccessArena(
+  quizData: Record<string, unknown>,
+  uid: string,
+  userEmail: unknown,
+): { allowed: boolean; reason: string | null } {
+  const creatorId = typeof quizData.created_by === 'string' ? quizData.created_by : '';
+  if (creatorId && creatorId === uid) return { allowed: true, reason: null };
+
+  const targetUid = typeof quizData.target_uid === 'string' ? quizData.target_uid.trim() : '';
+  if (targetUid && targetUid !== uid) {
+    return { allowed: false, reason: 'This private practice arena belongs to another student.' };
+  }
+
+  const allowedDomainRaw = quizData.allowed_gladiator_domain;
+  const allowedDomain = typeof allowedDomainRaw === 'string' ? allowedDomainRaw.trim().toLowerCase() : '';
+  if (allowedDomain) {
+    const emailDomain = extractEmailDomain(userEmail);
+    if (emailDomain !== allowedDomain) {
+      return {
+        allowed: false,
+        reason: `Your domain ${emailDomain || 'unknown'} doesn't match ${allowedDomain}. This battle is only open to @${allowedDomain} students.`,
+      };
+    }
+  }
+
+  return { allowed: true, reason: null };
+}
+
+export const VIOLATION_MAX_STRIKES = 2;
+export const VIOLATION_DEBOUNCE_MS = 1500;
+
+/**
+ * Maps `governance_config.anti_cheat_strictness` to server-authoritative strike outcomes.
+ * Preserves the legacy Phase 107 enum keys used by existing Firestore `config/settings` docs:
+ * - `'warn_only'` (default / standard): strike 1 warns, strike >= maxViolations blocks.
+ * - `'auto_flag'`: strike 1 warns, strike >= maxViolations flags for Commander review (no auto-block).
+ */
+export function resolveViolationOutcome(
+  strictness: GovernanceConfig['anti_cheat_strictness'],
+  nextCount: number,
+  maxViolations: number = VIOLATION_MAX_STRIKES,
+): { action: 'warn' | 'flag' | 'block'; status: 'playing' | 'flagged' | 'blocked' } {
+  if (nextCount >= maxViolations) {
+    if (strictness === 'auto_flag') {
+      return { action: 'flag', status: 'flagged' };
+    }
+    return { action: 'block', status: 'blocked' };
+  }
+  return { action: 'warn', status: 'playing' };
 }
 
 export function governanceConfigFrom(doc: DocumentData | undefined): DocumentData | null | undefined {

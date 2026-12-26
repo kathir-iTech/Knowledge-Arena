@@ -108,6 +108,35 @@ export const battleService = {
   archiveBattle(quizId: string) {
     return post('/api/battle/archive', { quizId });
   },
+  async reportViolation(
+    quizId: string,
+    payload: {
+      kind: 'tab_switch' | 'window_blur' | 'fullscreen_exit' | 'copy_attempt' | 'context_menu' | 'focus_loss';
+      questionId?: string;
+      detail?: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    debounced?: boolean;
+    ignored?: boolean;
+    violationsCount: number;
+    maxViolations: number;
+    action: 'warn' | 'flag' | 'block';
+    status: string;
+    strictness: 'warn_only' | 'auto_flag';
+  }> {
+    const res = await post('/api/battle/anomaly', { quizId, ...payload });
+    return res as {
+      ok: boolean;
+      debounced?: boolean;
+      ignored?: boolean;
+      violationsCount: number;
+      maxViolations: number;
+      action: 'warn' | 'flag' | 'block';
+      status: string;
+      strictness: 'warn_only' | 'auto_flag';
+    };
+  },
   reportAnomalyTelemetry(quizId: string, questionId: string | undefined, vector: AnomalyVector): void {
     // Non-blocking async telemetry dispatch; errors must never block quiz progression.
     void (async () => {

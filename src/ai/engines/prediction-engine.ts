@@ -358,10 +358,13 @@ export interface QuizRecommendation {
 export async function getQuizRecommendations(uid: string): Promise<QuizRecommendation[]> {
   const db = (await import('@/lib/firebase-admin')).getAdminDb();
 
-  const [participantsSnap, quizzesSnap] = await Promise.all([
+  const { canGladiatorAccessArena } = await import('@/lib/battle-server');
+  const [participantsSnap, quizzesSnap, userSnap] = await Promise.all([
     db.collectionGroup(COLLECTIONS.PARTICIPANTS).where('user_id', '==', uid).get(),
     db.collection(COLLECTIONS.QUIZZES).where('status', 'in', [QUIZ_WAITING, QUIZ_READY]).limit(50).get(),
+    db.collection(COLLECTIONS.USERS).doc(uid).get(),
   ]);
+  const userEmail = userSnap.exists ? userSnap.data()?.email : '';
 
   const completedQuizzes = participantsSnap.docs
     .filter(d => d.data().status === 'finished')
@@ -430,6 +433,7 @@ export async function getQuizRecommendations(uid: string): Promise<QuizRecommend
   const weakestDifficulty = avgByDifficulty[0]?.difficulty || 'medium';
 
   const availableQuizzes = quizzesSnap.docs
+    .filter(d => canGladiatorAccessArena(d.data(), uid, userEmail).allowed)
     .map(d => ({
       id: d.id,
       title: String(d.data().title || ''),

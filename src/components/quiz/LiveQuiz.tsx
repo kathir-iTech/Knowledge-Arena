@@ -4,7 +4,7 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import type { ValidatedQuiz, ValidatedParticipant } from '@/lib/schemas';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Clock, Loader2, ArrowRight, ShieldAlert, User, Users, Ban, CheckCircle2, XCircle, Flag, WifiOff, Pause, Play, SkipForward, Trophy, TrendingUp, TrendingDown, Minus, Sparkles, Flame, EyeOff } from 'lucide-react';
+import { Clock, Loader2, ArrowRight, ShieldAlert, User, Users, Ban, CheckCircle2, XCircle, Flag, WifiOff, Pause, Play, SkipForward, Trophy, TrendingUp, TrendingDown, Minus, Sparkles, Flame, EyeOff, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Avatar, AvatarFallback } from '../ui/avatar';
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogAction, AlertDialogCancel } from '@/components/ui/alert-dialog';
@@ -16,7 +16,7 @@ import { questionService, submissionService } from '@/services/game.service';
 import { participantService } from '@/services/participant.service';
 import { presenceService, type PresenceMap } from '@/services/presence.service';
 import { battleService } from '@/services/battle.service';
-import { usePageFocusChange } from '@/hooks/usePageFocusChange';
+import { usePageFocusChange, type FocusLossKind } from '@/hooks/usePageFocusChange';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { useToast } from '@/hooks/use-toast';
 import { LoadingScreen } from '@/components/LoadingScreen';
@@ -38,7 +38,20 @@ interface LiveQuizQuestion {
   questionStats?: { correctOptionIndex?: number | null };
 }
 
-const REVEAL_HOLD_MS = 1500;
+type ViolationKind = FocusLossKind | 'fullscreen_exit' | 'copy_attempt' | 'context_menu';
+
+const VIOLATION_LABELS: Record<ViolationKind, string> = {
+  tab_switch: 'Tab switch detected',
+  window_blur: 'Window focus lost',
+  fullscreen_exit: 'Exited fullscreen',
+  copy_attempt: 'Copy attempt blocked',
+  context_menu: 'Context menu blocked',
+  focus_loss: 'Left active arena',
+};
+
+const ROUND_DELTA_AUTO_DISMISS_MS = 2200;
+const VIOLATION_CLIENT_DEBOUNCE_MS = 1200;
+const DEFAULT_MAX_VIOLATIONS = 2;
 
 function useCommanderPresence(quiz: ValidatedQuiz, presence: PresenceMap | null): boolean {
   // Until the first RTDB presence snapshot arrives, assume the Commander is
@@ -47,15 +60,31 @@ function useCommanderPresence(quiz: ValidatedQuiz, presence: PresenceMap | null)
   return !!(presence[quiz.created_by] && presence[quiz.created_by].online);
 }
 
-const CountdownTimer = React.memo(function CountdownTimer({ timeLeft, idle }: { timeLeft: number; idle?: boolean }) {
-  const isUrgent = timeLeft <= 5;
-  const isCritical = timeLeft <= 3;
+const CountdownTimer = React.memo(function CountdownTimer({
+  timeLeft,
+  totalTime,
+  remainingRatio,
+  idle,
+}: {
+  timeLeft: number;
+  totalTime: number;
+  remainingRatio: number;
+  idle?: boolean;
+}) {
+  const safeTotal = totalTime > 0 ? totalTime : Math.max(1, timeLeft);
+  const ratio = idle ? 0 : Math.max(0, Math.min(1, remainingRatio));
+  const elapsedPct = idle ? 0 : Math.max(0, Math.min(100, (1 - ratio) * 100));
+  const urgency: 'calm' | 'warning' | 'critical' =
+    idle ? 'calm' : (elapsedPct >= 90 || timeLeft <= 0 ? 'critical' : elapsedPct >= 65 ? 'warning' : 'calm');
+  const isCritical = urgency === 'critical';
+  const isWarning = urgency === 'warning';
 
   if (idle) {
     return (
       <div
-        className="flex items-center gap-2 mb-4 px-4 py-2.5 rounded-[12px] border border-border/50 bg-card"
+        className="flex items-center gap-2 mb-4 px-4 py-2.5 rounded-[12px] border border-border/50 bg-card w-full max-w-4xl"
         role="timer"
+        data-urgency="calm"
       >
         <Clock className="w-4 h-4 text-muted-foreground" />
         <span className="font-mono text-lg font-bold tabular-nums text-muted-foreground">--</span>
@@ -76,51 +105,67 @@ const CountdownTimer = React.memo(function CountdownTimer({ timeLeft, idle }: { 
   return (
     <div
       className={cn(
-        "flex items-center gap-2 mb-4 px-4 py-2.5 rounded-[12px] border transition-all duration-300",
-        isCritical ? "bg-destructive/10 border-destructive/20 shadow-elevation-small" :
-        isUrgent ? "bg-warning/5 border-warning/15" :
-        "bg-card border-border/50"
+        "relative overflow-hidden mb-4 px-4 pt-2.5 pb-3 rounded-[12px] border transition-colors duration-300 w-full max-w-4xl",
+        isCritical
+          ? "bg-destructive/10 border-destructive/50 shadow-elevation-small animate-timer-shake"
+          : isWarning
+            ? "bg-warning/10 border-warning/40"
+            : "bg-card border-border/50"
       )}
       role="timer"
+      data-urgency={urgency}
       aria-live="polite"
       aria-atomic="true"
       aria-label={`${timeLeft} seconds remaining`}
     >
-      <Clock
-        className={cn(
-          "w-4 h-4 shrink-0 transition-colors duration-300",
-          isCritical ? "text-destructive" :
-          isUrgent ? "text-warning" :
-          "text-muted-foreground"
-        )}
-      />
-      <span
-        className={cn(
-          "font-mono text-lg font-bold tabular-nums transition-colors duration-300",
-          isCritical ? "text-destructive" :
-          isUrgent ? "text-warning" :
-          "text-foreground"
-        )}
+      <div className="flex items-center gap-2">
+        <Clock
+          className={cn(
+            "w-4 h-4 shrink-0 transition-colors duration-300",
+            isCritical ? "text-destructive animate-pulse" :
+            isWarning ? "text-warning" :
+            "text-muted-foreground"
+          )}
+          aria-hidden="true"
+        />
+        <span
+          className={cn(
+            "font-mono text-lg font-bold tabular-nums transition-colors duration-300",
+            isCritical ? "text-destructive" :
+            isWarning ? "text-warning" :
+            "text-foreground"
+          )}
+        >
+          {timeLeft}
+        </span>
+        <span className="text-sm text-muted-foreground">
+          seconds remaining
+        </span>
+        <span
+          className={cn(
+            "ml-auto text-[11px] font-mono tabular-nums font-medium",
+            isCritical ? "text-destructive" : isWarning ? "text-warning" : "text-muted-foreground"
+          )}
+        >
+          {safeTotal}s limit
+        </span>
+      </div>
+      <div
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={safeTotal}
+        aria-valuenow={Math.max(0, Math.min(safeTotal, timeLeft))}
+        aria-label="Time remaining progress"
+        className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-muted/70"
       >
-        {timeLeft}
-      </span>
-      <span className="text-sm text-muted-foreground">seconds remaining</span>
-      {isUrgent && (
-        <div className="flex gap-0.5 ml-auto" aria-hidden="true">
-          {Array.from({ length: Math.min(timeLeft, 5) }).map((_, i) => (
-            <div
-              key={i}
-              className={cn(
-                "w-1.5 h-4 rounded-full transition-all duration-300",
-                isCritical ? "bg-destructive" : "bg-warning"
-              )}
-              style={{
-                animation: timeLeft > 0 ? `pulse 0.5s ease-in-out ${i * 0.15}s infinite` : 'none',
-              }}
-            />
-          ))}
-        </div>
-      )}
+        <div
+          className={cn(
+            "h-full w-full origin-left rounded-full transition-transform duration-200 ease-linear",
+            isCritical ? "bg-destructive" : isWarning ? "bg-warning" : "bg-primary"
+          )}
+          style={{ transform: `scaleX(${ratio})` }}
+        />
+      </div>
     </div>
   );
 });
@@ -358,90 +403,105 @@ const ParticipantStats = ({ participants, teacherId, submittedCount, finishedCou
   );
 };
 
-function BattleInterstitial({
+function RoundDeltaBanner({
   rank,
   total,
   delta,
   rankChange,
+  streak,
+  verdict,
   onDismiss,
 }: {
   rank: number | null;
   total: number;
   delta: number;
   rankChange: number | null;
+  streak: number;
+  verdict?: 'correct' | 'incorrect' | 'missed' | null;
   onDismiss: () => void;
 }) {
   const isUp = rankChange !== null && rankChange > 0;
   const isDown = rankChange !== null && rankChange < 0;
-  const isSame = rankChange === 0 || rankChange === null;
-  // Phase 6 (additive): focus trap + Esc dismiss for the round-complete card.
-  // Visual behavior unchanged — auto-dismiss timer still owns the lifecycle.
-  const cardRef = useRef<HTMLDivElement>(null);
-  const continueRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    continueRef.current?.focus();
-  }, []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onDismiss();
-        return;
-      }
-      if (e.key !== 'Tab') return;
-      const card = cardRef.current;
-      if (!card) return;
-      const focusables = card.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
-      );
-      if (focusables.length === 0) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
+      if (e.key === 'Escape') onDismiss();
     };
-    document.addEventListener('keydown', onKey, true);
-    return () => document.removeEventListener('keydown', onKey, true);
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
   }, [onDismiss]);
+
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center p-4 pointer-events-none" role="dialog" aria-modal="true" aria-label="Round complete">
-      {/* backdrop */}
-      <div className="absolute inset-0 bg-background/60 backdrop-blur-sm pointer-events-none" />
-      <div ref={cardRef} role="status" aria-live="polite" aria-atomic="true" className="relative pointer-events-auto w-full max-w-sm bg-card border border-border/40 rounded-[20px] shadow-elevation-large p-6 text-center animate-in space-y-4">
-        <div className="flex items-center justify-center w-10 h-10 rounded-[12px] bg-primary/10 mx-auto">
-          <Sparkles className="w-5 h-5 text-primary" />
-        </div>
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">Round Complete</p>
-          {rank !== null ? (
-            <p className="mt-1 font-headline text-2xl font-bold tracking-tight">
-              #{rank} <span className="text-sm font-normal text-muted-foreground">of {total}</span>
-            </p>
-          ) : (
-            <p className="mt-1 font-headline text-lg font-semibold">Scores Updated</p>
+    <div
+      className="fixed top-3 left-1/2 -translate-x-1/2 z-30 w-auto max-w-[calc(100vw-1.5rem)] pointer-events-none"
+      data-testid="round-delta-banner"
+    >
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        className="animate-round-pill pointer-events-auto flex flex-wrap items-center justify-center gap-2 rounded-full border border-border/60 bg-card/95 px-3.5 py-2 shadow-elevation-medium text-xs"
+      >
+        {verdict === 'correct' && (
+          <span className="inline-flex items-center gap-1 font-semibold text-success">
+            <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+            Correct
+          </span>
+        )}
+        {verdict === 'incorrect' && (
+          <span className="inline-flex items-center gap-1 font-semibold text-destructive">
+            <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
+            Missed
+          </span>
+        )}
+        {verdict === 'missed' && (
+          <span className="inline-flex items-center gap-1 font-semibold text-warning">
+            <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+            Time&apos;s up
+          </span>
+        )}
+        <span
+          className={cn(
+            'inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono font-bold tabular-nums',
+            delta > 0
+              ? 'bg-success/10 text-success'
+              : delta < 0
+                ? 'bg-destructive/10 text-destructive'
+                : 'bg-muted text-muted-foreground'
           )}
-        </div>
-        <div className="flex items-center justify-center gap-2">
-          <span className={cn('inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm font-mono font-bold', delta > 0 ? 'bg-success/10 text-success ring-1 ring-success/20' : delta < 0 ? 'bg-destructive/10 text-destructive ring-1 ring-destructive/20' : 'bg-muted text-muted-foreground ring-1 ring-border/20')}>
-            {delta > 0 ? '+' : ''}{delta} <span className="text-xs font-sans font-normal">this round</span>
+        >
+          {delta > 0 ? `+${delta}` : delta} pts
+        </span>
+        {rank !== null && (
+          <span className="inline-flex items-center gap-1 font-mono font-semibold text-foreground tabular-nums">
+            #{rank}
+            <span className="text-muted-foreground font-normal">/{total}</span>
           </span>
-          <span className={cn('inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium ring-1', isUp ? 'bg-success/10 text-success ring-success/20' : isDown ? 'bg-destructive/10 text-destructive ring-destructive/20' : 'bg-muted text-muted-foreground ring-border/20')}>
-            {isUp && <TrendingUp className="w-3.5 h-3.5" />}
-            {isDown && <TrendingDown className="w-3.5 h-3.5" />}
-            {isSame && <Minus className="w-3.5 h-3.5" />}
-            {isUp ? 'Up' : isDown ? 'Down' : 'Steady'}
-            {rankChange !== null && rankChange !== 0 ? ` ${Math.abs(rankChange)}` : ''}
+        )}
+        <span
+          className={cn(
+            'inline-flex items-center gap-0.5 font-medium tabular-nums',
+            isUp ? 'text-success' : isDown ? 'text-destructive' : 'text-muted-foreground'
+          )}
+        >
+          {isUp && <TrendingUp className="w-3.5 h-3.5" aria-hidden="true" />}
+          {isDown && <TrendingDown className="w-3.5 h-3.5" aria-hidden="true" />}
+          {!isUp && !isDown && <Minus className="w-3.5 h-3.5" aria-hidden="true" />}
+          {isUp ? `+${rankChange}` : isDown ? `${rankChange}` : 'Steady'}
+        </span>
+        {streak >= 2 && (
+          <span className="inline-flex items-center gap-1 rounded-full bg-warning/15 px-2 py-0.5 font-semibold text-warning tabular-nums">
+            <Flame className="w-3 h-3" aria-hidden="true" />
+            {streak}× streak
           </span>
-        </div>
-        <Button ref={continueRef} variant="ghost" size="sm" onClick={onDismiss} className="w-full h-9 text-xs">
-          Continue
-        </Button>
-        <p className="text-[10px] text-muted-foreground">Auto-continues in 2.5s — Commander can advance early · Press Esc to dismiss</p>
+        )}
+        <button
+          type="button"
+          onClick={onDismiss}
+          aria-label="Dismiss round summary"
+          className="ml-0.5 inline-flex h-5 w-5 items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <X className="w-3 h-3" aria-hidden="true" />
+        </button>
       </div>
     </div>
   );
@@ -469,10 +529,19 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
   const [selectedAnswer, setSelectedAnswer] = useState<number | null>(null);
   const [hasAnswered, setHasAnswered] = useState(false);
   const [answerSynced, setAnswerSynced] = useState(false);
-  const [showViolationWarning, setShowViolationWarning] = useState(false);
+  const [violationAlert, setViolationAlert] = useState<{
+    kind: ViolationKind;
+    count: number;
+    max: number;
+    action: 'warn' | 'flag' | 'block';
+    strictness: 'warn_only' | 'auto_flag';
+  } | null>(null);
+  const [liveStrikeCount, setLiveStrikeCount] = useState<number>(participant?.violations_count ?? 0);
+  const [maxStrikes, setMaxStrikes] = useState<number>(DEFAULT_MAX_VIOLATIONS);
   const [isAdvancing, setIsAdvancing] = useState(false);
   const [advanceStage, setAdvanceStage] = useState<'idle' | 'evaluating' | 'advancing'>('idle');
   const [timeLeft, setTimeLeft] = useState(0);
+  const [remainingRatio, setRemainingRatio] = useState(1);
   const [submittedCount, setSubmittedCount] = useState(0);
   const [showEndConfirm, setShowEndConfirm] = useState(false);
   const [showSkipConfirm, setShowSkipConfirm] = useState(false);
@@ -500,23 +569,35 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
   const offsetRef = useRef(0);
   const [unblockingId, setUnblockingId] = useState<string | null>(null);
   const [isTransitioning, setIsTransitioning] = useState(false);
-  const [interstitial, setInterstitial] = useState<null | { rank: number | null; total: number; delta: number; rankChange: number | null }>(null);
-  const interstitialTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [roundDelta, setRoundDelta] = useState<null | {
+    rank: number | null;
+    total: number;
+    delta: number;
+    rankChange: number | null;
+    streak: number;
+    verdict?: 'correct' | 'incorrect' | 'missed' | null;
+  }>(null);
+  const roundDeltaTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const streakRef = useRef(0);
   const prevScoresRef = useRef<Record<string, number>>({});
   const prevRanksRef = useRef<Record<string, number>>({});
-  const [hold, setHold] = useState<null | {
-    question: LiveQuizQuestion;
-    options: string[];
-    selected: number | null;
-    answered: boolean;
-    correctIndex: number;
-    userIndex: number;
-  }>(null);
-  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const revealSnapshotRef = useRef<null | { qid: string; selected: number | null; answered: boolean; userIndex: number }>(null);
-  const prevQuestionIdRef = useRef<string | null>(null);
+  const lastVerdictRef = useRef<'correct' | 'incorrect' | 'missed' | null>(null);
   const prevQuizIndexRef = useRef<number>(quiz.current_question_index ?? -1);
   const { firestore } = useFirebase();
+
+  const dismissRoundDelta = useCallback(() => {
+    setRoundDelta(null);
+    if (roundDeltaTimerRef.current) {
+      clearTimeout(roundDeltaTimerRef.current);
+      roundDeltaTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof participant?.violations_count === 'number') {
+      setLiveStrikeCount(participant.violations_count);
+    }
+  }, [participant?.violations_count]);
 
   // Phase 107: governance config from quizzes/{quizId}/config/settings (defaults preserve current behavior)
   const [governance, setGovernance] = useState<{
@@ -604,21 +685,6 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
       toast({ title: 'Flagged for Review', description: 'Your session has been flagged for Commander review due to repeated focus loss.', variant: 'destructive' });
     }
   }, [isTeacher, participant?.status, toast]);
-
-  useEffect(() => {
-    if (participant?.status === 'blocked') return;
-    const preventDefaults = (e: Event) => { e.preventDefault(); };
-    document.addEventListener('contextmenu', preventDefaults);
-    document.addEventListener('copy', preventDefaults);
-    document.addEventListener('cut', preventDefaults);
-    document.addEventListener('paste', preventDefaults);
-    return () => {
-      document.removeEventListener('contextmenu', preventDefaults);
-      document.removeEventListener('copy', preventDefaults);
-      document.removeEventListener('cut', preventDefaults);
-      document.removeEventListener('paste', preventDefaults);
-    };
-  }, [participant?.status]);
 
   useEffect(() => {
     let mounted = true;
@@ -727,25 +793,16 @@ const tryAutoAdvance = useCallback(() => {
     return currentQuestion.options;
   }, [currentQuestion, independent, participant?.option_shuffle]);
 
-  // Post-scoring reveal: once the server has evaluated the current question,
-  // `questionStats.correctOptionIndex` appears on the question doc. For a
-  // gladiator this unlocks the correct/incorrect flash — the emotional payoff
-  // of the battle. The question is sealed by then (timer expired or answered),
-  // so no answer can leak forward.
-  const displayQuestion = hold ? hold.question : currentQuestion;
+  const displayQuestion = currentQuestion;
   const displayKey = displayQuestion?.id ?? null;
-  const shownUserIndex = hold ? hold.userIndex : myIndex;
-  const displayOptions = hold ? hold.options : displayedOptions;
-  const displaySelected = hold ? hold.selected : selectedAnswer;
-  const displayAnswered = hold ? hold.answered : hasAnswered;
+  const shownUserIndex = myIndex;
+  const displayOptions = displayedOptions;
+  const displaySelected = selectedAnswer;
+  const displayAnswered = hasAnswered;
 
   // Phase 107 governance: reveal_timing governs when a gladiator may see
   // correct/incorrect. 'after_timer' (default) hides the signal until the
-  // question timer expires (or the REVEAL_HOLD after advance). 'never_during_battle'
-  // hides it entirely during live/paused — only the podium shows at the end.
-  // Security finding: answer_key data lives in questionStats.correctOptionIndex
-  // (written only after server evaluation). The visual "selected" style (primary
-  // ring) is distinct from the "correct" reveal style (success/destructive).
+  // question timer expires. 'never_during_battle' hides it until podium.
   const shouldRevealByGovernance = useMemo(() => {
     if (governance.revealTiming === 'never_during_battle') return false;
     if (governance.revealTiming === 'after_timer' && timeLeft > 0) return false;
@@ -753,7 +810,7 @@ const tryAutoAdvance = useCallback(() => {
   }, [governance.revealTiming, timeLeft]);
 
   const liveReveal = useMemo(() => {
-    if (isTeacher || hold || !currentQuestion) return null;
+    if (isTeacher || !currentQuestion) return null;
     if (!shouldRevealByGovernance) return null;
     const ci = currentQuestion.questionStats?.correctOptionIndex;
     if (typeof ci !== 'number') return null;
@@ -763,49 +820,18 @@ const tryAutoAdvance = useCallback(() => {
       selected: selectedAnswer,
       answered: hasAnswered,
     };
-  }, [isTeacher, hold, currentQuestion, hasAnswered, selectedAnswer, timeLeft, shouldRevealByGovernance, canonicalToDisplayOption]);
+  }, [isTeacher, currentQuestion, hasAnswered, selectedAnswer, timeLeft, shouldRevealByGovernance, canonicalToDisplayOption]);
 
-  // Arm the reveal snapshot while the evaluated question is still on screen,
-  // so an incoming question switch can freeze it for a satisfying flash.
+  // Capture last question's evaluated verdict so the non-blocking round-delta
+  // pill can display it immediately on Q2 without freezing Q1 over Q2.
   useEffect(() => {
-    if (isTeacher || hold || !currentQuestion) { revealSnapshotRef.current = null; return; }
-    if (!shouldRevealByGovernance) { revealSnapshotRef.current = null; return; }
-    const ci = currentQuestion.questionStats?.correctOptionIndex;
-    if (typeof ci !== 'number') return;
-    if (!hasAnswered && timeLeft > 0) return;
-    revealSnapshotRef.current = { qid: currentQuestion.id, selected: selectedAnswer, answered: hasAnswered, userIndex: myIndex };
-  }, [currentQuestion, hasAnswered, selectedAnswer, timeLeft, myIndex, isTeacher, hold, shouldRevealByGovernance]);
-
-  // When the question advances with a reveal armed, freeze the old question on
-  // screen (with options as the gladiator saw them) so the verdict lands.
-  useEffect(() => {
-    const nextId = currentQuestion?.id ?? null;
-    if (nextId === prevQuestionIdRef.current) return;
-    const prevId = prevQuestionIdRef.current;
-    prevQuestionIdRef.current = nextId;
-    if (isTeacher || hold) return;
-    const snap = revealSnapshotRef.current;
-    if (!snap || snap.qid !== prevId) return;
-    const oldQ = questions.find(q => q.id === snap.qid);
-    const ci = oldQ?.questionStats?.correctOptionIndex;
-    if (!oldQ || typeof ci !== 'number') return;
-    const opts = participant?.option_shuffle?.[oldQ.id]
-      ? applyOptionShuffle(oldQ.options, participant.option_shuffle[oldQ.id])
-      : oldQ.options;
-    setHold({
-      question: oldQ,
-      options: opts,
-      selected: snap.selected,
-      answered: snap.answered,
-      correctIndex: canonicalToDisplayOption(oldQ.id, ci),
-      userIndex: snap.userIndex,
-    });
-    revealSnapshotRef.current = null;
-    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-    holdTimerRef.current = setTimeout(() => {
-      setHold(null);
-    }, REVEAL_HOLD_MS);
-  }, [currentQuestion, questions, isTeacher, hold, participant?.option_shuffle, canonicalToDisplayOption]);
+    if (!liveReveal) return;
+    lastVerdictRef.current = liveReveal.answered && liveReveal.selected === liveReveal.correctIndex
+      ? 'correct'
+      : liveReveal.answered
+        ? 'incorrect'
+        : 'missed';
+  }, [liveReveal]);
 
   // Interstitial: track previous scores/ranks for delta display
   useEffect(() => {
@@ -825,7 +851,7 @@ const tryAutoAdvance = useCallback(() => {
     }
   }, [participants, quiz.created_by]);
 
-  // Show interstitial between questions (synchronized, gladiator only) — non-blocking; Commander can advance early.
+  // Show compact, non-blocking round-delta pill on question advance (never blurs or steals Q2 time).
   useEffect(() => {
     if (independent || isTeacher || !participant) return;
     const prevIdx = prevQuizIndexRef.current;
@@ -835,16 +861,18 @@ const tryAutoAdvance = useCallback(() => {
     if (shouldShow) {
       const prevScore = prevScoresRef.current[participant.user_id] ?? participant.score;
       const delta = participant.score - prevScore;
+      streakRef.current = delta > 0 ? streakRef.current + 1 : 0;
       const sorted = [...participants].filter(p => p.user_id !== quiz.created_by).sort((a, b) => b.score - a.score);
       const currRank = sorted.findIndex(p => p.user_id === participant.user_id) + 1 || null;
       const prevRank = prevRanksRef.current[participant.user_id] ?? currRank;
       const rankChange = currRank !== null && prevRank !== null ? prevRank - currRank : null;
       const total = sorted.length;
-      if (interstitialTimerRef.current) clearTimeout(interstitialTimerRef.current);
-      setInterstitial({ rank: currRank, total, delta, rankChange });
-      interstitialTimerRef.current = setTimeout(() => setInterstitial(null), 2500);
+      const verdict = governance.revealTiming === 'never_during_battle' ? null : lastVerdictRef.current;
+      lastVerdictRef.current = null;
+      if (roundDeltaTimerRef.current) clearTimeout(roundDeltaTimerRef.current);
+      setRoundDelta({ rank: currRank, total, delta, rankChange, streak: streakRef.current, verdict });
+      roundDeltaTimerRef.current = setTimeout(() => setRoundDelta(null), ROUND_DELTA_AUTO_DISMISS_MS);
     }
-    // refresh trackers for next round
     const newScores: Record<string, number> = {};
     for (const p of participants) newScores[p.user_id] = p.score;
     prevScoresRef.current = newScores;
@@ -853,35 +881,13 @@ const tryAutoAdvance = useCallback(() => {
     s2.forEach((p, idx) => { newRanks[p.user_id] = idx + 1; });
     prevRanksRef.current = newRanks;
     prevQuizIndexRef.current = currIdx;
-    return () => {
-      // do not clear timer here; let it run its course unless component unmounts
-    };
-  }, [quiz.current_question_index, quiz.question_count, quiz.created_by, independent, isTeacher, participants, participant]);
+  }, [quiz.current_question_index, quiz.question_count, quiz.created_by, independent, isTeacher, participants, participant, governance.revealTiming]);
 
   useEffect(() => {
     return () => {
-      if (interstitialTimerRef.current) clearTimeout(interstitialTimerRef.current);
-      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+      if (roundDeltaTimerRef.current) clearTimeout(roundDeltaTimerRef.current);
     };
   }, []);
-
-  // Phase 6 (additive): hold accessibility — Esc dismisses the frozen reveal
-  // early so keyboard/screen-reader users are never trapped on a stale
-  // question. The REVEAL_HOLD_MS timer still owns the default lifecycle.
-  useEffect(() => {
-    if (!hold) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (holdTimerRef.current) {
-          clearTimeout(holdTimerRef.current);
-          holdTimerRef.current = null;
-        }
-        setHold(null);
-      }
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [hold]);
 
   const answerStartAt = useMemo(() => {
     if (independent) {
@@ -895,18 +901,24 @@ const tryAutoAdvance = useCallback(() => {
   useEffect(() => {
     if (!isQuestionTimerActive || !currentQuestion) return;
     if (!isTeacher && independent && participant?.status !== 'playing') return;
-    const durationMs = currentQuestion.timer * 1000;
+    const durationMs = Math.max(1000, currentQuestion.timer * 1000);
     const totalSec = currentQuestion.timer;
     const deadline = answerStartAt + durationMs;
 
-    const interval = setInterval(() => {
-      // deadline is on the server's clock (question_start_at is server-written);
-      // correct this browser's now with the sampled offset first.
+    const tick = () => {
       const now = Date.now() + offsetRef.current;
-      const remaining = Math.max(0, Math.ceil((deadline - now) / 1000));
+      const remainingMs = Math.max(0, deadline - now);
+      const remaining = Math.max(0, Math.ceil(remainingMs / 1000));
       const clamped = Math.min(remaining, totalSec);
+      const ratio = Math.max(0, Math.min(1, remainingMs / durationMs));
       setTimeLeft(clamped);
-      if (clamped <= 0) clearInterval(interval);
+      setRemainingRatio(ratio);
+      return clamped;
+    };
+
+    tick();
+    const interval = setInterval(() => {
+      if (tick() <= 0) clearInterval(interval);
     }, 200);
     return () => clearInterval(interval);
     // `currentQuestion` itself intentionally excluded: only its stable id and
@@ -921,9 +933,8 @@ const tryAutoAdvance = useCallback(() => {
     setSelectedAnswer(null);
     setHasAnswered(false);
     setAnswerSynced(false);
-    setShowViolationWarning(false);
     setAdvanceStage('idle');
-    const timer = setTimeout(() => setIsTransitioning(false), 300);
+    const timer = setTimeout(() => setIsTransitioning(false), 240);
     return () => clearTimeout(timer);
   }, [displayKey]);
 
@@ -958,40 +969,93 @@ const tryAutoAdvance = useCallback(() => {
     return () => { unsub(); };
   }, [isTeacher, currentQuestion?.id, quiz.id, firestore, independent]);
 
-  // Phase 107: anti_cheat_strictness governance. 'warn_only' (default) warns
-  // on first violation and blocks at 2 (original Phase 90 M3 behavior).
-  // 'auto_flag' marks the participant as 'flagged' at 2 for Commander review
-  // instead of hard-blocking, so the Commander sees it in the blocked list.
-  const onMalpractice = useCallback(async () => {
+  // Server-authoritative anti-cheat violation enforcement via POST /api/battle/anomaly.
+  // Never trusts client-supplied counts or statuses; updates UI strictly from server response.
+  const onMalpractice = useCallback(async (kind: ViolationKind = 'focus_loss') => {
     if (isTeacher || !user || !participant || participant.status === 'blocked' || participant.status === 'flagged' || quiz.status !== 'live') return;
     questionFocusLossRef.current += 1;
     const now = Date.now();
-    if (now - lastViolationRef.current < 2000) return;
+    if (now - lastViolationRef.current < VIOLATION_CLIENT_DEBOUNCE_MS) return;
     lastViolationRef.current = now;
-    const newCount = (participant.violations_count || 0) + 1;
     try {
-      let newStatus: 'playing' | 'blocked' | 'flagged' = 'playing';
-      if (newCount >= 2) {
-        newStatus = governance.antiCheatStrictness === 'auto_flag' ? 'flagged' : 'blocked';
-      }
-      await participantService.updateParticipant(quiz.id, user.id, {
-        violations_count: newCount,
-        status: newStatus,
+      const res = await battleService.reportViolation(quiz.id, {
+        kind,
+        questionId: currentQuestion?.id,
       });
-      if (newStatus === 'blocked') {
-        try { sessionStorage.setItem('blocked_at', Date.now().toString()); sessionStorage.setItem('blocked_violations', String(newCount)); } catch {}
+      if (res.ignored) return;
+      if (typeof res.maxViolations === 'number' && res.maxViolations > 0) {
+        setMaxStrikes(res.maxViolations);
       }
-      if (newStatus === 'flagged') {
-        toast({ title: 'Flagged for Review', description: 'Repeated focus loss — a Commander has been notified to review your session.' });
-      } else if (newCount < 2) {
-        setShowViolationWarning(true);
+      if (typeof res.violationsCount === 'number') {
+        setLiveStrikeCount(res.violationsCount);
+      }
+      if (res.debounced) return;
+
+      setViolationAlert({
+        kind,
+        count: res.violationsCount,
+        max: res.maxViolations || DEFAULT_MAX_VIOLATIONS,
+        action: res.action,
+        strictness: res.strictness,
+      });
+
+      if (res.status === 'blocked' || res.action === 'block') {
+        try {
+          sessionStorage.setItem('blocked_at', Date.now().toString());
+          sessionStorage.setItem('blocked_violations', String(res.violationsCount));
+        } catch {}
+        router.push('/kicked');
+        return;
+      }
+
+      if (res.status === 'flagged' || res.action === 'flag') {
+        toast({
+          title: 'Flagged for Review',
+          description: `${VIOLATION_LABELS[kind]} (${res.violationsCount}/${res.maxViolations}) — Commander notified.`,
+          variant: 'destructive',
+        });
+      } else {
+        const consequence =
+          res.strictness === 'auto_flag'
+            ? 'Next violation flags your session for review.'
+            : 'Next violation disqualifies you.';
+        toast({
+          title: `Violation ${res.violationsCount}/${res.maxViolations}`,
+          description: `${VIOLATION_LABELS[kind]}. ${consequence}`,
+          variant: 'destructive',
+        });
       }
     } catch {
-      toast({ variant: 'destructive', title: 'Error', description: 'Failed to record violation.' });
+      toast({ variant: 'destructive', title: 'Integrity Check Error', description: 'Failed to record violation event.' });
     }
-  }, [isTeacher, user, quiz.id, quiz.status, participant, toast, governance.antiCheatStrictness]);
+  }, [isTeacher, user, quiz.id, quiz.status, participant, currentQuestion?.id, router, toast]);
 
   usePageFocusChange(onMalpractice, quiz.status === 'live' && !isTeacher);
+
+  useEffect(() => {
+    if (isTeacher || participant?.status === 'blocked') return;
+    const handleContextMenu = (e: Event) => {
+      e.preventDefault();
+      if (quiz.status === 'live') void onMalpractice('context_menu');
+    };
+    const handleCopyOrCut = (e: Event) => {
+      e.preventDefault();
+      if (quiz.status === 'live') void onMalpractice('copy_attempt');
+    };
+    const handlePaste = (e: Event) => {
+      e.preventDefault();
+    };
+    document.addEventListener('contextmenu', handleContextMenu);
+    document.addEventListener('copy', handleCopyOrCut);
+    document.addEventListener('cut', handleCopyOrCut);
+    document.addEventListener('paste', handlePaste);
+    return () => {
+      document.removeEventListener('contextmenu', handleContextMenu);
+      document.removeEventListener('copy', handleCopyOrCut);
+      document.removeEventListener('cut', handleCopyOrCut);
+      document.removeEventListener('paste', handlePaste);
+    };
+  }, [isTeacher, participant?.status, quiz.status, onMalpractice]);
 
   // Reset per-question behavioral telemetry counters whenever the active question changes.
   useEffect(() => {
@@ -1026,7 +1090,7 @@ const tryAutoAdvance = useCallback(() => {
   useEffect(() => {
     if (quiz.status !== 'live' || isTeacher) return;
     const onFullscreen = () => {
-      if (!document.fullscreenElement) onMalpractice();
+      if (!document.fullscreenElement) void onMalpractice('fullscreen_exit');
     };
     document.addEventListener('fullscreenchange', onFullscreen);
     return () => document.removeEventListener('fullscreenchange', onFullscreen);
@@ -1060,6 +1124,7 @@ const tryAutoAdvance = useCallback(() => {
     if (scoreAnomaly(telemetryVector) >= 0.4) {
       battleService.reportAnomalyTelemetry(quiz.id, qId, telemetryVector);
     }
+    if (roundDelta) dismissRoundDelta();
     setHasAnswered(true);
     setSelectedAnswer(idx);
     setAnswerSynced(false);
@@ -1195,11 +1260,38 @@ const tryAutoAdvance = useCallback(() => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [independent, quiz.status, timeLeft, currentQuestion?.id, quiz.current_question_index, quiz.question_count, isTeacher, quiz.id, toast]);
 
+  // Keyboard shortcuts (1-4 / A-D) for fast, tactile gladiator answer selection.
+  const handleAnswerSubmitRef = useRef(handleAnswerSubmit);
+  useEffect(() => {
+    handleAnswerSubmitRef.current = handleAnswerSubmit;
+  });
+
+  useEffect(() => {
+    if (isTeacher || quiz.status !== 'live' || !displayQuestion || displayAnswered) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      let idx = -1;
+      if (key === '1' || key === 'a') idx = 0;
+      else if (key === '2' || key === 'b') idx = 1;
+      else if (key === '3' || key === 'c') idx = 2;
+      else if (key === '4' || key === 'd') idx = 3;
+      if (idx >= 0 && idx < displayOptions.length) {
+        e.preventDefault();
+        void handleAnswerSubmitRef.current(idx);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isTeacher, quiz.status, displayQuestion, displayAnswered, displayOptions.length]);
+
   const handleNext = async () => {
     if (!isTeacher || independent || advancingRef.current || operationLock.current) return;
-    // Interstitial is purely visual — never block advancing; dismiss immediately.
-    if (interstitial) setInterstitial(null);
-    if (interstitialTimerRef.current) { clearTimeout(interstitialTimerRef.current); interstitialTimerRef.current = null; }
+    dismissRoundDelta();
     advancingRef.current = true;
     operationLock.current = true;
     setIsAdvancing(true);
@@ -1349,32 +1441,40 @@ const tryAutoAdvance = useCallback(() => {
         </DialogPrimitive.Portal>
       </DialogPrimitive.Root>
 
-      <DialogPrimitive.Root open={showViolationWarning} onOpenChange={(open) => { if (!open) setShowViolationWarning(false); }}>
-        <DialogPrimitive.Portal>
-          <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-background/60 backdrop-blur-sm" />
-          <DialogPrimitive.Content aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 focus:outline-none">
-            <div className="bg-card border border-destructive/20 rounded-[18px] shadow-elevation-medium p-6 max-w-sm w-full space-y-4 animate-in">
-              <div className="flex items-center gap-3">
-                <div className="flex items-center justify-center w-10 h-10 rounded-[12px] bg-destructive/10 shrink-0">
-                  <ShieldAlert className="w-5 h-5 text-destructive" />
-                </div>
-                <div>
-                  <DialogPrimitive.Title className="font-semibold text-base">Focus Lost</DialogPrimitive.Title>
-                  <DialogPrimitive.Description className="text-sm text-muted-foreground">You looked away from the battle. One more violation will disqualify you.</DialogPrimitive.Description>
-                </div>
-              </div>
-              <DialogPrimitive.Close asChild>
-                <button
-                  onClick={() => setShowViolationWarning(false)}
-                  className="w-full h-11 rounded-[12px] bg-destructive text-destructive-foreground font-medium text-sm hover:bg-destructive/90 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card"
-                >
-                  Continue Battle
-                </button>
-              </DialogPrimitive.Close>
-            </div>
-          </DialogPrimitive.Content>
-        </DialogPrimitive.Portal>
-      </DialogPrimitive.Root>
+      {violationAlert && !isTeacher && participant?.status !== 'blocked' && (
+        <div
+          className="mb-4 flex items-center gap-3 w-full max-w-4xl rounded-[12px] border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-sm shadow-elevation-small animate-round-pill"
+          role="alert"
+          aria-live="assertive"
+          data-testid="violation-alert"
+        >
+          <ShieldAlert className="w-4 h-4 text-destructive shrink-0" aria-hidden="true" />
+          <div className="min-w-0 flex-1">
+            <span className="font-semibold text-destructive">
+              {violationAlert.action === 'flag'
+                ? `Flagged (${violationAlert.count}/${violationAlert.max})`
+                : `Violation ${violationAlert.count}/${violationAlert.max}`}
+            </span>
+            <span className="mx-1.5 text-muted-foreground">·</span>
+            <span className="text-foreground font-medium">{VIOLATION_LABELS[violationAlert.kind]}</span>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              {violationAlert.action === 'flag'
+                ? 'Repeated integrity violations detected. A Commander has been notified to review your session.'
+                : violationAlert.strictness === 'auto_flag'
+                  ? 'Stay in the arena — the next violation flags your session for Commander review.'
+                  : 'Stay in the arena — the next violation disqualifies you.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setViolationAlert(null)}
+            aria-label="Dismiss violation notice"
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       {participant?.status === 'blocked' && !isTeacher && (
         <DialogPrimitive.Root open>
@@ -1431,14 +1531,16 @@ const tryAutoAdvance = useCallback(() => {
         </div>
       )}
 
-      {hold && (
-        <p className="sr-only" role="status" aria-live="polite">
-          Answer revealed. Press Escape to continue to the next question.
-        </p>
-      )}
-
-      {interstitial && !isTeacher && !independent && (
-        <BattleInterstitial rank={interstitial.rank} total={interstitial.total} delta={interstitial.delta} rankChange={interstitial.rankChange} onDismiss={() => { setInterstitial(null); if (interstitialTimerRef.current) { clearTimeout(interstitialTimerRef.current); interstitialTimerRef.current = null; } }} />
+      {roundDelta && !isTeacher && !independent && (
+        <RoundDeltaBanner
+          rank={roundDelta.rank}
+          total={roundDelta.total}
+          delta={roundDelta.delta}
+          rankChange={roundDelta.rankChange}
+          streak={roundDelta.streak}
+          verdict={roundDelta.verdict}
+          onDismiss={dismissRoundDelta}
+        />
       )}
 
       {isTeacher && (
@@ -1463,8 +1565,13 @@ const tryAutoAdvance = useCallback(() => {
         </div>
       )}
 
-      {!isTeacher && !isGladiatorFinished && participant?.status !== 'blocked' && !hold && (
-        <CountdownTimer idle={!currentQuestion} timeLeft={timeLeft} />
+      {!isTeacher && !isGladiatorFinished && participant?.status !== 'blocked' && (
+        <CountdownTimer
+          idle={!currentQuestion}
+          timeLeft={timeLeft}
+          totalTime={currentQuestion?.timer ?? 0}
+          remainingRatio={remainingRatio}
+        />
       )}
 
       {!isGladiatorFinished && participant?.status !== 'blocked' && (
@@ -1503,6 +1610,15 @@ const tryAutoAdvance = useCallback(() => {
                     Adaptive CAT{typeof participant?.cat_theta === 'number' ? ` · θ ${participant.cat_theta >= 0 ? '+' : ''}${participant.cat_theta.toFixed(2)}` : ''}
                   </span>
                 )}
+                {!isTeacher && liveStrikeCount > 0 && (
+                  <span
+                    className="inline-flex items-center gap-1 rounded-full bg-destructive/15 border border-destructive/30 px-2.5 py-0.5 text-[10px] font-semibold text-destructive tabular-nums"
+                    data-testid="strike-badge"
+                  >
+                    <ShieldAlert className="w-3 h-3" aria-hidden="true" />
+                    Strikes {liveStrikeCount}/{maxStrikes}
+                  </span>
+                )}
                 <div className="flex gap-1" aria-hidden="true">
                   {Array.from({ length: quiz.question_count ?? 0 }).map((_, i) => (
                     <div
@@ -1534,8 +1650,8 @@ const tryAutoAdvance = useCallback(() => {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 md:gap-4">
             {displayOptions.map((opt: string, i: number) => {
               const isSelected = displaySelected === i;
-              const revealed = hold !== null || liveReveal !== null;
-              const correctIndex = hold ? hold.correctIndex : (liveReveal?.correctIndex ?? -1);
+              const revealed = liveReveal !== null;
+              const correctIndex = liveReveal?.correctIndex ?? -1;
               const isRevealedCorrect = revealed && i === correctIndex;
               const isRevealedWrongPick = revealed && isSelected && i !== correctIndex;
               return (
@@ -1545,25 +1661,25 @@ const tryAutoAdvance = useCallback(() => {
                 disabled={displayAnswered || isTeacher || timeLeft === 0 || quiz.status !== 'live' || participant?.status === 'blocked'}
                 aria-pressed={isSelected}
                 className={cn(
-                  "group relative flex flex-col gap-2 p-3 md:p-5 rounded-[14px] border-2 text-left transition-all duration-300 ease-out min-h-14 md:min-h-[5.5rem] touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
+                  "group relative flex flex-col gap-2 p-3 md:p-5 rounded-[14px] border-2 text-left transition-all duration-200 ease-out min-h-14 md:min-h-[5.5rem] touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
                   isRevealedCorrect
-                    ? "border-success bg-success/10 shadow-elevation-small animate-in"
+                    ? "border-success bg-success/10 shadow-elevation-small animate-option-pop"
                     : isRevealedWrongPick
-                      ? "border-destructive bg-destructive/10 shadow-elevation-small animate-in"
+                      ? "border-destructive bg-destructive/10 shadow-elevation-small animate-shake-once"
                       : revealed
-                        ? "border-border/30 bg-muted/10 opacity-40"
+                        ? "border-border/30 bg-muted/10 opacity-45"
                         : isSelected
-                          ? "border-primary bg-primary/5 shadow-elevation-small ring-1 ring-primary/20"
+                          ? "border-primary bg-primary/5 shadow-elevation-small ring-1 ring-primary/20 animate-option-pop"
                           : displayAnswered
-                            ? "border-border/30 bg-muted/10 opacity-40"
-                            : "border-border/50 bg-card hover:border-primary/30 hover:bg-primary/5 hover:shadow-elevation-small hover:-translate-y-0.5 cursor-pointer active:scale-[0.98]",
+                            ? "border-border/30 bg-muted/10 opacity-45"
+                            : "border-border/50 bg-card hover:border-primary/40 hover:bg-primary/5 hover:shadow-elevation-small hover:-translate-y-0.5 cursor-pointer active:scale-[0.985]",
                   (displayAnswered || isTeacher || timeLeft === 0 || quiz.status !== 'live') && "cursor-default"
                 )}
                 aria-label={`Option ${String.fromCharCode(65 + i)}: ${opt}`}
               >
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-3 w-full">
                   <span className={cn(
-                    "shrink-0 flex items-center justify-center w-8 h-8 rounded-[10px] text-sm font-bold font-mono transition-all duration-300 ease-out",
+                    "shrink-0 flex items-center justify-center w-8 h-8 rounded-[10px] text-sm font-bold font-mono transition-all duration-200 ease-out",
                     isRevealedCorrect
                       ? "bg-success text-success-foreground shadow-elevation-small"
                       : isRevealedWrongPick
@@ -1574,7 +1690,12 @@ const tryAutoAdvance = useCallback(() => {
                   )}>
                     {String.fromCharCode(65 + i)}
                   </span>
-                  <span className="flex-1 text-sm md:text-base font-medium leading-snug"><MathText text={opt} /></span>
+                  <span className="flex-1 min-w-0 break-words text-sm md:text-base font-medium leading-snug"><MathText text={opt} /></span>
+                  {!revealed && !isSelected && !displayAnswered && i < 4 && (
+                    <kbd className="hidden sm:inline-flex items-center justify-center rounded border border-border/60 bg-muted/50 px-1.5 py-0.5 text-[10px] font-mono text-muted-foreground shrink-0" aria-hidden="true">
+                      {i + 1}
+                    </kbd>
+                  )}
                   {isRevealedCorrect && (
                     <CheckCircle2 className="w-5 h-5 text-success shrink-0 animate-in" aria-label="Correct answer" />
                   )}
@@ -1582,7 +1703,7 @@ const tryAutoAdvance = useCallback(() => {
                     <XCircle className="w-5 h-5 text-destructive shrink-0 animate-in" aria-label="Your answer was incorrect" />
                   )}
                   {!revealed && isSelected && (
-                    <CheckCircle2 className="w-5 h-5 text-primary shrink-0" />
+                    <CheckCircle2 className="w-5 h-5 text-primary shrink-0 animate-option-pop" />
                   )}
                 </div>
               </button>
@@ -1591,7 +1712,7 @@ const tryAutoAdvance = useCallback(() => {
           </div>
 
           {(() => {
-            const revealInfo = hold ? { correctIndex: hold.correctIndex, answered: hold.answered, selected: hold.selected } : liveReveal;
+            const revealInfo = liveReveal;
             if (!revealInfo) return null;
             const verdict = revealInfo.answered && revealInfo.selected === revealInfo.correctIndex ? 'correct'
               : revealInfo.answered ? 'incorrect' : 'timedout';
@@ -1629,7 +1750,7 @@ const tryAutoAdvance = useCallback(() => {
             );
           })()}
 
-          {displayAnswered && !isTeacher && !(hold ? true : liveReveal !== null) && (
+          {displayAnswered && !isTeacher && liveReveal === null && (
             <div className="flex items-center justify-center gap-2 mt-4 text-sm">
               <CheckCircle2 className="w-4 h-4 text-primary" />
               <span className="font-medium text-primary">Answer Locked</span>

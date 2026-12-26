@@ -602,13 +602,15 @@ export default function WaitingRoom({ quiz, isTeacher, joinError, onRetryJoin, i
             {allowLateJoin ? <DoorOpen className="w-3 h-3" aria-hidden="true" /> : <DoorClosed className="w-3 h-3" aria-hidden="true" />}
             {allowLateJoin ? 'Late join open' : 'Late join closed'}
           </Badge>
-          <Badge variant="outline" className="text-[10px] gap-1" title={`RTDB presence window is ${presenceWindowSec}s`}>
+          <Badge variant="outline" className="text-[10px] gap-1" title={`Live room sync via RTDB (${presenceWindowSec}s disconnect grace window)`}>
             <Radio className="w-3 h-3" aria-hidden="true" />
-            RTDB · {presenceWindowSec}s window
+            {presence == null ? 'Connecting live sync…' : 'Live sync · RTDB'}
           </Badge>
-          <Badge variant="outline" className="text-[10px] tabular-nums" title="Age of the last RTDB presence snapshot">
-            {presence == null ? 'presence syncing…' : presenceAgeSec == null ? 'presence live' : `presence ${presenceAgeSec}s ago`}
-          </Badge>
+          {presence != null && presenceAgeSec != null && (
+            <Badge variant="outline" className="text-[10px] tabular-nums text-muted-foreground" title="Time since the last room roster change pushed by RTDB (connections remain live even when idle)">
+              Last roster change {presenceAgeSec}s ago
+            </Badge>
+          )}
           {!allowLateJoin && !isTeacher && (
             <p className="w-full text-center text-[11px] text-muted-foreground">This arena locks at start — stay connected or you may miss the battle.</p>
           )}

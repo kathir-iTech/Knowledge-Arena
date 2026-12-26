@@ -2,7 +2,12 @@
 
 import { useEffect, useRef } from 'react';
 
-export const usePageFocusChange = (onFocusLoss: () => void, enabled: boolean = true) => {
+export type FocusLossKind = 'tab_switch' | 'window_blur' | 'focus_loss';
+
+export const usePageFocusChange = (
+  onFocusLoss: (kind: FocusLossKind) => void,
+  enabled: boolean = true
+) => {
   const callbackRef = useRef(onFocusLoss);
   const enabledRef = useRef(enabled);
 
@@ -12,19 +17,19 @@ export const usePageFocusChange = (onFocusLoss: () => void, enabled: boolean = t
 
     const handleVisibilityChange = () => {
       if (document.hidden && enabledRef.current) {
-        callbackRef.current();
+        callbackRef.current('tab_switch');
       }
     };
 
     const handleBlur = () => {
       if (enabledRef.current) {
-        callbackRef.current();
+        callbackRef.current('window_blur');
       }
     };
 
     const handlePageHide = () => {
       if (enabledRef.current) {
-        callbackRef.current();
+        callbackRef.current('focus_loss');
       }
     };
 

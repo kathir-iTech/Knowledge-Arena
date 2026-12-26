@@ -1,23 +1,29 @@
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { NextRequest, NextResponse } from 'next/server';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
+import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
-const CORS_HEADERS = {
+const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Accept, Authorization, Content-Type, Last-Event-ID, MCP-Protocol-Version, MCP-Session-Id',
-  'Access-Control-Expose-Headers': 'MCP-Protocol-Version, MCP-Session-Id',
+    'Content-Type, Authorization, Accept, mcp-session-id, mcp-protocol-version, Last-Event-ID',
+  'Access-Control-Expose-Headers': 'mcp-session-id, mcp-protocol-version',
+  'Access-Control-Max-Age': '86400',
 };
 
-function withCorsHeaders(response: Response): Response {
+function withCors(response: Response): Response {
   const headers = new Headers(response.headers);
-  for (const [name, value] of Object.entries(CORS_HEADERS)) {
-    headers.set(name, value);
+  for (const [key, value] of Object.entries(CORS_HEADERS)) {
+    headers.set(key, value);
   }
-
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -25,57 +31,112 @@ function withCorsHeaders(response: Response): Response {
   });
 }
 
-function createServer(): Server {
+function createMcpServer(): Server {
   const server = new Server(
-    { name: 'knowledge-arena', version: '1.0.0' },
-    { capabilities: { tools: {} } }
+    {
+      name: 'knowledge-arena-mcp',
+      version: '1.0.0',
+    },
+    {
+      capabilities: {
+        tools: {},
+      },
+    }
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [
       {
         name: 'get_arena_status',
-        description: 'Check whether the Knowledge Arena MCP server is available.',
-        inputSchema: { type: 'object', properties: {} },
+        description: 'Check whether the Knowledge Arena MCP server endpoint is live.',
+        inputSchema: {
+          type: 'object',
+          properties: {},
+          additionalProperties: false,
+        },
       },
     ],
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    if (request.params.name !== 'get_arena_status') {
-      throw new Error(`Unknown tool: ${request.params.name}`);
+    if (request.params.name === 'get_arena_status') {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: 'Knowledge Arena MCP is live!',
+          },
+        ],
+      };
     }
 
     return {
-      content: [{ type: 'text', text: 'Knowledge Arena MCP is live!' }],
+      isError: true,
+      content: [
+        {
+          type: 'text',
+          text: `Unknown tool: ${request.params.name}`,
+        },
+      ],
     };
   });
 
   return server;
 }
 
-export async function GET(request: Request): Promise<Response> {
-  const server = createServer();
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-  });
-  await server.connect(transport);
-  return withCorsHeaders(await transport.handleRequest(request));
-}
-
-export async function POST(request: Request): Promise<Response> {
-  const server = createServer();
+async function handleMcpRequest(req: NextRequest): Promise<Response> {
+  const server = createMcpServer();
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,
   });
-  await server.connect(transport);
-  return withCorsHeaders(await transport.handleRequest(request));
+
+  let keepOpenForStream = false;
+  try {
+    await server.connect(transport);
+    const response = await transport.handleRequest(req);
+    const isSse = response.headers.get('content-type')?.includes('text/event-stream') ?? false;
+    if (isSse) {
+      keepOpenForStream = true;
+      req.signal.addEventListener(
+        'abort',
+        () => {
+          void server.close().catch(() => {});
+        },
+        { once: true }
+      );
+    }
+    return withCors(response);
+  } catch (err) {
+    console.error('[MCP] Request handling error:', err instanceof Error ? err.message : String(err));
+    return NextResponse.json(
+      {
+        jsonrpc: '2.0',
+        error: {
+          code: -32603,
+          message: 'Internal MCP server error',
+        },
+        id: null,
+      },
+      { status: 500, headers: CORS_HEADERS }
+    );
+  } finally {
+    if (!keepOpenForStream) {
+      await server.close().catch(() => {});
+    }
+  }
 }
 
-export async function OPTIONS(): Promise<Response> {
-  return new Response(null, {
-    status: 204,
-    headers: CORS_HEADERS,
-  });
+export async function OPTIONS() {
+  return new NextResponse(null, { status: 204, headers: CORS_HEADERS });
+}
+
+export async function GET(req: NextRequest) {
+  return handleMcpRequest(req);
+}
+
+export async function POST(req: NextRequest) {
+  const originBlock = assertTrustedOrigin(req);
+  if (originBlock) return originBlock;
+  return handleMcpRequest(req);
 }

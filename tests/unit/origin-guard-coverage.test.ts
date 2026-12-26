@@ -128,6 +128,18 @@ test('assertTrustedOrigin blocks foreign, null, empty, referer, wrong-secret, an
   });
   assert.equal(assertTrustedOrigin(noBrowserHeaders), null);
 
+  const mcpExternalOrigin = new NextRequest('https://knowledge-arena.vercel.app/api/mcp', {
+    method: 'POST',
+    headers: { origin: 'https://gemini.google.com', 'sec-fetch-site': 'cross-site' },
+  });
+  assert.equal(assertTrustedOrigin(mcpExternalOrigin), null);
+
+  const mcpLookalikeOrigin = new NextRequest('https://knowledge-arena.vercel.app/api/mcp-evil', {
+    method: 'POST',
+    headers: { origin: 'https://evil.example' },
+  });
+  assert.equal(assertTrustedOrigin(mcpLookalikeOrigin)?.status, 403);
+
   const prevSecret = process.env.CRON_SECRET;
   process.env.CRON_SECRET = 'test-cron-secret-value';
   try {

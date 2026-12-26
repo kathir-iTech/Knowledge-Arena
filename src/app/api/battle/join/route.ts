@@ -23,6 +23,7 @@ import {
   governanceConfigFrom,
   writeBattleLog,
   toCatBank,
+  canGladiatorAccessArena,
 } from '@/lib/battle-server';
 import { logSecurityEventThrottled } from '@/lib/security-log';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
@@ -99,23 +100,17 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      const allowedDomainRaw = quizData.allowed_gladiator_domain as string | null | undefined;
-      const allowedDomain = typeof allowedDomainRaw === 'string' ? allowedDomainRaw.trim().toLowerCase() : '';
-      if (allowedDomain && !isCreatorUser) {
-        const docEmail = userSnap.exists ? userSnap.data()?.email : null;
-        const emailRaw = auth.email || (typeof docEmail === 'string' ? docEmail : '');
-        const emailLower = emailRaw.trim().toLowerCase();
-        const parts = emailLower.split('@');
-        const emailDomain = parts.length === 2 ? parts[1] : '';
-        if (emailDomain !== allowedDomain) {
-          logSecurityEventThrottled(`battle_join_denied:${quizId}:${auth.uid}`, {
-            event: 'battle_join_denied',
-            actor: auth.uid,
-            target: quizId,
-            detail: `domain_mismatch:${emailDomain || 'unknown'}`,
-          });
-          throw new Error(`This battle is only open to @${allowedDomain} students.`);
-        }
+      const docEmail = userSnap.exists ? userSnap.data()?.email : null;
+      const emailRaw = auth.email || (typeof docEmail === 'string' ? docEmail : '');
+      const access = canGladiatorAccessArena(quizData, auth.uid, emailRaw);
+      if (!access.allowed) {
+        logSecurityEventThrottled(`battle_join_denied:${quizId}:${auth.uid}`, {
+          event: 'battle_join_denied',
+          actor: auth.uid,
+          target: quizId,
+          detail: quizData.target_uid ? 'private_arena_mismatch' : 'domain_mismatch',
+        });
+        throw new Error(access.reason || 'You do not have access to this battle.');
       }
 
       const activeGladiatorCount = partsSnap.docs.filter(
@@ -217,6 +212,8 @@ export async function POST(req: NextRequest) {
       message.includes('disabled') ||
       message.includes('removed') ||
       message.includes('only open to') ||
+      message.includes('private practice arena') ||
+      message.includes('do not have access') ||
       message.includes('full') ||
       message.includes('already started') ||
       message.includes('no longer accepting')

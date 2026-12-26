@@ -4,7 +4,12 @@ import { getAdminDb } from '@/lib/firebase-admin';
 import { COLLECTIONS, PS_BLOCKED } from '@/lib/constants';
 import { canJoinArena, isBattleActive } from '@/lib/battle-machine';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
-import { quizConfigRef, normalizeGovernanceConfig, governanceConfigFrom } from '@/lib/battle-server';
+import {
+  quizConfigRef,
+  normalizeGovernanceConfig,
+  governanceConfigFrom,
+  canGladiatorAccessArena,
+} from '@/lib/battle-server';
 import { logSecurityEventThrottled } from '@/lib/security-log';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
 
@@ -27,10 +32,11 @@ export async function POST(req: NextRequest) {
   try {
     const db = getAdminDb();
     const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
-    const [quizSnap, cfgSnap, partSnap] = await Promise.all([
+    const [quizSnap, cfgSnap, partSnap, userSnap] = await Promise.all([
       quizRef.get(),
       quizConfigRef(quizId).get(),
       quizRef.collection(COLLECTIONS.PARTICIPANTS).doc(auth.uid).get(),
+      db.collection(COLLECTIONS.USERS).doc(auth.uid).get(),
     ]);
 
     if (!quizSnap.exists) {
@@ -88,24 +94,20 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const allowedDomainRaw = quizData.allowed_gladiator_domain as string | null | undefined;
-    const allowedDomain = typeof allowedDomainRaw === 'string' ? allowedDomainRaw.trim().toLowerCase() : '';
-    if (allowedDomain) {
-      const emailLower = typeof auth.email === 'string' ? auth.email.trim().toLowerCase() : '';
-      const parts = emailLower.split('@');
-      const emailDomain = parts.length === 2 ? parts[1] : '';
-      if (emailDomain !== allowedDomain) {
-        logSecurityEventThrottled(`battle_join_denied:${quizId}:${auth.uid}`, {
-          event: 'battle_join_denied',
-          actor: auth.uid,
-          target: quizId,
-          detail: `domain_mismatch:${emailDomain || 'unknown'}`,
-        });
-        return NextResponse.json({
-          allowed: false,
-          reason: `Your domain ${emailDomain || 'unknown'} doesn't match ${allowedDomain}. This battle is only open to @${allowedDomain} students.`,
-        });
-      }
+    const docEmail = userSnap.exists ? userSnap.data()?.email : null;
+    const emailRaw = auth.email || (typeof docEmail === 'string' ? docEmail : '');
+    const access = canGladiatorAccessArena(quizData, auth.uid, emailRaw);
+    if (!access.allowed) {
+      logSecurityEventThrottled(`battle_join_denied:${quizId}:${auth.uid}`, {
+        event: 'battle_join_denied',
+        actor: auth.uid,
+        target: quizId,
+        detail: quizData.target_uid ? 'private_arena_mismatch' : 'domain_mismatch',
+      });
+      return NextResponse.json({
+        allowed: false,
+        reason: access.reason || 'You do not have access to this battle.',
+      });
     }
 
     return NextResponse.json({ allowed: true, reason: null });

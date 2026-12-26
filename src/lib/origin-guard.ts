@@ -81,12 +81,23 @@ function matchesBearerSecret(authHeader: string | undefined, secret: string | un
   return timingSafeEqual(actual, expected);
 }
 
+function getRequestPathname(req: NextRequest): string {
+  if (req.nextUrl?.pathname) return req.nextUrl.pathname;
+  try {
+    return new URL(req.url).pathname;
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Validates that incoming browser requests originate from a trusted app host
- * while permitting authenticated CRON_SECRET jobs and non-browser / same-origin calls.
+ * while permitting authenticated CRON_SECRET jobs, external MCP endpoints,
+ * and non-browser / same-origin calls.
  */
 export function isTrustedAppOrigin(req: NextRequest): boolean {
-  if (req.nextUrl.pathname === '/api/mcp') {
+  const pathname = getRequestPathname(req);
+  if (pathname === '/api/mcp' || pathname.startsWith('/api/mcp/')) {
     return true;
   }
 

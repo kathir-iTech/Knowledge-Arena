@@ -142,6 +142,51 @@
   50% { opacity: 0.4; }
 }
 
+@keyframes timer-urgency-shake {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  20% { transform: translate3d(-2px, 0, 0); }
+  40% { transform: translate3d(2px, 0, 0); }
+  60% { transform: translate3d(-1.5px, 0, 0); }
+  80% { transform: translate3d(1.5px, 0, 0); }
+}
+
+@keyframes round-pill-in {
+  0% { opacity: 0; transform: translate3d(0, -12px, 0) scale(0.96); }
+  60% { opacity: 1; transform: translate3d(0, 2px, 0) scale(1.01); }
+  100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+
+@keyframes option-pop {
+  0% { transform: scale(0.98); }
+  50% { transform: scale(1.015); }
+  100% { transform: scale(1); }
+}
+
+@keyframes option-shake-once {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  20% { transform: translate3d(-4px, 0, 0); }
+  45% { transform: translate3d(4px, 0, 0); }
+  70% { transform: translate3d(-2px, 0, 0); }
+}
+
+.animate-timer-shake {
+  animation: timer-urgency-shake 0.45s ease-in-out infinite;
+  will-change: transform;
+}
+
+.animate-round-pill {
+  animation: round-pill-in 260ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform, opacity;
+}
+
+.animate-option-pop {
+  animation: option-pop 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-shake-once {
+  animation: option-shake-once 320ms ease-in-out;
+}
+
 @keyframes confetti-fall {
   0% { transform: translateY(-100vh) rotate(0deg); opacity: 1; }
   100% { transform: translateY(100vh) rotate(720deg); opacity: 0; }

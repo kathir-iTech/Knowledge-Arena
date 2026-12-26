@@ -10,6 +10,7 @@ const DEFAULT_SPECS = [
   'tests/emulator-multirole.spec.ts',
   'tests/pdf-forge-e2e.spec.ts',
   'tests/rich-text-and-forge-ux.spec.ts',
+  'tests/battleground-ux.spec.ts',
 ];
 
 const extraArgs = process.argv.slice(2);
