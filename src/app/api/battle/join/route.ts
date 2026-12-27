@@ -5,6 +5,8 @@ import { getAdminDb } from '@/lib/firebase-admin';
 import {
   COLLECTIONS,
   PS_BLOCKED,
+  PS_FINISHED,
+  PS_FLAGGED,
   PS_PLAYING,
   ROOM_CODE_LENGTH,
   BATTLE_MODE_INDEPENDENT,
@@ -24,11 +26,26 @@ import {
   writeBattleLog,
   toCatBank,
   canGladiatorAccessArena,
+  getMsOrNull,
 } from '@/lib/battle-server';
 import { logSecurityEventThrottled } from '@/lib/security-log';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
+import {
+  applyIntegrityEvent,
+  createInitialIntegrityState,
+  normalizeIntegrityState,
+} from '@/lib/integrity/stateMachine';
 
 export const runtime = 'nodejs';
+
+function parseOptionalSessionNonce(raw: unknown): { value?: string; invalid: boolean } {
+  if (raw === undefined || raw === null) return { invalid: false };
+  if (typeof raw !== 'string') return { invalid: true };
+  const trimmed = raw.trim();
+  if (!trimmed) return { invalid: false };
+  if (trimmed.length < 8 || trimmed.length > 128) return { invalid: true };
+  return { value: trimmed, invalid: false };
+}
 
 export async function POST(req: NextRequest) {
   const originBlock = assertTrustedOrigin(req);
@@ -40,16 +57,21 @@ export async function POST(req: NextRequest) {
   const rateLimitResponse = await enforceRateLimit(`battle:join:${auth.uid}`, Limits.BATTLE_ACTION_PER_USER);
   if (rateLimitResponse) return rateLimitResponse;
 
-  const body = await req.json().catch(() => ({}));
+  const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
   const quizId = typeof body.quizId === 'string' ? body.quizId.trim() : '';
   const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : undefined;
   const sessionToken = typeof body.sessionToken === 'string' && body.sessionToken.trim().length > 0
     ? body.sessionToken.trim().slice(0, 128)
     : undefined;
+  const parsedNonce = parseOptionalSessionNonce(body.sessionNonce);
 
   if (!quizId || quizId.length !== ROOM_CODE_LENGTH) {
     return NextResponse.json({ error: 'Invalid quiz code' }, { status: 400 });
   }
+  if (parsedNonce.invalid) {
+    return NextResponse.json({ error: 'Invalid sessionNonce' }, { status: 400 });
+  }
+  const sessionNonce = parsedNonce.value;
 
   try {
     const db = getAdminDb();
@@ -59,6 +81,11 @@ export async function POST(req: NextRequest) {
 
     let isNewJoin = false;
     let joinedRole: string = auth.role || 'gladiator';
+    let sessionSuperseded = false;
+    let supersededPointsDelta = 0;
+    let supersededRiskScore = 0;
+    let supersededStatus: string = 'ACTIVE';
+    let responseSessionNonce: string | undefined = sessionNonce;
 
     await db.runTransaction(async (tx) => {
       const [quizSnap, cfgSnap, userSnap, existingPartSnap, partsSnap] = await Promise.all([
@@ -163,12 +190,53 @@ export async function POST(req: NextRequest) {
       }
 
       if (existingPartSnap.exists) {
+        const existingData = (existingPartSnap.data() ?? {}) as DocumentData;
         const update: DocumentData = {
           lastSeen: Timestamp.now(),
           ...(independentInit ?? {}),
         };
         if (sessionToken) update.session_token = sessionToken;
-        if (name && !existingPartSnap.data()?.name) update.name = name;
+        if (name && !existingData.name) update.name = name;
+
+        const existingNonce = typeof existingData.session_nonce === 'string' ? existingData.session_nonce : '';
+        if (sessionNonce) {
+          if (
+            !isCreatorUser &&
+            existingNonce &&
+            existingNonce !== sessionNonce &&
+            existingData.status !== PS_BLOCKED &&
+            existingData.status !== PS_FINISHED
+          ) {
+            const now = Date.now();
+            const outageUntilMs = getMsOrNull(quizData.integrity_outage_until_ms);
+            const outageGuardActive = outageUntilMs !== null && outageUntilMs > now;
+            const transition = applyIntegrityEvent(
+              normalizeIntegrityState(existingData.integrity_state),
+              {
+                type: 'SESSION_SUPERSEDED',
+                nowMs: now,
+                outageGuardActive,
+                detail: 'join_new_session_nonce',
+              },
+            );
+            update.integrity_state = transition.state;
+            if (
+              transition.state.status === 'HIGH_RISK_RED' ||
+              transition.state.status === 'COMMANDER_INVALIDATED'
+            ) {
+              update.status = PS_FLAGGED;
+            }
+            sessionSuperseded = true;
+            supersededPointsDelta = transition.pointsDelta;
+            supersededRiskScore = transition.state.riskScore;
+            supersededStatus = transition.state.status;
+          }
+          update.session_nonce = sessionNonce;
+          responseSessionNonce = sessionNonce;
+        } else if (existingNonce) {
+          responseSessionNonce = existingNonce;
+        }
+
         tx.update(partRef, update);
         if (!isCreatorUser) {
           tx.update(quizRef, { participantCount: activeGladiatorCount });
@@ -182,11 +250,13 @@ export async function POST(req: NextRequest) {
         score: 0,
         status: PS_PLAYING,
         violations_count: 0,
+        integrity_state: createInitialIntegrityState(),
         ready: false,
         lastSeen: Timestamp.now(),
         ...(independentInit ?? {}),
       };
       if (sessionToken) newParticipant.session_token = sessionToken;
+      if (sessionNonce) newParticipant.session_nonce = sessionNonce;
       if (name) newParticipant.name = name;
 
       tx.set(partRef, newParticipant);
@@ -204,7 +274,43 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    return NextResponse.json({ ok: true, joined: true, isNewJoin });
+    if (sessionSuperseded) {
+      await writeBattleLog({
+        quizId,
+        event: 'violation_recorded',
+        actor: auth.uid,
+        actorRole: joinedRole,
+        metadata: {
+          integrityEventType: 'SESSION_SUPERSEDED',
+          source: 'join',
+          pointsDelta: supersededPointsDelta,
+          riskScore: supersededRiskScore,
+          integrityStatus: supersededStatus,
+        },
+      }).catch(() => {});
+
+      logSecurityEventThrottled(`session_superseded:${quizId}:${auth.uid}:${supersededRiskScore}`, {
+        event: 'session_replaced',
+        actor: auth.uid,
+        actorRole: joinedRole,
+        target: quizId,
+        detail: `SESSION_SUPERSEDED on join (+${supersededPointsDelta}) -> ${supersededStatus}`,
+        metadata: {
+          quizId,
+          pointsDelta: supersededPointsDelta,
+          riskScore: supersededRiskScore,
+          integrityStatus: supersededStatus,
+        },
+      });
+    }
+
+    return NextResponse.json({
+      ok: true,
+      joined: true,
+      isNewJoin,
+      ...(responseSessionNonce ? { sessionNonce: responseSessionNonce } : {}),
+      ...(sessionSuperseded ? { sessionSuperseded: true } : {}),
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to join arena';
     if (

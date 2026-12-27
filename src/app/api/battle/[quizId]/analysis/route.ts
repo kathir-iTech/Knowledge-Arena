@@ -3,9 +3,11 @@ import { getAdminDb } from '@/lib/firebase-admin';
 import { verifyFirebaseTokenWithAnyRole } from '@/lib/verify-auth';
 import { COLLECTIONS, QUIZ_CONFIG_SETTINGS_DOC, PS_BLOCKED } from '@/lib/constants';
 import { normalizeScoringConfig, computeCorrectScore, computeStreakBonus } from '@/lib/battle-machine';
-import { normalizeGovernanceConfig, governanceConfigFrom } from '@/lib/battle-server';
+import { normalizeGovernanceConfig, governanceConfigFrom, getMsOrNull } from '@/lib/battle-server';
 import { computeSquadStandings } from '@/lib/squads';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
+import { normalizeIntegrityState, type IntegrityEventRecord, type IntegrityStatus } from '@/lib/integrity/stateMachine';
+import { runBattleForensics, type ForensicsResponseInput } from '@/lib/integrity/forensics';
 
 export const runtime = 'nodejs';
 
@@ -18,14 +20,23 @@ function getMs(v: unknown): number {
   return 0;
 }
 
+interface ParticipantIntegritySummary {
+  riskScore: number;
+  integrityStatus: IntegrityStatus;
+  events?: IntegrityEventRecord[];
+  invalidatedRationale?: string | null;
+  invalidatedBy?: string | null;
+  invalidatedAt?: number | null;
+}
+
 export async function GET(req: NextRequest, { params }: { params: Promise<{ quizId: string }> }) {
   const { quizId } = await params;
   if (!quizId) return NextResponse.json({ error: 'quizId required' }, { status: 400 });
 
   const authResult = await verifyFirebaseTokenWithAnyRole(req, ['commander', 'gladiator', 'executive']);
   if (!authResult) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    const _rl = await enforceRateLimit(`read:${authResult.uid}`, Limits.READ_PER_USER);
-    if (_rl) return _rl;
+  const _rl = await enforceRateLimit(`read:${authResult.uid}`, Limits.READ_PER_USER);
+  if (_rl) return _rl;
   const uid = authResult.uid;
   const role = authResult.role;
 
@@ -36,8 +47,10 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
     if (!quizSnap.exists) return NextResponse.json({ error: 'Arena not found' }, { status: 404 });
     const quizData = quizSnap.data() as Record<string, unknown>;
     const createdBy = quizData.created_by as string | undefined;
+    const canViewIntegrityDetails = role === 'executive' || uid === createdBy;
+
     // Allow creator, participant, or executive
-    if (role !== 'executive' && uid !== createdBy) {
+    if (!canViewIntegrityDetails) {
       const partSnap = await db.collection(COLLECTIONS.QUIZZES).doc(quizId).collection(COLLECTIONS.PARTICIPANTS).doc(uid).get();
       if (!partSnap.exists) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
@@ -66,6 +79,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
       options: (d.data().options as string[]) || [],
       timer: Number(d.data().timer || 30),
       sort_index: Number(d.data().sort_index || 0),
+      questionStartAt: getMsOrNull(d.data().question_start_at) ?? 0,
     })).sort((a, b) => a.sort_index - b.sort_index);
 
     const isQuestionsCapped = questions.length > MAX_ANALYSIS_QUESTIONS;
@@ -80,19 +94,25 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
     const participants = participantsSnap.docs
       .map(d => ({ id: d.id, data: d.data() as Record<string, unknown> }))
       .filter(p => p.data.status !== PS_BLOCKED)
-      // exclude commander if not executive? keep for engagement but filter creator for stats? Keep all for completeness, but engagement shows gladiators only
-      .map(p => ({
-        id: p.id,
-        name: String(p.data.name || p.data.displayName || p.id.slice(0, 6)),
-        score: Number(p.data.score || 0),
-        status: String(p.data.status || 'playing'),
-        squadId: typeof p.data.squad_id === 'string' ? p.data.squad_id : null,
-        squadName: typeof p.data.squad_name === 'string' ? p.data.squad_name : null,
-        anomalyScore: typeof p.data.anomaly_score === 'number' && Number.isFinite(p.data.anomaly_score) ? p.data.anomaly_score : 0,
-        anomalyFlagsCount: typeof p.data.anomaly_flags_count === 'number' && Number.isFinite(p.data.anomaly_flags_count) ? p.data.anomaly_flags_count : 0,
-        violationsCount: typeof p.data.violations_count === 'number' && Number.isFinite(p.data.violations_count) ? p.data.violations_count : 0,
-        isCreator: p.id === createdBy,
-      }));
+      .map(p => {
+        const integrity = normalizeIntegrityState(p.data.integrity_state);
+        return {
+          id: p.id,
+          name: String(p.data.name || p.data.displayName || p.id.slice(0, 6)),
+          score: Number(p.data.score || 0),
+          status: String(p.data.status || 'playing'),
+          squadId: typeof p.data.squad_id === 'string' ? p.data.squad_id : null,
+          squadName: typeof p.data.squad_name === 'string' ? p.data.squad_name : null,
+          anomalyScore: typeof p.data.anomaly_score === 'number' && Number.isFinite(p.data.anomaly_score) ? p.data.anomaly_score : 0,
+          anomalyFlagsCount: typeof p.data.anomaly_flags_count === 'number' && Number.isFinite(p.data.anomaly_flags_count) ? p.data.anomaly_flags_count : 0,
+          violationsCount: typeof p.data.violations_count === 'number' && Number.isFinite(p.data.violations_count) ? p.data.violations_count : 0,
+          integrity,
+          invalidatedRationale: typeof p.data.invalidated_rationale === 'string' ? p.data.invalidated_rationale : null,
+          invalidatedBy: typeof p.data.invalidated_by === 'string' ? p.data.invalidated_by : null,
+          invalidatedAt: getMsOrNull(p.data.invalidated_at),
+          isCreator: p.id === createdBy,
+        };
+      });
 
     const gladiators = participants.filter(p => !p.isCreator);
     const isGladiatorsCapped = gladiators.length > MAX_ANALYSIS_GLADIATORS;
@@ -131,7 +151,6 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
         if (correctIdx !== null && s.selected_option === correctIdx) correctCount++;
         if (s.submittedAt > 0) times.push(s.submittedAt);
       }
-      // average time: use earliest as proxy start
       let avgTimeSec = 0;
       if (times.length >= 2) {
         const sorted = [...times].sort((a, b) => a - b);
@@ -165,7 +184,6 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
     });
 
     // Gladiator engagement — score progression per question
-    // Reconstruct progression using same scoring logic + streak
     const engagement: Array<{
       gladiatorId: string;
       name: string;
@@ -175,6 +193,8 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
       anomalyFlagsCount?: number;
       violationsCount?: number;
       squadName?: string | null;
+      riskScore?: number;
+      integrityStatus?: IntegrityStatus;
     }> = [];
     for (const g of cappedGladiators) {
       let running = 0;
@@ -192,15 +212,13 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
         const isCorrect = correctIdx !== null && sub.selected_option === correctIdx;
         if (isCorrect) {
           streak += 1;
-          // elapsed: approximate using avg? Use 5s for analysis if no time data to avoid 0 division
-          // Prefer clientTime if available as elapsed
           let elapsed = 5000;
           if (sub.submittedAt && subs.length) {
             const times = subs.map(s => s.submittedAt).filter(t => t > 0).sort((a, b) => a - b);
             if (times.length) {
               const start = times[0];
               elapsed = Math.max(0, sub.submittedAt - start);
-              if (elapsed === 0) elapsed = 1000; // at least 1s for first submitter
+              if (elapsed === 0) elapsed = 1000;
             }
           } else if (sub.clientTime) {
             elapsed = sub.clientTime * 1000;
@@ -215,15 +233,79 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
         }
         prog.push(running);
       }
+      const includeSelfOrStaffIntegrity = canViewIntegrityDetails || g.id === uid;
       engagement.push({
         gladiatorId: g.id,
         name: g.name,
         progression: prog,
         total: running,
-        ...(g.anomalyScore > 0 ? { anomalyScore: g.anomalyScore } : {}),
-        ...(g.anomalyFlagsCount > 0 ? { anomalyFlagsCount: g.anomalyFlagsCount } : {}),
-        ...(g.violationsCount > 0 ? { violationsCount: g.violationsCount } : {}),
+        ...(includeSelfOrStaffIntegrity && g.anomalyScore > 0 ? { anomalyScore: g.anomalyScore } : {}),
+        ...(includeSelfOrStaffIntegrity && g.anomalyFlagsCount > 0 ? { anomalyFlagsCount: g.anomalyFlagsCount } : {}),
+        ...(includeSelfOrStaffIntegrity && g.violationsCount > 0 ? { violationsCount: g.violationsCount } : {}),
         ...(g.squadName ? { squadName: g.squadName } : {}),
+        ...(includeSelfOrStaffIntegrity
+          ? {
+              riskScore: g.integrity.riskScore,
+              integrityStatus: g.integrity.status,
+            }
+          : {}),
+      });
+    }
+
+    // Build integritySummary: creators/executives get all participants + timelines;
+    // gladiators ONLY receive their own summary without other students' timelines.
+    const integritySummary: Record<string, ParticipantIntegritySummary> = {};
+    for (const g of cappedGladiators) {
+      if (canViewIntegrityDetails) {
+        integritySummary[g.id] = {
+          riskScore: g.integrity.riskScore,
+          integrityStatus: g.integrity.status,
+          events: g.integrity.events,
+          invalidatedRationale: g.invalidatedRationale,
+          invalidatedBy: g.invalidatedBy,
+          invalidatedAt: g.invalidatedAt,
+        };
+      } else if (g.id === uid) {
+        integritySummary[g.id] = {
+          riskScore: g.integrity.riskScore,
+          integrityStatus: g.integrity.status,
+          invalidatedRationale: g.invalidatedRationale,
+          invalidatedAt: g.invalidatedAt,
+        };
+      }
+    }
+
+    // Run advisory statistical forensics strictly for creator / executive viewers.
+    let forensics: ReturnType<typeof runBattleForensics> | undefined;
+    if (canViewIntegrityDetails) {
+      const forensicsResponses: ForensicsResponseInput[] = [];
+      for (const q of cappedQuestions) {
+        const subs = submissionsByQuestion[q.id] || [];
+        const correctIdx = answerKeyMap.get(q.id) ?? null;
+        const times = subs.map(s => s.submittedAt).filter(t => t > 0);
+        const startProxy = q.questionStartAt > 0
+          ? q.questionStartAt
+          : times.length > 0
+            ? Math.min(...times)
+            : 0;
+        for (const s of subs) {
+          const responseTimeMs =
+            s.submittedAt > 0 && startProxy > 0 && s.submittedAt >= startProxy
+              ? Math.max(100, s.submittedAt - startProxy)
+              : null;
+          forensicsResponses.push({
+            uid: s.userId,
+            questionId: q.id,
+            selectedOption: s.selected_option >= 0 ? s.selected_option : null,
+            correct: correctIdx !== null && s.selected_option === correctIdx,
+            responseTimeMs,
+          });
+        }
+      }
+      forensics = runBattleForensics({
+        participants: cappedGladiators.map(g => ({ uid: g.id, name: g.name })),
+        questions: cappedQuestions.map(q => ({ id: q.id, optionCount: q.options.length })),
+        responses: forensicsResponses,
       });
     }
 
@@ -238,9 +320,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
       }))
     );
 
-    // Build detailed CSV rows (one per gladiator-question pair) — also batch derived, not per-row queries
     const csvRows: Array<Record<string, string | number>> = [];
-    // Header for JSON: include rows
     const detailed: Array<{
       gladiatorId: string;
       questionId: string;
@@ -302,7 +382,6 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
       }
     }
 
-    // CSV export if requested via query param
     const url = new URL(req.url);
     if (url.searchParams.get('format') === 'csv') {
       const headers = ['Gladiator', 'Question', 'Answer Given', 'Correct/Wrong', 'Time Taken (s)', 'Points Awarded'];
@@ -335,11 +414,14 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
       scoringConfig,
       questionBreakdown,
       engagement,
+      canManageIntegrity: canViewIntegrityDetails,
+      integritySummary,
+      ...(forensics ? { forensics } : {}),
       ...(squadStandings.length > 0 ? { squadStandings } : {}),
       detailed,
       participants: cappedGladiators.length,
       ...(responseWarnings.length > 0 ? { warnings: responseWarnings } : {}),
-    }, { headers: { 'Cache-Control': 'private, max-age=10' } });
+    }, { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (err) {
     console.error('[Analysis] Error', err);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

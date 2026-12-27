@@ -12,15 +12,21 @@ import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, A
 import { useAuth } from '@/hooks/useAuth';
 import { useRouter } from 'next/navigation';
 import { useFirebase } from '@/firebase';
-import { questionService, submissionService } from '@/services/game.service';
+import { questionService } from '@/services/game.service';
 import { participantService } from '@/services/participant.service';
 import { presenceService, type PresenceMap } from '@/services/presence.service';
-import { battleService } from '@/services/battle.service';
-import { usePageFocusChange, type FocusLossKind } from '@/hooks/usePageFocusChange';
+import { battleService, getSessionToken } from '@/services/battle.service';
+import { useBattleIntegrity } from '@/hooks/useBattleIntegrity';
+import {
+  canonicalSubmissionPayload,
+  generateSubmissionNonce,
+  hmacHex,
+  submissionKey,
+} from '@/lib/submit-answer';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { useToast } from '@/hooks/use-toast';
 import { LoadingScreen } from '@/components/LoadingScreen';
-import { collection, limit, onSnapshot, query, doc } from 'firebase/firestore';
+import { collection, onSnapshot, query, doc } from 'firebase/firestore';
 import { applyOptionShuffle } from '@/lib/battle-machine';
 import { COMMANDER_PRESENCE_WINDOW_MS, COLLECTIONS, QUIZ_CONFIG_SETTINGS_DOC } from '@/lib/constants';
 import { getServerOffset } from '@/lib/client-clock';
@@ -38,20 +44,24 @@ interface LiveQuizQuestion {
   questionStats?: { correctOptionIndex?: number | null };
 }
 
-type ViolationKind = FocusLossKind | 'fullscreen_exit' | 'copy_attempt' | 'context_menu';
-
-const VIOLATION_LABELS: Record<ViolationKind, string> = {
-  tab_switch: 'Tab switch detected',
-  window_blur: 'Window focus lost',
-  fullscreen_exit: 'Exited fullscreen',
-  copy_attempt: 'Copy attempt blocked',
-  context_menu: 'Context menu blocked',
-  focus_loss: 'Left active arena',
-};
-
 const ROUND_DELTA_AUTO_DISMISS_MS = 2200;
-const VIOLATION_CLIENT_DEBOUNCE_MS = 1200;
-const DEFAULT_MAX_VIOLATIONS = 2;
+
+function getOrCreateSessionNonce(quizId: string): string {
+  if (typeof window === 'undefined' || !quizId) return '';
+  const key = `ka_integrity_nonce_${quizId}`;
+  try {
+    let nonce = sessionStorage.getItem(key);
+    if (!nonce || nonce.length < 8) {
+      nonce = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 14)}`;
+      sessionStorage.setItem(key, nonce);
+    }
+    return nonce;
+  } catch {
+    return '';
+  }
+}
 
 function useCommanderPresence(quiz: ValidatedQuiz, presence: PresenceMap | null): boolean {
   // Until the first RTDB presence snapshot arrives, assume the Commander is
@@ -116,7 +126,7 @@ const CountdownTimer = React.memo(function CountdownTimer({
       data-urgency={urgency}
       aria-live="polite"
       aria-atomic="true"
-      aria-label={`${timeLeft} seconds remaining`}
+      aria-label={`${timeLeft} ${timeLeft === 1 ? 'second' : 'seconds'} remaining`}
     >
       <div className="flex items-center gap-2">
         <Clock
@@ -139,7 +149,7 @@ const CountdownTimer = React.memo(function CountdownTimer({
           {timeLeft}
         </span>
         <span className="text-sm text-muted-foreground">
-          seconds remaining
+          {timeLeft === 1 ? 'second' : 'seconds'} remaining
         </span>
         <span
           className={cn(
@@ -439,7 +449,7 @@ function RoundDeltaBanner({
         role="status"
         aria-live="polite"
         aria-atomic="true"
-        className="animate-round-pill pointer-events-auto flex flex-wrap items-center justify-center gap-2 rounded-full border border-border/60 bg-card/95 px-3.5 py-2 shadow-elevation-medium text-xs"
+        className="animate-round-pill pointer-events-auto flex flex-wrap items-center justify-center gap-x-1.5 gap-y-1 rounded-full border border-border/60 bg-card/95 px-2.5 py-1.5 shadow-elevation-medium text-[11px] whitespace-nowrap sm:gap-2 sm:px-3.5 sm:py-2 sm:text-xs"
       >
         {verdict === 'correct' && (
           <span className="inline-flex items-center gap-1 font-semibold text-success">
@@ -529,15 +539,8 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
   const [selectedAnswer, setSelectedAnswer] = useState<number | null>(null);
   const [hasAnswered, setHasAnswered] = useState(false);
   const [answerSynced, setAnswerSynced] = useState(false);
-  const [violationAlert, setViolationAlert] = useState<{
-    kind: ViolationKind;
-    count: number;
-    max: number;
-    action: 'warn' | 'flag' | 'block';
-    strictness: 'warn_only' | 'auto_flag';
-  } | null>(null);
-  const [liveStrikeCount, setLiveStrikeCount] = useState<number>(participant?.violations_count ?? 0);
-  const [maxStrikes, setMaxStrikes] = useState<number>(DEFAULT_MAX_VIOLATIONS);
+  const [sessionNonce, setSessionNonce] = useState<string>('');
+  const [sessionSupersededByApi, setSessionSupersededByApi] = useState(false);
   const [isAdvancing, setIsAdvancing] = useState(false);
   const [advanceStage, setAdvanceStage] = useState<'idle' | 'evaluating' | 'advancing'>('idle');
   const [timeLeft, setTimeLeft] = useState(0);
@@ -551,8 +554,7 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
   const [isResuming, setIsResuming] = useState(false);
   const [isSkipping, setIsSkipping] = useState(false);
   const endingRef = useRef(false);
-  const lastViolationRef = useRef(0);
-  const prevViolationsRef = useRef<Record<string, number>>({});
+  const joinedNonceRef = useRef<string | null>(null);
   const advancingRef = useRef(false);
   const confirmedQuestionIds = useRef(new Set<string>());
   const evalPendingQidRef = useRef<string | null>(null);
@@ -583,7 +585,7 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
   const prevRanksRef = useRef<Record<string, number>>({});
   const lastVerdictRef = useRef<'correct' | 'incorrect' | 'missed' | null>(null);
   const prevQuizIndexRef = useRef<number>(quiz.current_question_index ?? -1);
-  const { firestore } = useFirebase();
+  const { firestore, auth } = useFirebase();
 
   const dismissRoundDelta = useCallback(() => {
     setRoundDelta(null);
@@ -594,10 +596,52 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
   }, []);
 
   useEffect(() => {
-    if (typeof participant?.violations_count === 'number') {
-      setLiveStrikeCount(participant.violations_count);
+    if (isTeacher || !quiz.id) return;
+    setSessionNonce(getOrCreateSessionNonce(quiz.id));
+  }, [isTeacher, quiz.id]);
+
+  // Register per-tab sessionNonce with /api/battle/join (keeps session_token HMAC signing untouched).
+  useEffect(() => {
+    if (
+      isTeacher ||
+      !user ||
+      !participant ||
+      participant.status === 'blocked' ||
+      participant.status === 'finished' ||
+      quiz.status !== 'live' ||
+      !sessionNonce ||
+      joinedNonceRef.current === sessionNonce
+    ) {
+      return;
     }
-  }, [participant?.violations_count]);
+    joinedNonceRef.current = sessionNonce;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const token = await auth.currentUser?.getIdToken();
+        if (!token || cancelled) return;
+        const sessionToken = getSessionToken(quiz.id);
+        const res = await fetch('/api/battle/join', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            quizId: quiz.id,
+            sessionNonce,
+            ...(sessionToken ? { sessionToken } : {}),
+          }),
+        });
+        if (!res.ok) {
+          joinedNonceRef.current = null;
+        }
+      } catch {
+        joinedNonceRef.current = null;
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [isTeacher, user, participant, quiz.id, quiz.status, sessionNonce, auth]);
 
   // Phase 107: governance config from quizzes/{quizId}/config/settings (defaults preserve current behavior)
   const [governance, setGovernance] = useState<{
@@ -680,11 +724,6 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
       router.push('/kicked');
     }
   }, [isTeacher, participant?.status, router]);
-  useEffect(() => {
-    if (!isTeacher && participant?.status === 'flagged') {
-      toast({ title: 'Flagged for Review', description: 'Your session has been flagged for Commander review due to repeated focus loss.', variant: 'destructive' });
-    }
-  }, [isTeacher, participant?.status, toast]);
 
   useEffect(() => {
     let mounted = true;
@@ -697,30 +736,6 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
     });
     return () => { mounted = false; qSub(); };
   }, [quiz.id, toast]);
-
-  // Commander-facing violation alerts. Lives here instead of the participant
-  // onSnapshot (removed — participants now flow down via props) so teacher
-  // notifications still work without a duplicate Firestore listener.
-  useEffect(() => {
-    if (!isTeacher) return;
-    allParticipants.forEach(p => {
-      if (p.user_id === quiz.created_by) return;
-      const prev = prevViolationsRef.current[p.user_id];
-      const curr = p.violations_count ?? 0;
-      if (prev === undefined) {
-        prevViolationsRef.current[p.user_id] = curr;
-        return;
-      }
-      if (curr > prev) {
-        toast({
-          title: p.status === 'blocked' ? 'Gladiator Blocked' : 'Malpractice Warning',
-          description: `${p.name || p.user_id.slice(0, 8)} — Violation #${curr}`,
-          variant: p.status === 'blocked' ? 'destructive' : 'default',
-        });
-      }
-      prevViolationsRef.current[p.user_id] = curr;
-    });
-  }, [allParticipants, isTeacher, quiz.created_by, toast]);
 
   const myQuestionOrder = independent ? (participant?.question_order ?? null) : null;
   const myIndex = myQuestionOrder
@@ -962,100 +977,94 @@ const tryAutoAdvance = useCallback(() => {
     if (!isTeacher || !firestore || independent) return;
     const qId = currentQuestion?.id;
     if (!qId || !quiz.id) return;
-    const subsRef = query(collection(firestore, 'quizzes', quiz.id, 'questions', qId, 'submissions'), limit(100));
+    const subsRef = query(collection(firestore, 'quizzes', quiz.id, 'questions', qId, 'submissions'));
     const unsub = onSnapshot(subsRef, (snap) => {
       setSubmittedCount(snap.docs.filter(d => d.data()?.selected_option !== undefined).length);
     });
     return () => { unsub(); };
   }, [isTeacher, currentQuestion?.id, quiz.id, firestore, independent]);
 
-  // Server-authoritative anti-cheat violation enforcement via POST /api/battle/anomaly.
-  // Never trusts client-supplied counts or statuses; updates UI strictly from server response.
-  const onMalpractice = useCallback(async (kind: ViolationKind = 'focus_loss') => {
-    if (isTeacher || !user || !participant || participant.status === 'blocked' || participant.status === 'flagged' || quiz.status !== 'live') return;
-    questionFocusLossRef.current += 1;
-    const now = Date.now();
-    if (now - lastViolationRef.current < VIOLATION_CLIENT_DEBOUNCE_MS) return;
-    lastViolationRef.current = now;
-    try {
-      const res = await battleService.reportViolation(quiz.id, {
-        kind,
-        questionId: currentQuestion?.id,
-      });
-      if (res.ignored) return;
-      if (typeof res.maxViolations === 'number' && res.maxViolations > 0) {
-        setMaxStrikes(res.maxViolations);
-      }
-      if (typeof res.violationsCount === 'number') {
-        setLiveStrikeCount(res.violationsCount);
-      }
-      if (res.debounced) return;
-
-      setViolationAlert({
-        kind,
-        count: res.violationsCount,
-        max: res.maxViolations || DEFAULT_MAX_VIOLATIONS,
-        action: res.action,
-        strictness: res.strictness,
-      });
-
-      if (res.status === 'blocked' || res.action === 'block') {
-        try {
-          sessionStorage.setItem('blocked_at', Date.now().toString());
-          sessionStorage.setItem('blocked_violations', String(res.violationsCount));
-        } catch {}
-        router.push('/kicked');
-        return;
-      }
-
-      if (res.status === 'flagged' || res.action === 'flag') {
+  // Visibility-only non-blocking integrity hook (no blur/copy/contextmenu/fullscreen strikes).
+  const { sessionSuperseded: sessionSupersededByHook, reportReconnect } = useBattleIntegrity({
+    quizId: quiz.id,
+    enabled:
+      quiz.status === 'live' &&
+      !isTeacher &&
+      Boolean(user) &&
+      Boolean(participant) &&
+      participant?.status !== 'blocked' &&
+      participant?.status !== 'finished',
+    sessionNonce: sessionNonce || null,
+    questionId: currentQuestion?.id ?? null,
+    onStatusChange: ({ integrityStatus, previousStatus }) => {
+      if (integrityStatus === previousStatus) return;
+      if (integrityStatus === 'REVIEW_YELLOW') {
+        questionFocusLossRef.current += 1;
         toast({
-          title: 'Flagged for Review',
-          description: `${VIOLATION_LABELS[kind]} (${res.violationsCount}/${res.maxViolations}) — Commander notified.`,
-          variant: 'destructive',
+          title: 'Focus Notice',
+          description: 'Extended time away from the battle tab was noted for review. You can keep answering.',
         });
-      } else {
-        const consequence =
-          res.strictness === 'auto_flag'
-            ? 'Next violation flags your session for review.'
-            : 'Next violation disqualifies you.';
+      } else if (integrityStatus === 'HIGH_RISK_RED') {
+        questionFocusLossRef.current += 1;
         toast({
-          title: `Violation ${res.violationsCount}/${res.maxViolations}`,
-          description: `${VIOLATION_LABELS[kind]}. ${consequence}`,
-          variant: 'destructive',
+          title: 'Integrity Review Notice',
+          description: 'Repeated extended away-from-tab events were recorded. Your Commander will review after the battle.',
         });
       }
-    } catch {
-      toast({ variant: 'destructive', title: 'Integrity Check Error', description: 'Failed to record violation event.' });
-    }
-  }, [isTeacher, user, quiz.id, quiz.status, participant, currentQuestion?.id, router, toast]);
+    },
+    onSessionSuperseded: () => {
+      setSessionSupersededByApi(true);
+    },
+  });
+  const isSessionSuperseded = sessionSupersededByHook || sessionSupersededByApi;
 
-  usePageFocusChange(onMalpractice, quiz.status === 'live' && !isTeacher);
-
-  useEffect(() => {
-    if (isTeacher || participant?.status === 'blocked') return;
-    const handleContextMenu = (e: Event) => {
-      e.preventDefault();
-      if (quiz.status === 'live') void onMalpractice('context_menu');
-    };
-    const handleCopyOrCut = (e: Event) => {
-      e.preventDefault();
-      if (quiz.status === 'live') void onMalpractice('copy_attempt');
-    };
-    const handlePaste = (e: Event) => {
-      e.preventDefault();
-    };
-    document.addEventListener('contextmenu', handleContextMenu);
-    document.addEventListener('copy', handleCopyOrCut);
-    document.addEventListener('cut', handleCopyOrCut);
-    document.addEventListener('paste', handlePaste);
-    return () => {
-      document.removeEventListener('contextmenu', handleContextMenu);
-      document.removeEventListener('copy', handleCopyOrCut);
-      document.removeEventListener('cut', handleCopyOrCut);
-      document.removeEventListener('paste', handlePaste);
-    };
-  }, [isTeacher, participant?.status, quiz.status, onMalpractice]);
+  const submitSignedAnswer = useCallback(
+    async (questionId: string, canonicalOption: number): Promise<'ok' | 'superseded'> => {
+      if (!user) throw new Error('Not authenticated');
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) throw new Error('Not authenticated');
+      const sessionToken = getSessionToken(quiz.id);
+      if (!sessionToken) throw new Error('Battle session token missing — please rejoin the battle');
+      const nonce = generateSubmissionNonce();
+      const clientTime = Date.now();
+      const signature = await hmacHex(
+        submissionKey(sessionToken, user.id, quiz.id),
+        canonicalSubmissionPayload({
+          quizId: quiz.id,
+          questionId,
+          selectedOption: canonicalOption,
+          nonce,
+          clientTime,
+        }),
+      );
+      const res = await fetch('/api/battle/submit', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          quizId: quiz.id,
+          questionId,
+          selectedOption: canonicalOption,
+          nonce,
+          clientTime,
+          signature,
+          ...(sessionNonce ? { sessionNonce } : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+      if (res.status === 409 && data.code === 'SESSION_SUPERSEDED') {
+        setSessionSupersededByApi(true);
+        return 'superseded';
+      }
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to submit answer');
+      }
+      return 'ok';
+    },
+    [auth, quiz.id, sessionNonce, user],
+  );
 
   // Reset per-question behavioral telemetry counters whenever the active question changes.
   useEffect(() => {
@@ -1087,15 +1096,6 @@ const tryAutoAdvance = useCallback(() => {
     };
   }, [isTeacher, quiz.status, currentQuestion?.id]);
 
-  useEffect(() => {
-    if (quiz.status !== 'live' || isTeacher) return;
-    const onFullscreen = () => {
-      if (!document.fullscreenElement) void onMalpractice('fullscreen_exit');
-    };
-    document.addEventListener('fullscreenchange', onFullscreen);
-    return () => document.removeEventListener('fullscreenchange', onFullscreen);
-  }, [quiz.status, isTeacher, onMalpractice]);
-
   const handleAnswerSubmit = async (idx: number) => {
     const qId = currentQuestion?.id;
     // Phase 107: timer-initialization race — timeLeft is 0 for ~200ms before
@@ -1108,7 +1108,7 @@ const tryAutoAdvance = useCallback(() => {
       const now = Date.now() + offsetRef.current;
       return now >= deadline;
     })();
-    if (!qId || hasAnswered || isTeacher || !user || !participant || isExpired || quiz.status !== 'live' || participant.status === 'blocked' || participant.status === 'flagged' || isAdvancing) return;
+    if (!qId || hasAnswered || isTeacher || !user || !participant || isExpired || quiz.status !== 'live' || participant.status === 'blocked' || isAdvancing) return;
     if (confirmedQuestionIds.current.has(qId)) return;
     const canonicalOption = displayToCanonicalOption(qId, idx);
     const pendingKey = `quorena_pending_submit_${quiz.id}_${user.id}`;
@@ -1129,12 +1129,16 @@ const tryAutoAdvance = useCallback(() => {
     setSelectedAnswer(idx);
     setAnswerSynced(false);
     try {
-      await submissionService.submitAnswer({
-        quiz_id: quiz.id,
-        question_id: qId,
-        user_id: user.id,
-        selected_option: canonicalOption,
-      });
+      const submitOutcome = await submitSignedAnswer(qId, canonicalOption);
+      if (submitOutcome === 'superseded') {
+        setHasAnswered(false);
+        setSelectedAnswer(null);
+        toast({
+          title: 'Session Moved',
+          description: 'This battle session is now active in another tab or device.',
+        });
+        return;
+      }
       try { localStorage.removeItem(pendingKey); } catch {}
       setAnswerSynced(true);
       confirmedQuestionIds.current.add(qId);
@@ -1178,6 +1182,7 @@ const tryAutoAdvance = useCallback(() => {
     if (isTeacher || !user) return;
     const pendingKey = `quorena_pending_submit_${quiz.id}_${user.id}`;
     const flushPending = async () => {
+      void reportReconnect();
       let raw: string | null = null;
       try { raw = localStorage.getItem(pendingKey); } catch {}
       if (!raw) return;
@@ -1188,12 +1193,8 @@ const tryAutoAdvance = useCallback(() => {
           return;
         }
         if (currentQuestion?.id !== queued.qId || quiz.status !== 'live') return;
-        await submissionService.submitAnswer({
-          quiz_id: quiz.id,
-          question_id: queued.qId,
-          user_id: user.id,
-          selected_option: queued.canonicalOption,
-        });
+        const submitOutcome = await submitSignedAnswer(queued.qId, queued.canonicalOption);
+        if (submitOutcome === 'superseded') return;
         localStorage.removeItem(pendingKey);
         confirmedQuestionIds.current.add(queued.qId);
         setSelectedAnswer(canonicalToDisplayOption(queued.qId, queued.canonicalOption));
@@ -1209,7 +1210,7 @@ const tryAutoAdvance = useCallback(() => {
     };
     window.addEventListener('online', flushPending);
     return () => window.removeEventListener('online', flushPending);
-  }, [isTeacher, user, quiz.id, quiz.status, currentQuestion?.id, independent, canonicalToDisplayOption]);
+  }, [isTeacher, user, quiz.id, quiz.status, currentQuestion?.id, independent, canonicalToDisplayOption, reportReconnect, submitSignedAnswer]);
 
   useEffect(() => {
     if (independent && !isTeacher && currentQuestion && quiz.status === 'live' && participant?.status === 'playing') {
@@ -1441,38 +1442,29 @@ const tryAutoAdvance = useCallback(() => {
         </DialogPrimitive.Portal>
       </DialogPrimitive.Root>
 
-      {violationAlert && !isTeacher && participant?.status !== 'blocked' && (
+      {isSessionSuperseded && !isTeacher && participant?.status !== 'blocked' && (
         <div
-          className="mb-4 flex items-center gap-3 w-full max-w-4xl rounded-[12px] border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-sm shadow-elevation-small animate-round-pill"
-          role="alert"
-          aria-live="assertive"
-          data-testid="violation-alert"
+          className="mb-4 flex items-center gap-3 w-full max-w-4xl rounded-[12px] border border-warning/40 bg-warning/10 px-4 py-2.5 text-sm shadow-elevation-small"
+          role="status"
+          aria-live="polite"
+          data-testid="session-superseded-banner"
         >
-          <ShieldAlert className="w-4 h-4 text-destructive shrink-0" aria-hidden="true" />
+          <ShieldAlert className="w-4 h-4 text-warning shrink-0" aria-hidden="true" />
           <div className="min-w-0 flex-1">
-            <span className="font-semibold text-destructive">
-              {violationAlert.action === 'flag'
-                ? `Flagged (${violationAlert.count}/${violationAlert.max})`
-                : `Violation ${violationAlert.count}/${violationAlert.max}`}
-            </span>
-            <span className="mx-1.5 text-muted-foreground">·</span>
-            <span className="text-foreground font-medium">{VIOLATION_LABELS[violationAlert.kind]}</span>
+            <span className="font-semibold text-warning">Session moved to another tab or device</span>
             <p className="text-xs text-muted-foreground mt-0.5">
-              {violationAlert.action === 'flag'
-                ? 'Repeated integrity violations detected. A Commander has been notified to review your session.'
-                : violationAlert.strictness === 'auto_flag'
-                  ? 'Stay in the arena — the next violation flags your session for Commander review.'
-                  : 'Stay in the arena — the next violation disqualifies you.'}
+              Another tab or device joined this battle for your account. Continue from the active session or reload this page to take over.
             </p>
           </div>
-          <button
+          <Button
             type="button"
-            onClick={() => setViolationAlert(null)}
-            aria-label="Dismiss violation notice"
-            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            variant="outline"
+            size="sm"
+            className="h-7 px-2.5 text-xs shrink-0"
+            onClick={() => window.location.reload()}
           >
-            <X className="w-4 h-4" aria-hidden="true" />
-          </button>
+            Reload
+          </Button>
         </div>
       )}
 
@@ -1608,15 +1600,6 @@ const tryAutoAdvance = useCallback(() => {
                   <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2.5 py-0.5 text-[10px] font-semibold text-primary">
                     <Sparkles className="w-3 h-3" aria-hidden="true" />
                     Adaptive CAT{typeof participant?.cat_theta === 'number' ? ` · θ ${participant.cat_theta >= 0 ? '+' : ''}${participant.cat_theta.toFixed(2)}` : ''}
-                  </span>
-                )}
-                {!isTeacher && liveStrikeCount > 0 && (
-                  <span
-                    className="inline-flex items-center gap-1 rounded-full bg-destructive/15 border border-destructive/30 px-2.5 py-0.5 text-[10px] font-semibold text-destructive tabular-nums"
-                    data-testid="strike-badge"
-                  >
-                    <ShieldAlert className="w-3 h-3" aria-hidden="true" />
-                    Strikes {liveStrikeCount}/{maxStrikes}
                   </span>
                 )}
                 <div className="flex gap-1" aria-hidden="true">

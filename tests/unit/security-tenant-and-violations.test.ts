@@ -224,13 +224,13 @@ test('resolveViolationOutcome maps warn_only and auto_flag thresholds determinis
   });
 });
 
-test('POST /api/battle/anomaly direct violation mode enforces debounced transactional strikes and strictness actions', async () => {
+test('POST /api/battle/anomaly enforces non-blocking visibility risk budget, ignores legacy strikes, and never auto-blocks', async () => {
   resetState();
   activeTokens.set('glad-tok', { uid: 'g1', email: 'g1@college.edu', role: 'gladiator' });
   await activeDb.collection('users').doc('g1').set({ role: 'gladiator', email: 'g1@college.edu' });
 
-  // Setup warn_only live arena
-  await activeDb.collection('quizzes').doc('QWARN1').set({ status: 'live', created_by: 'cmd1' });
+  // Setup live arena
+  await activeDb.collection('quizzes').doc('QWARN1').set({ status: 'live', created_by: 'cmd1', participantCount: 10 });
   await activeDb.collection('quizzes/QWARN1/config').doc('settings').set({
     governance_config: { anti_cheat_strictness: 'warn_only' },
   });
@@ -250,74 +250,94 @@ test('POST /api/battle/anomaly direct violation mode enforces debounced transact
   );
   assert.equal(badRes.status, 400);
 
-  // Strike 1 -> warn (1/2)
-  const s1Res = await anomalyRoute.POST(
+  // Legacy noisy strike kinds are ignored cleanly without kicking or scoring
+  const legacyRes = await anomalyRoute.POST(
     new NextRequest('https://knowledge-arena.vercel.app/api/battle/anomaly', {
       method: 'POST',
       headers: { Authorization: 'Bearer glad-tok', 'content-type': 'application/json' },
-      body: JSON.stringify({ quizId: 'QWARN1', kind: 'tab_switch', questionId: 'q1' }),
+      body: JSON.stringify({ quizId: 'QWARN1', kind: 'window_blur', questionId: 'q1' }),
     }),
   );
-  assert.equal(s1Res.status, 200);
-  const s1 = await s1Res.json();
-  assert.equal(s1.violationsCount, 1);
-  assert.equal(s1.maxViolations, 2);
-  assert.equal(s1.action, 'warn');
-  assert.equal(s1.status, 'playing');
-  assert.equal(s1.debounced, false);
+  assert.equal(legacyRes.status, 200);
+  const legacy = await legacyRes.json();
+  assert.equal(legacy.ignored, true);
+  assert.equal(legacy.action, 'none');
 
-  // Immediate duplicate blur within debounce window -> debounced, stays 1/2
-  const dupRes = await anomalyRoute.POST(
+  // HIDDEN_START followed by >15s HIDDEN_END scores +3 (non-blocking, status stays playing)
+  const startRes = await anomalyRoute.POST(
     new NextRequest('https://knowledge-arena.vercel.app/api/battle/anomaly', {
       method: 'POST',
       headers: { Authorization: 'Bearer glad-tok', 'content-type': 'application/json' },
-      body: JSON.stringify({ quizId: 'QWARN1', kind: 'window_blur' }),
+      body: JSON.stringify({ quizId: 'QWARN1', eventType: 'HIDDEN_START', questionId: 'q1' }),
     }),
   );
-  const dup = await dupRes.json();
-  assert.equal(dup.debounced, true);
-  assert.equal(dup.violationsCount, 1);
-  assert.equal(dup.status, 'playing');
+  assert.equal(startRes.status, 200);
 
-  // Move last_violation_at outside debounce window -> strike 2 blocks in warn_only
   await activeDb.collection('quizzes/QWARN1/participants').doc('g1').update({
-    last_violation_at: Date.now() - 5000,
+    integrity_state: {
+      riskScore: 0,
+      status: 'ACTIVE',
+      lastScoredAtMs: null,
+      hiddenAtMs: Date.now() - 20_000,
+      events: [],
+    },
   });
-  const s2Res = await anomalyRoute.POST(
+  const end1Res = await anomalyRoute.POST(
     new NextRequest('https://knowledge-arena.vercel.app/api/battle/anomaly', {
       method: 'POST',
       headers: { Authorization: 'Bearer glad-tok', 'content-type': 'application/json' },
-      body: JSON.stringify({ quizId: 'QWARN1', kind: 'fullscreen_exit' }),
+      body: JSON.stringify({ quizId: 'QWARN1', eventType: 'HIDDEN_END', questionId: 'q1' }),
     }),
   );
-  const s2 = await s2Res.json();
-  assert.equal(s2.violationsCount, 2);
-  assert.equal(s2.action, 'block');
-  assert.equal(s2.status, 'blocked');
+  const end1 = await end1Res.json();
+  assert.equal(end1.riskScore, 3);
+  assert.equal(end1.integrityStatus, 'ACTIVE');
+  assert.equal(end1.status, 'playing');
 
-  // auto_flag mode flags on strike 2
-  await activeDb.collection('quizzes').doc('QFLAG1').set({ status: 'live', created_by: 'cmd1' });
-  await activeDb.collection('quizzes/QFLAG1/config').doc('settings').set({
-    governance_config: { anti_cheat_strictness: 'auto_flag' },
+  // Immediate repeat within 30s cooldown logs cooledDown=true and adds +0
+  await activeDb.collection('quizzes/QWARN1/participants').doc('g1').update({
+    integrity_state: {
+      riskScore: 3,
+      status: 'ACTIVE',
+      lastScoredAtMs: Date.now() - 5_000,
+      hiddenAtMs: Date.now() - 20_000,
+      events: [],
+    },
   });
-  await activeDb.collection('quizzes/QFLAG1/participants').doc('g1').set({
-    user_id: 'g1',
-    status: 'playing',
-    violations_count: 1,
-    last_violation_at: Date.now() - 5000,
-  });
-  const flagRes = await anomalyRoute.POST(
+  const cooledRes = await anomalyRoute.POST(
     new NextRequest('https://knowledge-arena.vercel.app/api/battle/anomaly', {
       method: 'POST',
       headers: { Authorization: 'Bearer glad-tok', 'content-type': 'application/json' },
-      body: JSON.stringify({ quizId: 'QFLAG1', kind: 'tab_switch' }),
+      body: JSON.stringify({ quizId: 'QWARN1', eventType: 'HIDDEN_END' }),
     }),
   );
-  const flagged = await flagRes.json();
-  assert.equal(flagged.violationsCount, 2);
-  assert.equal(flagged.action, 'flag');
-  assert.equal(flagged.status, 'flagged');
-  assert.equal(flagged.strictness, 'auto_flag');
+  const cooled = await cooledRes.json();
+  assert.equal(cooled.cooledDown, true);
+  assert.equal(cooled.riskScore, 3);
+  assert.equal(cooled.status, 'playing');
+
+  // After 30s cooldown, another >15s hide reaches riskScore=6 -> HIGH_RISK_RED mapped to flagged (NEVER blocked)
+  await activeDb.collection('quizzes/QWARN1/participants').doc('g1').update({
+    integrity_state: {
+      riskScore: 3,
+      status: 'ACTIVE',
+      lastScoredAtMs: Date.now() - 35_000,
+      hiddenAtMs: Date.now() - 20_000,
+      events: [],
+    },
+  });
+  const end2Res = await anomalyRoute.POST(
+    new NextRequest('https://knowledge-arena.vercel.app/api/battle/anomaly', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer glad-tok', 'content-type': 'application/json' },
+      body: JSON.stringify({ quizId: 'QWARN1', eventType: 'HIDDEN_END' }),
+    }),
+  );
+  const end2 = await end2Res.json();
+  assert.equal(end2.riskScore, 6);
+  assert.equal(end2.integrityStatus, 'HIGH_RISK_RED');
+  assert.equal(end2.status, 'flagged');
+  assert.notEqual(end2.status, 'blocked');
 });
 
 test('POST /api/auth/activate-invite fails closed on missing expiresAt, enforces domain lock, and stores invitedBy', async () => {

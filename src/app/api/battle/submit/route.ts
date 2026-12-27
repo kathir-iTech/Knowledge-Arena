@@ -32,6 +32,7 @@ const MAX_OPTION_INDEX = 3;
 interface ParticipantData {
   status?: string;
   session_token?: string;
+  session_nonce?: string;
   question_order?: string[];
   current_question_index?: number;
 }
@@ -47,6 +48,15 @@ function safeEqual(hexA: string, hexB: string): boolean {
   return timingSafeEqual(Buffer.from(hexA, 'hex'), Buffer.from(hexB, 'hex'));
 }
 
+function parseOptionalSessionNonce(raw: unknown): { value?: string; invalid: boolean } {
+  if (raw === undefined || raw === null) return { invalid: false };
+  if (typeof raw !== 'string') return { invalid: true };
+  const trimmed = raw.trim();
+  if (!trimmed) return { invalid: false };
+  if (trimmed.length < 8 || trimmed.length > 128) return { invalid: true };
+  return { value: trimmed, invalid: false };
+}
+
 export async function POST(req: NextRequest) {
   const originBlock = assertTrustedOrigin(req);
   if (originBlock) return originBlock;
@@ -57,17 +67,22 @@ export async function POST(req: NextRequest) {
     const rateLimitResponse = await enforceRateLimit(`battle:submit:${auth.uid}`, Limits.BATTLE_ACTION_PER_USER);
     if (rateLimitResponse) return rateLimitResponse;
 
-    const body = await req.json().catch(() => ({}));
+    const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     const quizId = typeof body.quizId === 'string' ? body.quizId.trim() : '';
     const questionId = typeof body.questionId === 'string' ? body.questionId.trim() : '';
     const selectedOption = body.selectedOption;
     const nonce = typeof body.nonce === 'string' ? body.nonce.trim() : '';
     const clientTime = body.clientTime;
     const signature = typeof body.signature === 'string' ? body.signature.trim() : '';
+    const parsedSessionNonce = parseOptionalSessionNonce(body.sessionNonce);
 
     if (!quizId || !questionId) {
       return NextResponse.json({ error: 'Missing quizId or questionId' }, { status: 400 });
     }
+    if (parsedSessionNonce.invalid) {
+      return NextResponse.json({ error: 'Invalid sessionNonce' }, { status: 400 });
+    }
+    const sessionNonce = parsedSessionNonce.value;
     if (
       typeof selectedOption !== 'number' ||
       !Number.isInteger(selectedOption) ||
@@ -117,6 +132,17 @@ export async function POST(req: NextRequest) {
     if (participant.status === PS_FINISHED) {
       return NextResponse.json({ error: 'You have already finished this battle' }, { status: 409 });
     }
+    if (
+      sessionNonce &&
+      typeof participant.session_nonce === 'string' &&
+      participant.session_nonce.length > 0 &&
+      participant.session_nonce !== sessionNonce
+    ) {
+      return NextResponse.json(
+        { error: 'Session moved to another tab or device', code: 'SESSION_SUPERSEDED' },
+        { status: 409 },
+      );
+    }
 
     const sessionToken = typeof participant.session_token === 'string' ? participant.session_token : '';
     if (!sessionToken) {
@@ -158,6 +184,14 @@ export async function POST(req: NextRequest) {
       if (partData.status === PS_BLOCKED) throw new Error('blocked from this arena');
       if (partData.status === PS_FINISHED) {
         return { code: 'finished' as const, alreadySubmitted: false };
+      }
+      if (
+        sessionNonce &&
+        typeof partData.session_nonce === 'string' &&
+        partData.session_nonce.length > 0 &&
+        partData.session_nonce !== sessionNonce
+      ) {
+        return { code: 'superseded' as const, alreadySubmitted: false };
       }
 
       if (subSnap.exists) {
@@ -208,6 +242,12 @@ export async function POST(req: NextRequest) {
 
     if (outcome.code === 'finished') {
       return NextResponse.json({ error: 'You have already finished this battle' }, { status: 409 });
+    }
+    if (outcome.code === 'superseded') {
+      return NextResponse.json(
+        { error: 'Session moved to another tab or device', code: 'SESSION_SUPERSEDED' },
+        { status: 409 },
+      );
     }
     if (outcome.code === 'wrong-question') {
       logSecurityViolation(auth.uid, 'submission_wrong_question', `quiz=${quizId} question=${questionId}`, {

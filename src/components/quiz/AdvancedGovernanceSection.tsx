@@ -136,11 +136,11 @@ export function AdvancedGovernanceSection({ value, onChange, className }: Advanc
               <Select value={value.antiCheatStrictness} onValueChange={(v) => onChange({ ...value, antiCheatStrictness: v as AntiCheatStrictness })}>
                 <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="warn_only">Standard (warn → block) — warn on 1st violation, block on 2nd</SelectItem>
-                  <SelectItem value="auto_flag">Auto-flag (warn → review) — warn on 1st violation, flag for Commander review on 2nd</SelectItem>
+                  <SelectItem value="warn_only">Standard (visibility risk budget) — tracks extended away-from-tab events (4+ review, 6+ flagged), never auto-kicks</SelectItem>
+                  <SelectItem value="auto_flag">Review Assist (risk budget + telemetry) — flags high-risk sessions and behavioral anomalies for Commander review, never auto-kicks</SelectItem>
                 </SelectContent>
               </Select>
-              <p className="text-xs text-muted-foreground">How repeated focus-loss violations are handled (default keeps legacy warn_only key for compatibility)</p>
+              <p className="text-xs text-muted-foreground">Non-blocking visibility-only policy with a 30s cooldown and room-wide outage guard (preserves legacy warn_only / auto_flag keys for compatibility)</p>
             </div>
           </div>
         </CardContent>

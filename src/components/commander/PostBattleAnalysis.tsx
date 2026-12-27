@@ -7,11 +7,44 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Textarea } from '@/components/ui/textarea';
+import { Label } from '@/components/ui/label';
+import {
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
+  SheetDescription,
+} from '@/components/ui/sheet';
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+  DialogFooter,
+} from '@/components/ui/dialog';
 import { LoadingScreen } from '@/components/LoadingScreen';
-import { Download, BarChart3, Clock, Target, TrendingUp, Users, ShieldAlert, Shield } from 'lucide-react';
+import {
+  Download,
+  BarChart3,
+  Clock,
+  Target,
+  TrendingUp,
+  Users,
+  ShieldAlert,
+  Shield,
+  History,
+  AlertTriangle,
+  Loader2,
+  Activity,
+} from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { BattleReplay } from '@/components/battle/BattleReplay';
 import { MathText } from '@/components/quiz/MathFormula';
+import { BattleExportMenu } from '@/components/commander/BattleExportMenu';
+import type { IntegrityEventRecord, IntegrityStatus } from '@/lib/integrity/stateMachine';
+import type { ForensicsResult } from '@/lib/integrity/forensics';
 
 interface BreakdownItem {
   questionId: string;
@@ -34,6 +67,17 @@ interface EngagementItem {
   anomalyFlagsCount?: number;
   violationsCount?: number;
   squadName?: string | null;
+  riskScore?: number;
+  integrityStatus?: IntegrityStatus;
+}
+
+interface IntegritySummaryItem {
+  riskScore: number;
+  integrityStatus: IntegrityStatus;
+  events?: IntegrityEventRecord[];
+  invalidatedRationale?: string | null;
+  invalidatedBy?: string | null;
+  invalidatedAt?: number | null;
 }
 
 interface AnalysisSquadStanding {
@@ -50,6 +94,9 @@ interface AnalysisData {
   title: string;
   questionBreakdown: BreakdownItem[];
   engagement: EngagementItem[];
+  canManageIntegrity?: boolean;
+  integritySummary?: Record<string, IntegritySummaryItem>;
+  forensics?: ForensicsResult;
   squadStandings?: AnalysisSquadStanding[];
   detailed: Array<{
     gladiatorId?: string;
@@ -65,10 +112,49 @@ interface AnalysisData {
   participants: number;
 }
 
+const INTEGRITY_EVENT_LABELS: Record<IntegrityEventRecord['type'], string> = {
+  HIDDEN_START: 'Left tab',
+  HIDDEN_END: 'Returned to tab',
+  PAGE_HIDE: 'Page hidden / backgrounded',
+  RECONNECT_SAME_NONCE: 'Reconnected (same tab)',
+  SESSION_SUPERSEDED: 'Session opened elsewhere',
+};
+
+const INTEGRITY_STATUS_META: Record<
+  IntegrityStatus,
+  { label: string; badgeClass: string }
+> = {
+  ACTIVE: {
+    label: 'Active',
+    badgeClass: 'border-border/50 text-muted-foreground',
+  },
+  REVIEW_YELLOW: {
+    label: 'Review',
+    badgeClass: 'border-warning/40 bg-warning/10 text-warning',
+  },
+  HIGH_RISK_RED: {
+    label: 'High Risk',
+    badgeClass: 'border-destructive/40 bg-destructive/10 text-destructive',
+  },
+  COMMANDER_INVALIDATED: {
+    label: 'Invalidated',
+    badgeClass: 'border-destructive/60 bg-destructive/15 text-destructive',
+  },
+};
+
 const PostBattleCharts = dynamic(
   () => import('./PostBattleCharts').then(m => ({ default: m.PostBattleCharts })),
   { ssr: false, loading: () => <LoadingScreen /> }
 );
+
+function formatTimestamp(ms: number | null | undefined): string {
+  if (!ms || !Number.isFinite(ms)) return '—';
+  try {
+    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  } catch {
+    return String(ms);
+  }
+}
 
 export function PostBattleAnalysis({ quizId }: { quizId: string }) {
   const { auth } = useFirebase();
@@ -76,6 +162,10 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
   const [data, setData] = useState<AnalysisData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [timelineUid, setTimelineUid] = useState<string | null>(null);
+  const [invalidateTarget, setInvalidateTarget] = useState<{ uid: string; name: string } | null>(null);
+  const [rationale, setRationale] = useState('');
+  const [isInvalidating, setIsInvalidating] = useState(false);
 
   useEffect(() => {
     if (!auth.currentUser) return;
@@ -120,6 +210,85 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
     }
   };
 
+  const handleInvalidateAttempt = async () => {
+    if (!invalidateTarget) return;
+    const trimmed = rationale.trim();
+    if (trimmed.length < 10 || trimmed.length > 500) {
+      toast({
+        variant: 'destructive',
+        title: 'Rationale required',
+        description: 'Enter between 10 and 500 characters explaining the review decision.',
+      });
+      return;
+    }
+    setIsInvalidating(true);
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) throw new Error('Not signed in');
+      const res = await fetch('/api/battle/invalidate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          quizId,
+          participantUid: invalidateTarget.uid,
+          rationale: trimmed,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        invalidatedAt?: number;
+        invalidatedBy?: string;
+        rationale?: string;
+      };
+      if (!res.ok) {
+        throw new Error(json.error || `Failed (${res.status})`);
+      }
+
+      const targetUid = invalidateTarget.uid;
+      setData((prev) => {
+        if (!prev) return prev;
+        const prevSummary = prev.integritySummary?.[targetUid];
+        return {
+          ...prev,
+          engagement: prev.engagement.map((g) =>
+            g.gladiatorId === targetUid
+              ? { ...g, integrityStatus: 'COMMANDER_INVALIDATED' }
+              : g
+          ),
+          integritySummary: {
+            ...(prev.integritySummary ?? {}),
+            [targetUid]: {
+              riskScore: prevSummary?.riskScore ?? 0,
+              integrityStatus: 'COMMANDER_INVALIDATED',
+              events: prevSummary?.events ?? [],
+              invalidatedRationale: json.rationale ?? trimmed,
+              invalidatedBy: json.invalidatedBy ?? null,
+              invalidatedAt: json.invalidatedAt ?? Date.now(),
+            },
+          },
+        };
+      });
+
+      toast({
+        title: 'Attempt Invalidated',
+        description: `${invalidateTarget.name}'s attempt has been marked as invalidated with audit rationale.`,
+      });
+      setInvalidateTarget(null);
+      setRationale('');
+    } catch (e) {
+      toast({
+        variant: 'destructive',
+        title: 'Invalidation failed',
+        description: e instanceof Error ? e.message : 'Unknown error',
+      });
+    } finally {
+      setIsInvalidating(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="space-y-4">
@@ -141,7 +310,6 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
   }
   if (!data) return null;
 
-  // Prepare chart data: per-question view vs per-gladiator progression
   const questionChartData = data.questionBreakdown.map((q, idx) => ({
     name: `Q${idx + 1}`,
     correct: q.correctCount,
@@ -149,7 +317,6 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
     avgTime: q.avgTimeSec,
   }));
 
-  // Engagement chart: line per gladiator
   const maxQuestions = data.questionBreakdown.length;
   const engagementChartData = Array.from({ length: maxQuestions }, (_, qIdx) => {
     const row: Record<string, string | number> = { question: `Q${qIdx + 1}` };
@@ -161,6 +328,14 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
 
   const colors = ['#6366f1', '#f59e0b', '#10b981', '#ef4444', '#8b5cf6', '#06b6d4', '#f97316'];
 
+  const activeTimelineParticipant = timelineUid
+    ? data.engagement.find((g) => g.gladiatorId === timelineUid) ?? null
+    : null;
+  const activeTimelineSummary = timelineUid
+    ? data.integritySummary?.[timelineUid] ?? null
+    : null;
+  const trimmedRationaleLen = rationale.trim().length;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
@@ -170,9 +345,12 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
           </h2>
           <p className="text-sm text-muted-foreground">{data.title} — {data.participants} gladiator(s), {data.questionBreakdown.length} question(s)</p>
         </div>
-        <Button variant="outline" size="sm" onClick={handleExportCSV}>
-          <Download className="w-4 h-4 mr-2" /> Export Detailed CSV
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={handleExportCSV}>
+            <Download className="w-4 h-4 mr-2" /> Export Detailed CSV
+          </Button>
+          <BattleExportMenu quizId={quizId} />
+        </div>
       </div>
 
       <Suspense fallback={<LoadingScreen />}>
@@ -184,9 +362,6 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
         />
       </Suspense>
 
-      {/* Read-only question-step replay: State(t) over question order using the
-          already-fetched breakdown + engagement + detailed rows. No new reads,
-          no writes — synthetic per-question timestamps only order the slider. */}
       <BattleReplay
         questions={data.questionBreakdown.map(q => ({
           id: q.questionId,
@@ -219,8 +394,6 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
             return {
               questionId: q.questionId,
               selectedOption: optIdx >= 0 ? optIdx : null,
-              // Synthetic ordering stamp: question order + stable per-gladiator
-              // offset so the time slider steps through answers deterministically.
               submittedAt: (qi + 1) * 60000 + (gi % 10) * 100,
             };
           }),
@@ -229,6 +402,81 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
         engagement={data.engagement}
         title="Battle Replay (question-step)"
       />
+
+      {/* Advisory Statistical Forensics (creator / executive only) */}
+      {data.forensics && (
+        <Card className="border-warning/30">
+          <CardHeader className="pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle className="text-base flex items-center gap-2">
+                <Activity className="w-4 h-4 text-warning" aria-hidden="true" /> Advisory Statistical Forensics
+              </CardTitle>
+              <Badge variant="outline" className="text-[10px] border-warning/40 text-warning">
+                Advisory Only
+              </Badge>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Statistical signals highlight patterns for human review and are never proof of misconduct.
+            </p>
+          </CardHeader>
+          <CardContent className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            <div className="rounded-[10px] border border-border/40 bg-muted/20 p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold">Person-Speed Log-RT Residuals</span>
+                <Badge variant="outline" className="text-[10px] h-4">
+                  {data.forensics.personSpeedFlags.length} signal(s)
+                </Badge>
+              </div>
+              {!data.forensics.personSpeedEvaluated ? (
+                <p className="text-muted-foreground">{data.forensics.personSpeedSkipReason || 'Insufficient sample size.'}</p>
+              ) : data.forensics.personSpeedFlags.length === 0 ? (
+                <p className="text-muted-foreground">No extreme speed outliers (z &lt; -2.33 with 3+ correct items).</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {data.forensics.personSpeedFlags.map((flag) => (
+                    <div key={flag.uid} className="flex items-center justify-between rounded-[8px] border border-warning/25 bg-background px-2.5 py-1.5">
+                      <span className="font-medium truncate">{flag.name}</span>
+                      <span className="font-mono text-warning shrink-0 ml-2">
+                        z={flag.zScore.toFixed(2)} · {flag.correctCount} right · {Math.round(flag.meanCorrectRtMs / 1000)}s avg
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-[10px] border border-border/40 bg-muted/20 p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold">K2 Wrong-Answer Matching (BH-FDR q &lt; 0.05)</span>
+                <Badge variant="outline" className="text-[10px] h-4">
+                  {data.forensics.k2Pairs.length} pair(s)
+                </Badge>
+              </div>
+              {!data.forensics.k2Evaluated ? (
+                <p className="text-muted-foreground">{data.forensics.k2SkipReason || 'Insufficient question count.'}</p>
+              ) : data.forensics.k2Pairs.length === 0 ? (
+                <p className="text-muted-foreground">
+                  No statistically unusual wrong-answer overlap across {data.forensics.k2TestedPairs} tested pair(s).
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {data.forensics.k2Pairs.map((pair) => (
+                    <div key={`${pair.uidA}_${pair.uidB}`} className="flex flex-col gap-0.5 rounded-[8px] border border-warning/25 bg-background px-2.5 py-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium truncate">{pair.nameA} &amp; {pair.nameB}</span>
+                        <span className="font-mono text-warning shrink-0">q={pair.qValue.toExponential(2)}</span>
+                      </div>
+                      <span className="text-[11px] text-muted-foreground">
+                        {pair.matchedWrongItems}/{pair.sharedWrongItems} shared wrong matched (exp {pair.expectedMatches.toFixed(1)})
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {/* Question-by-question breakdown details */}
       <Card>
@@ -288,30 +536,85 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
           {data.engagement.length === 0 ? (
             <p className="text-sm text-muted-foreground">No gladiator data.</p>
           ) : (
-            <div className="mt-4 grid grid-cols-2 sm:grid-cols-3 gap-2">
-              {data.engagement.map(g => (
-                <div key={g.gladiatorId} className="p-2.5 rounded-[10px] bg-muted/20 border border-border/30 space-y-1">
-                  <div className="flex items-center justify-between gap-1.5">
-                    <p className="text-xs font-medium truncate">{g.name}</p>
-                    {g.squadName && (
-                      <Badge variant="outline" className="text-[9px] h-4 px-1.5 border-primary/30 text-primary truncate max-w-[80px]">
-                        <Shield className="w-2.5 h-2.5 mr-0.5 shrink-0" aria-hidden="true" />
-                        {g.squadName}
-                      </Badge>
+            <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {data.engagement.map(g => {
+                const summary = data.integritySummary?.[g.gladiatorId];
+                const integrityStatus = summary?.integrityStatus ?? g.integrityStatus;
+                const riskScore = summary?.riskScore ?? g.riskScore ?? 0;
+                const statusMeta = integrityStatus ? INTEGRITY_STATUS_META[integrityStatus] : null;
+                const showRiskBadge =
+                  statusMeta &&
+                  integrityStatus !== 'ACTIVE';
+                const showSubtleRisk =
+                  !showRiskBadge && riskScore > 0;
+                return (
+                  <div key={g.gladiatorId} className="p-2.5 rounded-[10px] bg-muted/20 border border-border/30 space-y-1.5">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <p className="text-xs font-medium truncate">{g.name}</p>
+                      {g.squadName && (
+                        <Badge variant="outline" className="text-[9px] h-4 px-1.5 border-primary/30 text-primary truncate max-w-[80px]">
+                          <Shield className="w-2.5 h-2.5 mr-0.5 shrink-0" aria-hidden="true" />
+                          {g.squadName}
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                      <p className="text-sm font-bold text-primary">{g.total} pts</p>
+                      <div className="flex items-center gap-1 flex-wrap">
+                        {showRiskBadge && statusMeta && (
+                          <Badge variant="outline" className={`text-[9px] h-4 px-1.5 gap-0.5 ${statusMeta.badgeClass}`}>
+                            <ShieldAlert className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                            {integrityStatus === 'COMMANDER_INVALIDATED'
+                              ? statusMeta.label
+                              : `${statusMeta.label} (${riskScore})`}
+                          </Badge>
+                        )}
+                        {showSubtleRisk && (
+                          <Badge variant="outline" className="text-[9px] h-4 px-1.5 border-border/50 text-muted-foreground">
+                            Risk {riskScore}
+                          </Badge>
+                        )}
+                        {typeof g.anomalyScore === 'number' && g.anomalyScore >= 0.4 && (
+                          <Badge variant="outline" className="text-[9px] h-4 px-1.5 border-warning/40 text-warning gap-0.5">
+                            <ShieldAlert className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                            Telemetry {g.anomalyScore.toFixed(2)}
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">Prog: {g.progression.join(' → ')}</p>
+                    {data.canManageIntegrity && summary && (
+                      <div className="flex items-center gap-1.5 pt-1">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-6 px-2 text-[10px]"
+                          onClick={() => setTimelineUid(g.gladiatorId)}
+                        >
+                          <History className="w-3 h-3 mr-1" aria-hidden="true" />
+                          Timeline
+                        </Button>
+                        {summary.integrityStatus !== 'COMMANDER_INVALIDATED' && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-6 px-2 text-[10px] text-destructive hover:text-destructive hover:bg-destructive/10"
+                            onClick={() => {
+                              setInvalidateTarget({ uid: g.gladiatorId, name: g.name });
+                              setRationale('');
+                            }}
+                          >
+                            <AlertTriangle className="w-3 h-3 mr-1" aria-hidden="true" />
+                            Invalidate Attempt
+                          </Button>
+                        )}
+                      </div>
                     )}
                   </div>
-                  <div className="flex items-center justify-between gap-1.5">
-                    <p className="text-sm font-bold text-primary">{g.total} pts</p>
-                    {(typeof g.anomalyScore === 'number' && g.anomalyScore >= 0.4) || (typeof g.violationsCount === 'number' && g.violationsCount > 0) ? (
-                      <Badge variant="outline" className="text-[9px] h-4 px-1.5 border-warning/40 text-warning gap-0.5">
-                        <ShieldAlert className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                        {typeof g.anomalyScore === 'number' && g.anomalyScore >= 0.4 ? `Anomaly ${g.anomalyScore.toFixed(2)}` : `${g.violationsCount} focus`}
-                      </Badge>
-                    ) : null}
-                  </div>
-                  <p className="text-[11px] text-muted-foreground">Prog: {g.progression.join(' → ')}</p>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
           {Array.isArray(data.squadStandings) && data.squadStandings.length > 0 && (
@@ -368,6 +671,164 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
           {data.detailed.length > 100 && <p className="text-[11px] text-muted-foreground mt-2">Showing 100 of {data.detailed.length} rows — CSV contains all.</p>}
         </CardContent>
       </Card>
+
+      {/* Integrity Timeline Drawer (creator / executive only) */}
+      <Sheet open={timelineUid !== null} onOpenChange={(open) => { if (!open) setTimelineUid(null); }}>
+        <SheetContent className="w-full sm:max-w-md overflow-y-auto">
+          <SheetHeader>
+            <SheetTitle className="flex items-center gap-2">
+              <History className="w-4 h-4 text-primary" aria-hidden="true" />
+              Integrity Timeline
+            </SheetTitle>
+            <SheetDescription>
+              {activeTimelineParticipant?.name || timelineUid || 'Participant'} — advisory visibility and session events.
+            </SheetDescription>
+          </SheetHeader>
+          {activeTimelineSummary && (
+            <div className="mt-4 space-y-4 text-xs">
+              <div className="flex items-center justify-between rounded-[10px] border border-border/40 bg-muted/20 p-3">
+                <div>
+                  <p className="text-muted-foreground">Risk Budget Score</p>
+                  <p className="text-lg font-mono font-bold">{activeTimelineSummary.riskScore}</p>
+                </div>
+                <Badge
+                  variant="outline"
+                  className={INTEGRITY_STATUS_META[activeTimelineSummary.integrityStatus].badgeClass}
+                >
+                  {INTEGRITY_STATUS_META[activeTimelineSummary.integrityStatus].label}
+                </Badge>
+              </div>
+
+              {activeTimelineSummary.integrityStatus === 'COMMANDER_INVALIDATED' && (
+                <div className="rounded-[10px] border border-destructive/40 bg-destructive/10 p-3 space-y-1">
+                  <p className="font-semibold text-destructive">Invalidated by Commander</p>
+                  <p className="text-foreground">{activeTimelineSummary.invalidatedRationale || 'No rationale recorded.'}</p>
+                  <p className="text-[11px] text-muted-foreground">
+                    At {formatTimestamp(activeTimelineSummary.invalidatedAt)}
+                    {activeTimelineSummary.invalidatedBy ? ` · by ${activeTimelineSummary.invalidatedBy.slice(0, 8)}` : ''}
+                  </p>
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <p className="font-semibold text-muted-foreground">Recorded Events ({activeTimelineSummary.events?.length ?? 0})</p>
+                {!activeTimelineSummary.events || activeTimelineSummary.events.length === 0 ? (
+                  <p className="text-muted-foreground rounded-[10px] border border-border/40 p-3">
+                    No integrity events recorded for this attempt.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {activeTimelineSummary.events.map((ev, idx) => (
+                      <div key={`${ev.type}_${ev.atMs}_${idx}`} className="rounded-[10px] border border-border/40 bg-background p-2.5 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium">{INTEGRITY_EVENT_LABELS[ev.type]}</span>
+                          <span className="font-mono text-muted-foreground">{formatTimestamp(ev.atMs)}</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <Badge variant="outline" className="h-4 px-1.5 font-mono">
+                            {ev.pointsDelta > 0 ? `+${ev.pointsDelta}` : '+0'} pts
+                          </Badge>
+                          {ev.durationMs !== undefined && (
+                            <Badge variant="outline" className="h-4 px-1.5 font-mono">
+                              {(ev.durationMs / 1000).toFixed(1)}s
+                            </Badge>
+                          )}
+                          {ev.cooledDown && (
+                            <Badge variant="outline" className="h-4 px-1.5 border-primary/30 text-primary">
+                              Cooldown
+                            </Badge>
+                          )}
+                          {ev.frozenByOutage && (
+                            <Badge variant="outline" className="h-4 px-1.5 border-warning/40 text-warning">
+                              Outage Guard
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {activeTimelineParticipant && activeTimelineSummary.integrityStatus !== 'COMMANDER_INVALIDATED' && (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  className="w-full"
+                  onClick={() => {
+                    setInvalidateTarget({
+                      uid: activeTimelineParticipant.gladiatorId,
+                      name: activeTimelineParticipant.name,
+                    });
+                    setRationale('');
+                  }}
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 mr-1.5" aria-hidden="true" />
+                  Invalidate Attempt
+                </Button>
+              )}
+            </div>
+          )}
+        </SheetContent>
+      </Sheet>
+
+      {/* Commander Rationale-Required Invalidation Dialog */}
+      <Dialog
+        open={invalidateTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !isInvalidating) {
+            setInvalidateTarget(null);
+            setRationale('');
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Invalidate Attempt</DialogTitle>
+            <DialogDescription>
+              Provide a written rationale (10–500 characters) for invalidating {invalidateTarget?.name}&apos;s attempt. This decision is recorded in battle and security audit logs.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2 py-2">
+            <Label htmlFor="invalidate-rationale">Review rationale</Label>
+            <Textarea
+              id="invalidate-rationale"
+              value={rationale}
+              onChange={(e) => setRationale(e.target.value)}
+              maxLength={500}
+              placeholder="Document objective observations supporting this invalidation..."
+              disabled={isInvalidating}
+            />
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span>{trimmedRationaleLen < 10 ? 'Minimum 10 characters required.' : 'Ready to record audit entry.'}</span>
+              <span className="font-mono">{trimmedRationaleLen}/500</span>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={isInvalidating}
+              onClick={() => {
+                setInvalidateTarget(null);
+                setRationale('');
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={isInvalidating || trimmedRationaleLen < 10 || trimmedRationaleLen > 500}
+              onClick={() => void handleInvalidateAttempt()}
+            >
+              {isInvalidating ? <Loader2 className="w-4 h-4 mr-2 animate-spin" aria-hidden="true" /> : null}
+              {isInvalidating ? 'Invalidating...' : 'Confirm Invalidation'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
