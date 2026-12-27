@@ -8,16 +8,72 @@ import { computeSquadStandings } from '@/lib/squads';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { normalizeIntegrityState, type IntegrityEventRecord, type IntegrityStatus } from '@/lib/integrity/stateMachine';
 import { runBattleForensics, type ForensicsResponseInput } from '@/lib/integrity/forensics';
+import { toRfc4180Csv } from '@/lib/exporters/gradebook-csv';
 
 export const runtime = 'nodejs';
 
 const MAX_ANALYSIS_QUESTIONS = 30;
 const MAX_ANALYSIS_GLADIATORS = 60;
 
+type TimingSource = 'question_start' | 'earliest_submission' | 'unavailable';
+
 function getMs(v: unknown): number {
   if (typeof v === 'number') return v;
   if (v && typeof (v as { toMillis: () => number }).toMillis === 'function') return (v as { toMillis: () => number }).toMillis();
   return 0;
+}
+
+function getOptionalFiniteNumber(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+function padAlias(index: number, total: number): string {
+  const width = Math.max(2, String(total).length);
+  return String(index + 1).padStart(width, '0');
+}
+
+function resolveQuestionTimingRef(
+  q: { startedAt: number; questionPausedMs: number },
+  subs: ReadonlyArray<{ submittedAt: number; clientTime?: number }>,
+): { timingSource: TimingSource; earliestSubmittedAt: number; earliestClientTime: number } {
+  const validSubmitted = subs.map((s) => s.submittedAt).filter((t) => t > 0);
+  const earliestSubmittedAt = validSubmitted.length > 0 ? Math.min(...validSubmitted) : 0;
+  const validClient = subs
+    .map((s) => (typeof s.clientTime === 'number' && Number.isFinite(s.clientTime) && s.clientTime > 0 ? s.clientTime : 0))
+    .filter((t) => t > 0);
+  const earliestClientTime = validClient.length > 0 ? Math.min(...validClient) : 0;
+  if (q.startedAt > 0) {
+    return { timingSource: 'question_start', earliestSubmittedAt, earliestClientTime };
+  }
+  if (earliestSubmittedAt > 0 || earliestClientTime > 0) {
+    return { timingSource: 'earliest_submission', earliestSubmittedAt, earliestClientTime };
+  }
+  return { timingSource: 'unavailable', earliestSubmittedAt: 0, earliestClientTime: 0 };
+}
+
+function computeElapsedMs(
+  q: { startedAt: number; questionPausedMs: number },
+  ref: { timingSource: TimingSource; earliestSubmittedAt: number; earliestClientTime: number },
+  sub: { submittedAt: number; clientTime?: number },
+): { elapsedMs: number; usedFallback: boolean } {
+  const hasSubmittedAt = sub.submittedAt > 0;
+  const eventTime = hasSubmittedAt
+    ? sub.submittedAt
+    : (typeof sub.clientTime === 'number' && Number.isFinite(sub.clientTime) && sub.clientTime > 0 ? sub.clientTime : 0);
+  if (eventTime <= 0) {
+    return { elapsedMs: 5000, usedFallback: true };
+  }
+  if (ref.timingSource === 'question_start' && q.startedAt > 0) {
+    const originalStartAt = q.startedAt - q.questionPausedMs;
+    const effectiveStart = eventTime < q.startedAt ? originalStartAt : q.startedAt;
+    return { elapsedMs: Math.max(0, eventTime - effectiveStart), usedFallback: false };
+  }
+  const earliest = hasSubmittedAt ? ref.earliestSubmittedAt : ref.earliestClientTime;
+  if (earliest > 0) {
+    const diff = Math.max(0, eventTime - earliest);
+    return { elapsedMs: diff === 0 ? 1000 : diff, usedFallback: true };
+  }
+  return { elapsedMs: 5000, usedFallback: true };
 }
 
 interface ParticipantIntegritySummary {
@@ -40,6 +96,11 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
   const uid = authResult.uid;
   const role = authResult.role;
 
+  const url = new URL(req.url);
+  const formatParam = (url.searchParams.get('format') || '').trim().toLowerCase();
+  const deidentifiedParam = (url.searchParams.get('deidentified') || '').trim().toLowerCase();
+  const deidentified = deidentifiedParam === '1' || deidentifiedParam === 'true';
+
   try {
     const db = getAdminDb();
     const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
@@ -53,6 +114,11 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
     if (!canViewIntegrityDetails) {
       const partSnap = await db.collection(COLLECTIONS.QUIZZES).doc(quizId).collection(COLLECTIONS.PARTICIPANTS).doc(uid).get();
       if (!partSnap.exists) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+    }
+
+    // Full CSV exports contain all participants' row-level answers and are strictly staff-only.
+    if (formatParam === 'csv' && !canViewIntegrityDetails) {
+      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 
     // Batch reads — not per-row
@@ -73,14 +139,24 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
       ? rawScoringConfig
       : { ...rawScoringConfig, wrong_penalty: 0 };
 
-    const questions = questionsSnap.docs.map(d => ({
-      id: d.id,
-      text: String(d.data().text || ''),
-      options: (d.data().options as string[]) || [],
-      timer: Number(d.data().timer || 30),
-      sort_index: Number(d.data().sort_index || 0),
-      questionStartAt: getMsOrNull(d.data().question_start_at) ?? 0,
-    })).sort((a, b) => a.sort_index - b.sort_index);
+    const questions = questionsSnap.docs.map(d => {
+      const qData = d.data() as Record<string, unknown>;
+      const qStats = qData.questionStats as Record<string, unknown> | undefined;
+      const pausedMsRaw = qData.question_paused_ms;
+      return {
+        id: d.id,
+        text: String(qData.text || ''),
+        options: Array.isArray(qData.options) ? (qData.options as string[]) : [],
+        timer: Number(qData.timer || 30),
+        sort_index: Number(qData.sort_index || 0),
+        startedAt: getMsOrNull(qData.started_at) ?? getMsOrNull(qData.question_start_at) ?? 0,
+        questionPausedMs: typeof pausedMsRaw === 'number' && Number.isFinite(pausedMsRaw) ? Math.max(0, pausedMsRaw) : 0,
+        statsPValue: getOptionalFiniteNumber(qStats?.pValue),
+        statsDiscrimination: getOptionalFiniteNumber(qStats?.discrimination),
+        statsIrtDifficulty: getOptionalFiniteNumber(qStats?.irtDifficulty),
+        statsIrtDiscrimination: getOptionalFiniteNumber(qStats?.irtDiscrimination),
+      };
+    }).sort((a, b) => a.sort_index - b.sort_index);
 
     const isQuestionsCapped = questions.length > MAX_ANALYSIS_QUESTIONS;
     const cappedQuestions = isQuestionsCapped ? questions.slice(0, MAX_ANALYSIS_QUESTIONS) : questions;
@@ -133,32 +209,53 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
           userId: d.id,
           selected_option: typeof data.selected_option === 'number' ? data.selected_option : -1,
           submittedAt: getMs(data.submittedAt ?? data.submitted_at),
-          clientTime: typeof data.clientTime === 'number' ? data.clientTime : undefined,
+          clientTime:
+            typeof data.clientTime === 'number' && Number.isFinite(data.clientTime)
+              ? data.clientTime
+              : undefined,
         };
       });
     }
 
+    const timingRefByQuestion = new Map<
+      string,
+      { timingSource: TimingSource; earliestSubmittedAt: number; earliestClientTime: number }
+    >();
+    let timingFallbackUsed = false;
+
     // Question breakdown
     const questionBreakdown = cappedQuestions.map(q => {
       const subs = submissionsByQuestion[q.id] || [];
+      const ref = resolveQuestionTimingRef(q, subs);
+      timingRefByQuestion.set(q.id, ref);
+      const usingFallbackTiming = ref.timingSource !== 'question_start' && subs.some(s => s.selected_option >= 0);
+      if (usingFallbackTiming) timingFallbackUsed = true;
+
       const correctIdx = answerKeyMap.get(q.id) ?? null;
       let correctCount = 0;
       const optionCounts: Record<number, number> = {};
       const times: number[] = [];
+      const exactElapsedMsList: number[] = [];
       for (const s of subs) {
         if (s.selected_option < 0) continue;
         optionCounts[s.selected_option] = (optionCounts[s.selected_option] || 0) + 1;
         if (correctIdx !== null && s.selected_option === correctIdx) correctCount++;
         if (s.submittedAt > 0) times.push(s.submittedAt);
+        if (ref.timingSource === 'question_start' && (s.submittedAt > 0 || (s.clientTime && s.clientTime > 0))) {
+          const { elapsedMs } = computeElapsedMs(q, ref, s);
+          if (elapsedMs >= 0 && elapsedMs < 3600000) exactElapsedMsList.push(elapsedMs);
+        }
       }
       let avgTimeSec = 0;
-      if (times.length >= 2) {
+      if (ref.timingSource === 'question_start' && exactElapsedMsList.length > 0) {
+        avgTimeSec = Math.round(
+          exactElapsedMsList.reduce((a, b) => a + b, 0) / exactElapsedMsList.length / 1000
+        );
+      } else if (times.length >= 2) {
         const sorted = [...times].sort((a, b) => a - b);
         const start = sorted[0];
         const elapsed = sorted.slice(1).map(t => t - start).filter(t => t > 0 && t < 3600000);
         if (elapsed.length) avgTimeSec = Math.round(elapsed.reduce((a, b) => a + b, 0) / elapsed.length / 1000);
-      } else if (times.length === 1) {
-        avgTimeSec = 0;
       }
       let mostCommonWrong: { option: string; count: number } | null = null;
       if (correctIdx !== null) {
@@ -170,6 +267,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
         }
         if (maxIdx >= 0 && q.options[maxIdx]) mostCommonWrong = { option: q.options[maxIdx], count: max };
       }
+      const computedPValue = subs.length > 0 ? Math.round((correctCount / subs.length) * 10000) / 10000 : 0;
       return {
         questionId: q.id,
         text: q.text,
@@ -178,12 +276,18 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
         submittedCount: subs.length,
         correctCount,
         avgTimeSec,
+        timingSource: ref.timingSource,
+        usingFallbackTiming,
         mostCommonWrongAnswer: mostCommonWrong,
         optionCounts,
+        pValue: q.statsPValue ?? computedPValue,
+        discrimination: q.statsDiscrimination,
+        irtDifficulty: q.statsIrtDifficulty,
+        irtDiscrimination: q.statsIrtDiscrimination,
       };
     });
 
-    // Gladiator engagement — score progression per question
+    // Unified engagement + detailed + CSV calculation so unrounded ms scoring is identical everywhere.
     const engagement: Array<{
       gladiatorId: string;
       name: string;
@@ -196,42 +300,89 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
       riskScore?: number;
       integrityStatus?: IntegrityStatus;
     }> = [];
-    for (const g of cappedGladiators) {
+    const csvRows: Array<Array<string | number>> = [];
+    const allDetailed: Array<{
+      gladiatorId: string;
+      questionId: string;
+      selectedOption: number | null;
+      gladiatorName: string;
+      questionText: string;
+      answerGiven: string;
+      correct: boolean;
+      timeTakenSec: number;
+      pointsAwarded: number;
+      submittedAt: number | null;
+    }> = [];
+
+    for (let gIdx = 0; gIdx < cappedGladiators.length; gIdx++) {
+      const g = cappedGladiators[gIdx];
+      const csvGladiatorName = deidentified
+        ? `Gladiator-${padAlias(gIdx, cappedGladiators.length)}`
+        : g.name;
       let running = 0;
       let streak = 0;
       const prog: number[] = [];
       for (const q of cappedQuestions) {
         const subs = submissionsByQuestion[q.id] || [];
+        const ref = timingRefByQuestion.get(q.id) ?? {
+          timingSource: 'unavailable' as const,
+          earliestSubmittedAt: 0,
+          earliestClientTime: 0,
+        };
         const sub = subs.find(s => s.userId === g.id);
         const correctIdx = answerKeyMap.get(q.id) ?? null;
-        if (!sub || sub.selected_option < 0) {
+        const hasValidSelection = !!sub && sub.selected_option >= 0;
+        const answerGiven = hasValidSelection && q.options[sub.selected_option]
+          ? q.options[sub.selected_option]
+          : '—';
+        const isCorrect = hasValidSelection && correctIdx !== null && sub.selected_option === correctIdx;
+        let elapsedMs = 0;
+        let timeTakenSec = 0;
+        let points = 0;
+
+        if (!hasValidSelection) {
           streak = 0;
-          prog.push(running);
-          continue;
-        }
-        const isCorrect = correctIdx !== null && sub.selected_option === correctIdx;
-        if (isCorrect) {
-          streak += 1;
-          let elapsed = 5000;
-          if (sub.submittedAt && subs.length) {
-            const times = subs.map(s => s.submittedAt).filter(t => t > 0).sort((a, b) => a - b);
-            if (times.length) {
-              const start = times[0];
-              elapsed = Math.max(0, sub.submittedAt - start);
-              if (elapsed === 0) elapsed = 1000;
-            }
-          } else if (sub.clientTime) {
-            elapsed = sub.clientTime * 1000;
-          }
-          const timeLimit = (q.timer || scoringConfig.time_limit_seconds || 30) * 1000;
-          const base = computeCorrectScore(scoringConfig, elapsed, timeLimit);
-          const bonus = computeStreakBonus(streak, scoringConfig.streak_multiplier);
-          running += base + bonus;
         } else {
-          streak = 0;
-          if (scoringConfig.wrong_penalty > 0) running = Math.max(0, running - scoringConfig.wrong_penalty);
+          elapsedMs = computeElapsedMs(q, ref, sub).elapsedMs;
+          timeTakenSec = Math.max(0, Math.round(elapsedMs / 1000));
+          const timeLimit = (q.timer || scoringConfig.time_limit_seconds || 30) * 1000;
+          if (isCorrect) {
+            streak += 1;
+            const base = computeCorrectScore(scoringConfig, elapsedMs, timeLimit);
+            const bonus = computeStreakBonus(streak, scoringConfig.streak_multiplier);
+            points = base + bonus;
+            running += points;
+          } else {
+            streak = 0;
+            if (scoringConfig.wrong_penalty > 0) {
+              const prev = running;
+              running = Math.max(0, running - scoringConfig.wrong_penalty);
+              points = running - prev;
+            }
+          }
         }
         prog.push(running);
+
+        allDetailed.push({
+          gladiatorId: g.id,
+          questionId: q.id,
+          selectedOption: hasValidSelection ? sub.selected_option : null,
+          gladiatorName: g.name,
+          questionText: q.text,
+          answerGiven,
+          correct: isCorrect,
+          timeTakenSec,
+          pointsAwarded: points,
+          submittedAt: sub && sub.submittedAt > 0 ? sub.submittedAt : null,
+        });
+        csvRows.push([
+          csvGladiatorName,
+          q.text,
+          answerGiven,
+          isCorrect ? 'Correct' : 'Wrong',
+          timeTakenSec,
+          points,
+        ]);
       }
       const includeSelfOrStaffIntegrity = canViewIntegrityDetails || g.id === uid;
       engagement.push({
@@ -283,16 +434,19 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
         const subs = submissionsByQuestion[q.id] || [];
         const correctIdx = answerKeyMap.get(q.id) ?? null;
         const times = subs.map(s => s.submittedAt).filter(t => t > 0);
-        const startProxy = q.questionStartAt > 0
-          ? q.questionStartAt
-          : times.length > 0
-            ? Math.min(...times)
-            : 0;
+        const rawStart = q.startedAt;
+        const originalStart = rawStart > 0 ? rawStart - q.questionPausedMs : 0;
+        const startFallback = times.length > 0 ? Math.min(...times) : 0;
         for (const s of subs) {
-          const responseTimeMs =
-            s.submittedAt > 0 && startProxy > 0 && s.submittedAt >= startProxy
-              ? Math.max(100, s.submittedAt - startProxy)
-              : null;
+          let responseTimeMs: number | null = null;
+          if (s.submittedAt > 0 && rawStart > 0) {
+            const effectiveStart = s.submittedAt < rawStart ? originalStart : rawStart;
+            if (s.submittedAt >= effectiveStart) {
+              responseTimeMs = Math.max(100, s.submittedAt - effectiveStart);
+            }
+          } else if (s.submittedAt > 0 && startFallback > 0 && s.submittedAt >= startFallback) {
+            responseTimeMs = Math.max(100, s.submittedAt - startFallback);
+          }
           forensicsResponses.push({
             uid: s.userId,
             questionId: q.id,
@@ -320,85 +474,24 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
       }))
     );
 
-    const csvRows: Array<Record<string, string | number>> = [];
-    const detailed: Array<{
-      gladiatorId: string;
-      questionId: string;
-      selectedOption: number | null;
-      gladiatorName: string;
-      questionText: string;
-      answerGiven: string;
-      correct: boolean;
-      timeTakenSec: number;
-      pointsAwarded: number;
-    }> = [];
-    for (const g of cappedGladiators) {
-      let streak = 0;
-      for (const q of cappedQuestions) {
-        const subs = submissionsByQuestion[q.id] || [];
-        const sub = subs.find(s => s.userId === g.id);
-        const correctIdx = answerKeyMap.get(q.id) ?? null;
-        const answerGiven = sub && sub.selected_option >= 0 && q.options[sub.selected_option] ? q.options[sub.selected_option] : '—';
-        const isCorrect = sub ? correctIdx !== null && sub.selected_option === correctIdx : false;
-        let timeTakenSec = 0;
-        let points = 0;
-        if (sub && sub.submittedAt) {
-          const times = subs.map(s => s.submittedAt).filter(t => t > 0).sort((a, b) => a - b);
-          const start = times[0] || sub.submittedAt;
-          timeTakenSec = Math.max(0, Math.round((sub.submittedAt - start) / 1000));
-        }
-        if (isCorrect) {
-          streak += 1;
-          const elapsed = timeTakenSec * 1000 || 1000;
-          const timeLimit = (q.timer || scoringConfig.time_limit_seconds || 30) * 1000;
-          const base = computeCorrectScore(scoringConfig, elapsed, timeLimit);
-          const bonus = computeStreakBonus(streak, scoringConfig.streak_multiplier);
-          points = base + bonus;
-        } else if (sub) {
-          streak = 0;
-          points = scoringConfig.wrong_penalty > 0 ? -scoringConfig.wrong_penalty : 0;
-        } else {
-          streak = 0;
-        }
-        detailed.push({
-          gladiatorId: g.id,
-          questionId: q.id,
-          selectedOption: sub && typeof sub.selected_option === 'number' && sub.selected_option >= 0 ? sub.selected_option : null,
-          gladiatorName: g.name,
-          questionText: q.text,
-          answerGiven,
-          correct: isCorrect,
-          timeTakenSec,
-          pointsAwarded: points,
-        });
-        csvRows.push({
-          'Gladiator': g.name,
-          'Question': q.text,
-          'Answer Given': answerGiven,
-          'Correct/Wrong': isCorrect ? 'Correct' : 'Wrong',
-          'Time Taken (s)': timeTakenSec,
-          'Points Awarded': points,
-        });
-      }
-    }
-
-    const url = new URL(req.url);
-    if (url.searchParams.get('format') === 'csv') {
+    if (formatParam === 'csv') {
       const headers = ['Gladiator', 'Question', 'Answer Given', 'Correct/Wrong', 'Time Taken (s)', 'Points Awarded'];
-      const esc = (v: string | number) => {
-        const str = String(v);
-        const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
-        return `"${safe.replace(/"/g, '""')}"`;
-      };
-      const csv = [headers.map(esc).join(','), ...csvRows.map(r => headers.map(h => esc(r[h] as string)).join(','))].join('\n');
+      const csv = toRfc4180Csv(headers, csvRows);
+      const suffix = deidentified ? '-deidentified' : '';
       return new NextResponse(csv, {
         headers: {
           'Content-Type': 'text/csv; charset=utf-8',
-          'Content-Disposition': `attachment; filename="battle-${quizId}-analysis.csv"`,
+          'Content-Disposition': `attachment; filename="battle-${quizId}-analysis${suffix}.csv"`,
           'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
         },
       });
     }
+
+    // Gladiators receive only their own row-level detailed records.
+    const detailed = canViewIntegrityDetails
+      ? allDetailed
+      : allDetailed.filter(row => row.gladiatorId === uid);
 
     const responseWarnings: string[] = [];
     if (isQuestionsCapped) {
@@ -406,6 +499,9 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
     }
     if (isGladiatorsCapped) {
       responseWarnings.push('Gladiator count capped at ' + MAX_ANALYSIS_GLADIATORS + ' (had ' + gladiators.length + ')');
+    }
+    if (timingFallbackUsed) {
+      responseWarnings.push('Some historical questions lacked started_at; elapsed times are estimated from the earliest submission.');
     }
 
     return NextResponse.json({
@@ -415,6 +511,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
       questionBreakdown,
       engagement,
       canManageIntegrity: canViewIntegrityDetails,
+      timingFallbackUsed,
       integritySummary,
       ...(forensics ? { forensics } : {}),
       ...(squadStandings.length > 0 ? { squadStandings } : {}),

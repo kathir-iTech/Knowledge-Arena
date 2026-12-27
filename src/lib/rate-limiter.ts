@@ -120,6 +120,7 @@ export const Limits = {
   AI_COPILOT_PER_USER: { maxRequests: 10, windowMs: 60000, message: 'Copilot rate limit exceeded (10/min). Please try again shortly.' },
   AI_MINDMAP_PER_USER: { maxRequests: 5, windowMs: 60000, message: 'Mind map rate limit exceeded (5/min). Please wait.' },
   AI_EXPLANATION_PER_USER: { maxRequests: 30, windowMs: 60000, message: 'Explanation rate limit exceeded (30/min). Please wait.' },
+  MCP_PER_IP: { maxRequests: 60, windowMs: 60000, message: 'Too many MCP requests from this network. Please wait.' },
 } as const;
 
 export function getClientIp(req: Request): string {

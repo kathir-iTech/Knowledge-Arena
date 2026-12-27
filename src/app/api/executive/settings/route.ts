@@ -7,6 +7,7 @@ import { auditService } from '@/services/audit.service';
 import { getRecommendedModel, resolveModel } from '@/config/gemini-models';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { clearAiPlatformConfigCache } from '@/ai/runtime';
+import { isSafeImageDataUri } from '@/ai/json-repair';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
@@ -48,7 +49,9 @@ const defaultSettings = {
 function isSafeLogoUrl(url: string): boolean {
   const trimmed = url.trim();
   if (!trimmed) return true;
-  if (trimmed.startsWith('data:image/')) return true;
+  if (trimmed.toLowerCase().startsWith('data:')) {
+    return isSafeImageDataUri(trimmed);
+  }
   try {
     const parsed = new URL(trimmed);
     return parsed.protocol === 'https:' || parsed.protocol === 'http:';

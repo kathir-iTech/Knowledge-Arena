@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { COLLECTIONS } from '@/lib/constants';
 import { tokenizeDocText } from '@/lib/search';
+import { isAuthorizedCron } from '@/lib/cron-auth';
 
 export const runtime = 'nodejs';
 
@@ -18,8 +19,7 @@ const RUN_WINDOW_MS = 30000;
 
 export async function GET(req: NextRequest) {
   const auth = req.headers.get('Authorization') ?? '';
-  const expected = `Bearer ${process.env.CRON_SECRET ?? ''}`;
-  if (!process.env.CRON_SECRET || auth !== expected) {
+  if (!isAuthorizedCron(auth, process.env.CRON_SECRET)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
   const startedAt = Date.now();

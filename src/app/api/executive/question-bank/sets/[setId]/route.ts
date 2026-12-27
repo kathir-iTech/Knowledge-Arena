@@ -82,7 +82,11 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ se
       return NextResponse.json({ error: 'Quiz set not found' }, { status: 404 });
     }
 
-    const { title, status } = await req.json();
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== 'object') {
+      return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    const { title, status } = body as Record<string, unknown>;
     const updates: Record<string, unknown> = {};
 
     if (title !== undefined) {
@@ -92,7 +96,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ se
       updates.title = title.trim();
     }
     if (status !== undefined) {
-      if (!['published', 'archived', 'active', null].includes(status)) {
+      if (status !== null && (typeof status !== 'string' || !['published', 'archived', 'active'].includes(status))) {
         return NextResponse.json({ error: 'Invalid status' }, { status: 400 });
       }
       updates.setStatus = status === 'active' ? null : status;

@@ -1148,6 +1148,7 @@ export async function advanceQuestion(quizId: string, expectedFromIndex: number)
     }
 
     const pendingFinishes: Array<{ ref: DocumentReference; data: DocumentData }> = [];
+    let nextQuestionRef: DocumentReference | null = null;
     if (ended) {
       const partsCol = quizRef.collection(COLLECTIONS.PARTICIPANTS);
       const partsSnap = await tx.get(partsCol);
@@ -1160,6 +1161,11 @@ export async function advanceQuestion(quizId: string, expectedFromIndex: number)
           data: { status: PS_FINISHED, finished_at: now },
         });
       }
+    } else {
+      const questionsSnap = await tx.get(
+        quizRef.collection(COLLECTIONS.QUESTIONS).orderBy('sort_index')
+      );
+      nextQuestionRef = questionsSnap.docs[nextIndex]?.ref ?? null;
     }
 
     const quizUpdate: DocumentData = {
@@ -1177,6 +1183,9 @@ export async function advanceQuestion(quizId: string, expectedFromIndex: number)
       quizUpdate.paused_at = null;
     }
     tx.update(quizRef, quizUpdate);
+    if (nextQuestionRef) {
+      tx.update(nextQuestionRef, { started_at: now, question_paused_ms: 0 });
+    }
     for (const pf of pendingFinishes) {
       tx.update(pf.ref, pf.data);
     }

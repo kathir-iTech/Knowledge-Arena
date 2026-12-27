@@ -8,13 +8,33 @@ import { assertTrustedOrigin } from '@/lib/origin-guard';
 export const runtime = 'nodejs';
 export const maxDuration = 60;
 
+// NOTE: This endpoint exports ONLY top-level Firestore collections listed below.
+// Nested subcollections (e.g., quizzes/*/questions, answerKeys, participants,
+// submissions, config; conversations/*/messages; executive_requests/*/responses;
+// users/*/stats, users/*/achievements) are NOT included in this JSON backup.
+// For full disaster recovery, use Firestore managed export; for battle items and
+// results, use per-battle LMS/Gradebook exports.
+const EXCLUDED_SUBCOLLECTIONS = [
+  'quizzes/*/questions',
+  'quizzes/*/questions/*/submissions',
+  'quizzes/*/answerKeys',
+  'quizzes/*/participants',
+  'quizzes/*/config',
+  'conversations/*/messages',
+  'executive_requests/*/responses',
+  'users/*/stats',
+  'users/*/achievements',
+] as const;
+
 interface BackupData {
   metadata: {
     id: string;
     exportedAt: string;
     exportedBy: string;
     version: string;
+    scope: 'top_level_collections_only';
     collections: string[];
+    excludedSubcollections: readonly string[];
   };
   data: Record<string, { id: string; [key: string]: unknown }[]>;
   warnings: string[];
@@ -44,11 +64,15 @@ export async function POST(req: NextRequest) {
         id: backupId,
         exportedAt: new Date(timestamp).toISOString(),
         exportedBy: auth.uid,
-        version: '1.0',
+        version: '1.1',
+        scope: 'top_level_collections_only',
         collections,
+        excludedSubcollections: EXCLUDED_SUBCOLLECTIONS,
       },
       data: {},
-      warnings: [],
+      warnings: [
+        'Top-level collections only: nested subcollections (quiz questions, answer keys, submissions, participants, messages, user stats/achievements) are NOT included.',
+      ],
     };
 
     for (const name of collections) {

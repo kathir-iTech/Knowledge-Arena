@@ -36,7 +36,13 @@ export function getSessionToken(quizId: string): string {
         // fall through
       }
       if (!token) {
-        token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+        if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
+          const bytes = new Uint8Array(16);
+          globalThis.crypto.getRandomValues(bytes);
+          token = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+        } else {
+          return '';
+        }
       }
       sessionStorage.setItem(key, token);
     }

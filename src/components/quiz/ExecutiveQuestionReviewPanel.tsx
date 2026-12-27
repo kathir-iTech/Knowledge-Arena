@@ -17,6 +17,13 @@ import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, A
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { validateQuiz, type QuizValidationIssue } from '@/lib/quiz-validator';
 import { MathText } from '@/components/quiz/MathFormula';
+import { shuffleMcqOptions } from '@/ai/mcq-validator';
+
+function cryptoRandomUnit(): number {
+  const buf = new Uint32Array(1);
+  globalThis.crypto.getRandomValues(buf);
+  return buf[0] / 0x100000000;
+}
 
 interface Question {
   id: string;
@@ -134,46 +141,12 @@ export function ExecutiveQuestionReviewPanel({
 
   const handleShuffleOptions = (id: string) => {
     setQuestions(prevQ =>
-      prevQ.map(q => {
-        if (q.id !== id) return q;
-        const items = q.options.map((text, i) => ({
-          text,
-          isCorrect: i === q.correctAnswerIndex,
-          originalIndex: i,
-        }));
-        for (let i = items.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1));
-          [items[i], items[j]] = [items[j], items[i]];
-        }
-        const newCorrectIndex = items.findIndex(item => item.isCorrect);
-        return {
-          ...q,
-          options: items.map(item => item.text),
-          correctAnswerIndex: newCorrectIndex,
-        };
-      })
+      prevQ.map(q => (q.id !== id ? q : shuffleMcqOptions(q, cryptoRandomUnit)))
     );
   };
 
   const handleShuffleAllAnswers = () => {
-    setQuestions(prevQ =>
-      prevQ.map(q => {
-        const items = q.options.map((text, i) => ({
-          text,
-          isCorrect: i === q.correctAnswerIndex,
-        }));
-        for (let i = items.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1));
-          [items[i], items[j]] = [items[j], items[i]];
-        }
-        const newCorrectIndex = items.findIndex(item => item.isCorrect);
-        return {
-          ...q,
-          options: items.map(item => item.text),
-          correctAnswerIndex: newCorrectIndex,
-        };
-      })
-    );
+    setQuestions(prevQ => prevQ.map(q => shuffleMcqOptions(q, cryptoRandomUnit)));
     toast({ title: 'Shuffled', description: 'All answer options have been shuffled.' });
   };
 

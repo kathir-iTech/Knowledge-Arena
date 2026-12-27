@@ -56,6 +56,7 @@ export async function POST(req: NextRequest) {
 
       // Firestore requires ALL transaction reads BEFORE ANY writes.
       const pendingPartUpdates: Array<{ ref: FirebaseFirestore.DocumentReference; data: DocumentData }> = [];
+      let activeQuestionUpdate: { ref: FirebaseFirestore.DocumentReference; data: DocumentData } | null = null;
       if (quiz.battle_mode === BATTLE_MODE_INDEPENDENT) {
         const partsSnap = await tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS));
         for (const pSnap of partsSnap.docs) {
@@ -69,6 +70,23 @@ export async function POST(req: NextRequest) {
               },
             });
           }
+        }
+      } else if (pausedMs > 0) {
+        const qSnap = await tx.get(quizRef.collection(COLLECTIONS.QUESTIONS).orderBy('sort_index'));
+        const activeIdx =
+          typeof quiz.current_question_index === 'number' && quiz.current_question_index >= 0
+            ? quiz.current_question_index
+            : 0;
+        const activeQ = qSnap.docs[activeIdx];
+        const activeQStartedAt = activeQ ? getMsOrNull(activeQ.data()?.started_at) : null;
+        if (activeQ && activeQStartedAt !== null && activeQStartedAt > 0) {
+          activeQuestionUpdate = {
+            ref: activeQ.ref,
+            data: {
+              started_at: activeQStartedAt + pausedMs,
+              question_paused_ms: FieldValue.increment(pausedMs),
+            },
+          };
         }
       }
 
@@ -84,6 +102,9 @@ export async function POST(req: NextRequest) {
         update.question_start_at = getMs(quiz.question_start_at) + pausedMs;
       }
       tx.update(quizRef, update);
+      if (activeQuestionUpdate) {
+        tx.update(activeQuestionUpdate.ref, activeQuestionUpdate.data);
+      }
       for (const pu of pendingPartUpdates) {
         tx.update(pu.ref, pu.data);
       }

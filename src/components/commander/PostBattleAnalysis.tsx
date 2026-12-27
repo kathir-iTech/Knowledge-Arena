@@ -54,8 +54,14 @@ interface BreakdownItem {
   submittedCount: number;
   correctCount: number;
   avgTimeSec: number;
+  timingSource?: 'question_start' | 'earliest_submission' | 'unavailable';
+  usingFallbackTiming?: boolean;
   mostCommonWrongAnswer: { option: string; count: number } | null;
   optionCounts: Record<string, number>;
+  pValue?: number;
+  discrimination?: number | null;
+  irtDifficulty?: number | null;
+  irtDiscrimination?: number | null;
 }
 
 interface EngagementItem {
@@ -95,6 +101,7 @@ interface AnalysisData {
   questionBreakdown: BreakdownItem[];
   engagement: EngagementItem[];
   canManageIntegrity?: boolean;
+  timingFallbackUsed?: boolean;
   integritySummary?: Record<string, IntegritySummaryItem>;
   forensics?: ForensicsResult;
   squadStandings?: AnalysisSquadStanding[];
@@ -108,6 +115,7 @@ interface AnalysisData {
     correct: boolean;
     timeTakenSec: number;
     pointsAwarded: number;
+    submittedAt?: number | null;
   }>;
   participants: number;
 }
@@ -189,11 +197,12 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
     fetchData();
   }, [quizId, auth]);
 
-  const handleExportCSV = async () => {
+  const handleExportCSV = async (deidentified = false) => {
     try {
       const token = await auth.currentUser?.getIdToken();
       if (!token) throw new Error('Not signed in');
-      const res = await fetch(`/api/battle/${quizId}/analysis?format=csv`, {
+      const query = deidentified ? 'format=csv&deidentified=1' : 'format=csv';
+      const res = await fetch(`/api/battle/${quizId}/analysis?${query}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) throw new Error('Export failed');
@@ -201,10 +210,15 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `battle-${quizId}-analysis.csv`;
+      a.download = `battle-${quizId}-analysis${deidentified ? '-deidentified' : ''}.csv`;
       a.click();
       URL.revokeObjectURL(url);
-      toast({ title: 'CSV Exported', description: 'Detailed per-gladiator-question CSV downloaded.' });
+      toast({
+        title: deidentified ? 'De-identified CSV Exported' : 'CSV Exported',
+        description: deidentified
+          ? 'De-identified per-gladiator-question CSV downloaded.'
+          : 'Detailed per-gladiator-question CSV downloaded.',
+      });
     } catch (e) {
       toast({ variant: 'destructive', title: 'Export failed', description: e instanceof Error ? e.message : 'Unknown error' });
     }
@@ -345,12 +359,17 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
           </h2>
           <p className="text-sm text-muted-foreground">{data.title} — {data.participants} gladiator(s), {data.questionBreakdown.length} question(s)</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={handleExportCSV}>
-            <Download className="w-4 h-4 mr-2" /> Export Detailed CSV
-          </Button>
-          <BattleExportMenu quizId={quizId} />
-        </div>
+        {data.canManageIntegrity && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => void handleExportCSV(false)}>
+              <Download className="w-4 h-4 mr-2" /> Export Detailed CSV
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => void handleExportCSV(true)}>
+              <Download className="w-4 h-4 mr-2" /> De-identified CSV
+            </Button>
+            <BattleExportMenu quizId={quizId} />
+          </div>
+        )}
       </div>
 
       <Suspense fallback={<LoadingScreen />}>
@@ -374,11 +393,11 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
             optionCounts: q.optionCounts,
           },
         }))}
-        participants={data.engagement.map((g, gi) => ({
+        participants={data.engagement.map((g) => ({
           userId: g.gladiatorId,
           name: g.name,
           score: g.total,
-          submissions: data.questionBreakdown.map((q, qi) => {
+          submissions: data.questionBreakdown.map((q) => {
             const row = data.detailed.find(
               d =>
                 (d.gladiatorId && d.questionId)
@@ -394,7 +413,10 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
             return {
               questionId: q.questionId,
               selectedOption: optIdx >= 0 ? optIdx : null,
-              submittedAt: (qi + 1) * 60000 + (gi % 10) * 100,
+              submittedAt:
+                typeof row.submittedAt === 'number' && Number.isFinite(row.submittedAt) && row.submittedAt > 0
+                  ? row.submittedAt
+                  : null,
             };
           }),
         }))}
@@ -481,9 +503,16 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
       {/* Question-by-question breakdown details */}
       <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="text-base flex items-center gap-2">
-            <Target className="w-4 h-4 text-primary" /> Question Breakdown
-          </CardTitle>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="text-base flex items-center gap-2">
+              <Target className="w-4 h-4 text-primary" /> Question Breakdown
+            </CardTitle>
+            {data.timingFallbackUsed && (
+              <Badge variant="outline" className="text-[10px] border-warning/40 text-warning">
+                Historical timing estimated from earliest submission
+              </Badge>
+            )}
+          </div>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="space-y-3">
@@ -497,8 +526,36 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
                         <Users className="w-3 h-3" /> {q.correctCount}/{q.submittedCount} correct ({q.submittedCount ? Math.round((q.correctCount / q.submittedCount) * 100) : 0}%)
                       </span>
                       <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-primary/10 text-primary border border-primary/20">
-                        <Clock className="w-3 h-3" /> Avg {q.avgTimeSec}s
+                        <Clock className="w-3 h-3" /> Avg {q.avgTimeSec}s{q.usingFallbackTiming ? ' (est.)' : ''}
                       </span>
+                      {typeof q.pValue === 'number' && (
+                        <Badge variant="outline" className="font-mono text-[10px] px-2 py-0.5">
+                          p={q.pValue.toFixed(2)}
+                        </Badge>
+                      )}
+                      {typeof q.discrimination === 'number' && (
+                        <Badge
+                          variant="outline"
+                          className={`font-mono text-[10px] px-2 py-0.5 ${q.discrimination < 0.15 ? 'border-warning/50 bg-warning/10 text-warning' : ''}`}
+                        >
+                          r={q.discrimination.toFixed(2)}
+                        </Badge>
+                      )}
+                      {typeof q.irtDifficulty === 'number' && (
+                        <Badge variant="outline" className="font-mono text-[10px] px-2 py-0.5">
+                          b={q.irtDifficulty.toFixed(2)}
+                        </Badge>
+                      )}
+                      {typeof q.irtDiscrimination === 'number' && (
+                        <Badge variant="outline" className="font-mono text-[10px] px-2 py-0.5">
+                          a={q.irtDiscrimination.toFixed(2)}
+                        </Badge>
+                      )}
+                      {typeof q.discrimination === 'number' && q.discrimination < 0.15 && (
+                        <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-warning/10 text-warning border border-warning/30">
+                          <AlertTriangle className="w-3 h-3" aria-hidden="true" /> Weak distractor
+                        </span>
+                      )}
                       {q.mostCommonWrongAnswer && (
                         <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-destructive/10 text-destructive border border-destructive/20">
                           Most wrong: &quot;<MathText text={q.mostCommonWrongAnswer.option} />&quot; ×{q.mostCommonWrongAnswer.count}

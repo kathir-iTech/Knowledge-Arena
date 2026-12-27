@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input';
 import { Search, Clock, AlertTriangle, Target } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { QuestionAnalytics } from '@/services/analytics.service';
+import { MathText } from '@/components/quiz/MathFormula';
 import { ResponsiveContainer, Tooltip, PieChart, Pie, Cell, Legend } from './charts';
 
 const PIE_COLORS = ['hsl(var(--success))', 'hsl(var(--destructive))', 'hsl(var(--muted-foreground))'];
@@ -59,7 +60,7 @@ export function QuestionAnalyticsSection({ questions }: { questions: QuestionAna
               <h4 className="text-sm font-medium flex items-center gap-2 text-destructive"><AlertTriangle className="w-4 h-4" aria-hidden="true" /> Hardest Questions</h4>
               {hardest.map((q, i) => (
                 <div key={q.questionId} className="flex items-center justify-between text-sm">
-                  <span className="truncate mr-2">{i + 1}. {q.text}</span>
+                  <span className="truncate mr-2">{i + 1}. <MathText text={q.text} /></span>
                   <Badge variant="destructive" className="shrink-0">{q.correctPercent}%</Badge>
                 </div>
               ))}
@@ -68,7 +69,7 @@ export function QuestionAnalyticsSection({ questions }: { questions: QuestionAna
               <h4 className="text-sm font-medium flex items-center gap-2 text-success"><Target className="w-4 h-4" aria-hidden="true" /> Easiest Questions</h4>
               {easiest.map((q, i) => (
                 <div key={q.questionId} className="flex items-center justify-between text-sm">
-                  <span className="truncate mr-2">{i + 1}. {q.text}</span>
+                  <span className="truncate mr-2">{i + 1}. <MathText text={q.text} /></span>
                   <Badge className="bg-success/10 text-success border-0 shrink-0">{q.correctPercent}%</Badge>
                 </div>
               ))}
@@ -85,15 +86,24 @@ export function QuestionAnalyticsSection({ questions }: { questions: QuestionAna
                   <th scope="col" className="text-center py-3 px-4 font-medium text-muted-foreground text-xs">Wrong</th>
                   <th scope="col" className="text-center py-3 px-4 font-medium text-muted-foreground text-xs">Skipped</th>
                   <th scope="col" className="text-center py-3 px-4 font-medium text-muted-foreground text-xs">Avg Time</th>
+                  <th scope="col" className="text-center py-3 px-4 font-medium text-muted-foreground text-xs">IRT / p</th>
                   <th scope="col" className="text-center py-3 px-4 font-medium text-muted-foreground text-xs">Submissions</th>
                   <th scope="col" className="text-center py-3 px-4 font-medium text-muted-foreground text-xs">Detail</th>
                 </tr>
               </thead>
               <tbody>
                 {filtered.map(q => {
+                  const weakDistractor = typeof q.discrimination === 'number' && q.discrimination < 0.15;
                   return (
                     <tr key={q.questionId} className={cn('border-b border-border/30 last:border-0 hover:bg-muted/20 transition-colors', selected === q.questionId && 'bg-muted/30')}>
-                      <td className="py-3 px-4 max-w-[200px] truncate font-medium text-sm">{q.text}</td>
+                      <td className="py-3 px-4 max-w-[220px] font-medium text-sm">
+                        <div className="truncate"><MathText text={q.text} /></div>
+                        {weakDistractor && (
+                          <Badge variant="outline" className="mt-1 text-[10px] h-4 border-warning/50 bg-warning/10 text-warning gap-1">
+                            <AlertTriangle className="w-2.5 h-2.5" aria-hidden="true" /> Weak distractor
+                          </Badge>
+                        )}
+                      </td>
                       <td className="py-3 px-4 text-sm text-muted-foreground">{q.quizTitle}</td>
                       <td className="text-center py-3 px-4">
                         <Badge className="bg-success/10 text-success border-0 font-mono">{q.correctPercent}%</Badge>
@@ -105,6 +115,12 @@ export function QuestionAnalyticsSection({ questions }: { questions: QuestionAna
                           <Clock className="w-3 h-3" aria-hidden="true" />
                           {q.averageResponseTime}s
                         </span>
+                      </td>
+                      <td className="text-center py-3 px-4 text-xs font-mono text-muted-foreground whitespace-nowrap">
+                        p={q.pValue.toFixed(2)}
+                        {typeof q.discrimination === 'number' ? ` · r=${q.discrimination.toFixed(2)}` : ''}
+                        {typeof q.irtDifficulty === 'number' ? ` · b=${q.irtDifficulty.toFixed(2)}` : ''}
+                        {typeof q.irtDiscrimination === 'number' ? ` · a=${q.irtDiscrimination.toFixed(2)}` : ''}
                       </td>
                       <td className="text-center py-3 px-4 text-sm">{q.totalSubmissions}</td>
                       <td className="text-center py-3 px-4">
@@ -127,7 +143,35 @@ export function QuestionAnalyticsSection({ questions }: { questions: QuestionAna
 
       {selectedQ && (
         <Card className="border-primary/20">
-          <CardHeader><CardTitle className="text-base">{selectedQ.text}</CardTitle></CardHeader>
+          <CardHeader>
+            <CardTitle className="text-base"><MathText text={selectedQ.text} /></CardTitle>
+            <div className="flex flex-wrap items-center gap-2 pt-2 text-xs">
+              <Badge variant="outline" className="font-mono">p={selectedQ.pValue.toFixed(2)}</Badge>
+              <Badge
+                variant="outline"
+                className={cn(
+                  'font-mono',
+                  typeof selectedQ.discrimination === 'number' && selectedQ.discrimination < 0.15 && 'border-warning/50 bg-warning/10 text-warning'
+                )}
+              >
+                r={typeof selectedQ.discrimination === 'number' ? selectedQ.discrimination.toFixed(2) : '—'}
+              </Badge>
+              <Badge variant="outline" className="font-mono">
+                b={typeof selectedQ.irtDifficulty === 'number' ? selectedQ.irtDifficulty.toFixed(2) : '—'}
+              </Badge>
+              <Badge variant="outline" className="font-mono">
+                a={typeof selectedQ.irtDiscrimination === 'number' ? selectedQ.irtDiscrimination.toFixed(2) : '—'}
+              </Badge>
+              {!selectedQ.irtAvailable && (
+                <span className="text-[11px] text-muted-foreground">2PL IRT unlocks at N ≥ 30</span>
+              )}
+              {typeof selectedQ.discrimination === 'number' && selectedQ.discrimination < 0.15 && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-warning/10 text-warning border border-warning/30">
+                  <AlertTriangle className="w-3 h-3" aria-hidden="true" /> Weak distractor — review options
+                </span>
+              )}
+            </div>
+          </CardHeader>
           <CardContent>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div className="h-64">
@@ -158,7 +202,7 @@ export function QuestionAnalyticsSection({ questions }: { questions: QuestionAna
                       {String.fromCharCode(65 + i)}
                     </Badge>
                     <div className="flex-1">
-                      <div className="text-sm truncate">{opt.label}</div>
+                      <div className="text-sm truncate"><MathText text={opt.label} /></div>
                       <div className="text-xs text-muted-foreground">{opt.count} responses</div>
                     </div>
                     <div className="text-sm font-mono">{opt.count > 0 ? Math.round(opt.count / selectedQ.totalSubmissions * 100) : 0}%</div>
@@ -170,7 +214,7 @@ export function QuestionAnalyticsSection({ questions }: { questions: QuestionAna
                       <AlertTriangle className="w-3 h-3" aria-hidden="true" />
                       Common Wrong Answer
                     </p>
-                    <p className="text-sm">{selectedQ.commonWrongAnswer.option}</p>
+                    <p className="text-sm"><MathText text={selectedQ.commonWrongAnswer.option} /></p>
                     <p className="text-xs text-muted-foreground">{selectedQ.commonWrongAnswer.count} students chose this</p>
                   </div>
                 )}

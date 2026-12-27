@@ -173,6 +173,12 @@ export async function POST(req: NextRequest) {
         tx.set(cfgRef, { skipped_question_ids: [question.id], scoring_config: quiz.scoring_config ?? null });
       }
       tx.update(question.ref, { skipped: true, closed: true });
+      if (!ended) {
+        const nextQuestion = questionsSnap.docs[nextIndex];
+        if (nextQuestion) {
+          tx.update(nextQuestion.ref, { started_at: now, question_paused_ms: 0 });
+        }
+      }
       for (const pu of participantUpdates) {
         tx.update(pu.ref, pu.data);
       }

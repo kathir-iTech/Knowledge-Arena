@@ -207,6 +207,155 @@ export function sanitizeBattleForAnalytics(
 }
 
 /**
+ * Explicit allowlist of safe `question_bank` fields permitted in executive exports.
+ */
+export const QUESTION_BANK_EXPORT_ALLOWLIST = [
+  'text',
+  'title',
+  'options',
+  'correctAnswerIndex',
+  'explanation',
+  'category',
+  'subject',
+  'difficulty',
+  'tags',
+  'source',
+  'setStatus',
+  'institution_domain',
+  'createdBy',
+  'createdAt',
+  'updatedAt',
+] as const;
+
+/**
+ * Explicit allowlist of safe `quizzes` fields permitted in executive exports.
+ */
+export const BATTLE_EXPORT_ALLOWLIST = [
+  'title',
+  'status',
+  'category',
+  'difficulty',
+  'battle_mode',
+  'question_count',
+  'participantCount',
+  'allowed_gladiator_domain',
+  'source',
+  'practice_date',
+  'tournamentId',
+  'created_by',
+  'created_at',
+  'started_at',
+  'ended_at',
+  'finished_at',
+  'abandoned_at',
+] as const;
+
+/**
+ * Explicit allowlist of safe `auditLogs` fields permitted in executive exports.
+ */
+export const AUDIT_LOG_EXPORT_ALLOWLIST = [
+  'timestamp',
+  'actor',
+  'actorRole',
+  'action',
+  'target',
+  'metadata',
+] as const;
+
+function normalizeExportValue(val: unknown): unknown {
+  if (val && typeof (val as { toMillis?: () => number }).toMillis === 'function') {
+    return (val as { toMillis: () => number }).toMillis();
+  }
+  return val;
+}
+
+function sanitizeMetadataForDeidentified(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const lower = key.toLowerCase();
+    if (lower.includes('email') || lower.includes('password') || lower.includes('token') || lower.includes('secret')) {
+      continue;
+    }
+    out[key] = normalizeExportValue(value);
+  }
+  return out;
+}
+
+/**
+ * Sanitizes a `question_bank/{id}` document using `QUESTION_BANK_EXPORT_ALLOWLIST`.
+ */
+export function sanitizeQuestionBankExportRow(
+  id: string,
+  data: Record<string, unknown>,
+  options?: { mode?: UserExportMode; creatorAliasMap?: ReadonlyMap<string, string> },
+): Record<string, unknown> {
+  const mode = options?.mode ?? 'standard';
+  const out: Record<string, unknown> = { id };
+  for (const field of QUESTION_BANK_EXPORT_ALLOWLIST) {
+    if (!Object.prototype.hasOwnProperty.call(data, field)) continue;
+    const rawVal = data[field];
+    if (rawVal === undefined) continue;
+    if (mode === 'deidentified' && field === 'createdBy' && typeof rawVal === 'string' && rawVal) {
+      out[field] = options?.creatorAliasMap?.get(rawVal) ?? 'user-redacted';
+      continue;
+    }
+    out[field] = normalizeExportValue(rawVal);
+  }
+  return out;
+}
+
+/**
+ * Sanitizes a `quizzes/{quizId}` document using `BATTLE_EXPORT_ALLOWLIST`.
+ */
+export function sanitizeBattleExportRow(
+  id: string,
+  data: Record<string, unknown>,
+  options?: { mode?: UserExportMode; creatorAliasMap?: ReadonlyMap<string, string> },
+): Record<string, unknown> {
+  const mode = options?.mode ?? 'standard';
+  const out: Record<string, unknown> = { id };
+  for (const field of BATTLE_EXPORT_ALLOWLIST) {
+    if (!Object.prototype.hasOwnProperty.call(data, field)) continue;
+    const rawVal = data[field];
+    if (rawVal === undefined) continue;
+    if (mode === 'deidentified' && field === 'created_by' && typeof rawVal === 'string' && rawVal) {
+      out[field] = options?.creatorAliasMap?.get(rawVal) ?? 'user-redacted';
+      continue;
+    }
+    out[field] = normalizeExportValue(rawVal);
+  }
+  return out;
+}
+
+/**
+ * Sanitizes an `auditLogs/{id}` document using `AUDIT_LOG_EXPORT_ALLOWLIST`.
+ */
+export function sanitizeAuditLogExportRow(
+  id: string,
+  data: Record<string, unknown>,
+  options?: { mode?: UserExportMode; creatorAliasMap?: ReadonlyMap<string, string> },
+): Record<string, unknown> {
+  const mode = options?.mode ?? 'standard';
+  const out: Record<string, unknown> = { id };
+  for (const field of AUDIT_LOG_EXPORT_ALLOWLIST) {
+    if (!Object.prototype.hasOwnProperty.call(data, field)) continue;
+    const rawVal = data[field];
+    if (rawVal === undefined) continue;
+    if (mode === 'deidentified' && field === 'actor' && typeof rawVal === 'string' && rawVal) {
+      out[field] = options?.creatorAliasMap?.get(rawVal) ?? 'user-redacted';
+      continue;
+    }
+    if (mode === 'deidentified' && field === 'metadata') {
+      out[field] = sanitizeMetadataForDeidentified(rawVal);
+      continue;
+    }
+    out[field] = normalizeExportValue(rawVal);
+  }
+  return out;
+}
+
+/**
  * Builds the sanitized analytics export payload array (users always allowlisted, PII masked if de-identified).
  */
 export function sanitizeAnalyticsExportPayload(

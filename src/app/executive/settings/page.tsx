@@ -106,6 +106,7 @@ export default function ExecutiveSettingsPage() {
   const [settings, setSettings] = useState<PlatformSettings>(defaultSettings);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [exportingKey, setExportingKey] = useState<string | null>(null);
   const [showDangerDialog, setShowDangerDialog] = useState(false);
   const [activeTab, setActiveTab] = useState('general');
 
@@ -213,6 +214,47 @@ export default function ExecutiveSettingsPage() {
       toast({ title: 'Settings Reset', description: 'Platform settings have been reset to defaults.' });
     } catch {
       toast({ variant: 'destructive', title: 'Error', description: 'Reset failed.' });
+    }
+  };
+
+  const handleServerExport = async (
+    type: 'users' | 'questions' | 'battles' | 'audit-logs' | 'analytics',
+    format: 'csv' | 'json',
+    deidentified = false,
+  ) => {
+    const key = `${type}:${format}:${deidentified ? 'anon' : 'std'}`;
+    if (exportingKey) return;
+    setExportingKey(key);
+    try {
+      const token = await getToken();
+      const params = new URLSearchParams({ type, format });
+      if (deidentified) params.set('mode', 'deidentified');
+      const res = await fetch(`/api/executive/export?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({} as { error?: string }));
+        throw new Error(err.error || `Export failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const disp = res.headers.get('Content-Disposition');
+      const match = disp ? /filename="([^"]+)"/i.exec(disp) : null;
+      const filename = match?.[1] || `${type}${deidentified ? '-deidentified' : ''}-export.${format}`;
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast({ title: 'Export Complete', description: `Downloaded ${filename}` });
+    } catch (e) {
+      toast({
+        variant: 'destructive',
+        title: 'Export failed',
+        description: e instanceof Error ? e.message : 'Unable to export dataset.',
+      });
+    } finally {
+      setExportingKey(null);
     }
   };
 
@@ -471,6 +513,59 @@ export default function ExecutiveSettingsPage() {
                 <div><Label>Include Timestamps</Label><p className="text-xs text-muted-foreground">Include timestamps in exported reports.</p></div>
                 <Switch checked={settings.exportPreferences.includeTimestamps} onCheckedChange={c => setSettings({ ...settings, exportPreferences: { ...settings.exportPreferences, includeTimestamps: c } })} />
               </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-lg">
+                <DownloadCloud className="w-5 h-5 text-primary" />
+                Allowlisted Data Exports
+              </CardTitle>
+              <p className="text-xs text-muted-foreground">
+                Downloads strictly allowlisted fields scoped to your institution domain (when configured).
+              </p>
+            </CardHeader>
+            <CardContent className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {([
+                { type: 'users', label: 'Users', canDeidentify: true },
+                { type: 'questions', label: 'Question Bank', canDeidentify: true },
+                { type: 'battles', label: 'Battles', canDeidentify: true },
+                { type: 'audit-logs', label: 'Audit Logs', canDeidentify: true },
+                { type: 'analytics', label: 'Analytics Snapshot', canDeidentify: true },
+              ] as const).map((item) => (
+                <div key={item.type} className="rounded-[10px] border border-border/50 bg-muted/20 p-3 space-y-2">
+                  <p className="text-sm font-medium">{item.label}</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={exportingKey !== null}
+                      onClick={() => void handleServerExport(item.type, 'csv', false)}
+                    >
+                      CSV
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={exportingKey !== null}
+                      onClick={() => void handleServerExport(item.type, 'json', false)}
+                    >
+                      JSON
+                    </Button>
+                    {item.canDeidentify && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={exportingKey !== null}
+                        onClick={() => void handleServerExport(item.type, 'csv', true)}
+                      >
+                        De-id CSV
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              ))}
             </CardContent>
           </Card>
         </TabsContent>

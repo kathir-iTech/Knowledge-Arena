@@ -25,7 +25,11 @@ export async function POST(req: NextRequest) {
     const rateLimitResponse = await enforceRateLimit(`write:${auth.uid}`, Limits.WRITE_PER_USER);
     if (rateLimitResponse) return rateLimitResponse;
 
-    const { setIds, difficulty, tag } = await req.json();
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== 'object') {
+      return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    const { setIds, difficulty, tag } = body as Record<string, unknown>;
 
     if (!Array.isArray(setIds) || setIds.length === 0) {
       return NextResponse.json({ error: 'setIds array is required' }, { status: 400 });

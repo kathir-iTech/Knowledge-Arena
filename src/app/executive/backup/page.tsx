@@ -115,11 +115,17 @@ export default function ExecutiveBackupPage() {
           </CardHeader>
           <CardContent className="space-y-4">
             <p className="text-sm text-muted-foreground">
-              Export all workspace data including users, questions, battles, and settings as a JSON backup file.
+              Export top-level workspace collections (users, question bank, quiz metadata, audit logs, and settings) as a JSON backup file.
             </p>
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <Database className="w-3.5 h-3.5" />
+              <Database className="w-3.5 h-3.5 shrink-0" />
               <span>Includes: users, question bank, quizzes, audit logs, conversations, announcements, settings, requests</span>
+            </div>
+            <div className="flex items-start gap-2 rounded-[10px] border border-warning/30 bg-warning/5 p-3 text-xs text-warning">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>
+                <strong>Top-level collections only:</strong> nested subcollections (quiz questions, answer keys, submissions, participants, messages, user stats/achievements) are <strong>not</strong> included in this JSON export. Use per-battle LMS exports for questions and results.
+              </span>
             </div>
             <Button onClick={handleExport} disabled={exporting}>
               <Archive className="w-4 h-4 mr-2" />

@@ -10,6 +10,14 @@ import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
 
+const ALLOWED_DIFFICULTIES = new Set(['easy', 'moderate', 'medium', 'hard']);
+const MAX_QUESTION_TEXT_LEN = 4000;
+const MAX_OPTIONS_COUNT = 10;
+const MAX_OPTION_LEN = 1000;
+const MAX_EXPLANATION_LEN = 4000;
+const MAX_CATEGORY_LEN = 120;
+const MAX_TAGS_LEN = 500;
+
 export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const auth = await verifyFirebaseTokenWithRole(req, 'executive');
@@ -60,16 +68,74 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     if (rateLimitResponse) return rateLimitResponse;
 
     const { id } = await params;
-    const { text, options, correctAnswerIndex, explanation, category, difficulty, tags } = await req.json();
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== 'object') {
+      return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    const { text, options, correctAnswerIndex, explanation, category, difficulty, tags } = body as Record<string, unknown>;
 
-    if (typeof text !== 'string' || text.trim().length < 5) {
-      return NextResponse.json({ error: 'Question text is required (min 5 chars)' }, { status: 400 });
+    if (typeof text !== 'string' || text.trim().length < 5 || text.trim().length > MAX_QUESTION_TEXT_LEN) {
+      return NextResponse.json(
+        { error: `Question text is required (5-${MAX_QUESTION_TEXT_LEN} chars)` },
+        { status: 400 }
+      );
     }
-    if (!options || !Array.isArray(options) || options.length < 2) {
-      return NextResponse.json({ error: 'At least 2 options are required' }, { status: 400 });
+    if (!Array.isArray(options) || options.length < 2 || options.length > MAX_OPTIONS_COUNT) {
+      return NextResponse.json(
+        { error: `Between 2 and ${MAX_OPTIONS_COUNT} options are required` },
+        { status: 400 }
+      );
     }
-    if (typeof correctAnswerIndex !== 'number' || correctAnswerIndex < 0 || correctAnswerIndex >= options.length) {
+    const sanitizedOptions: string[] = [];
+    for (let i = 0; i < options.length; i++) {
+      const opt = options[i];
+      if (typeof opt !== 'string') {
+        return NextResponse.json({ error: `Option ${i + 1} must be a string` }, { status: 400 });
+      }
+      const trimmedOpt = opt.trim();
+      if (!trimmedOpt || trimmedOpt.length > MAX_OPTION_LEN) {
+        return NextResponse.json(
+          { error: `Option ${i + 1} must be 1-${MAX_OPTION_LEN} characters` },
+          { status: 400 }
+        );
+      }
+      sanitizedOptions.push(trimmedOpt);
+    }
+    if (
+      typeof correctAnswerIndex !== 'number' ||
+      !Number.isInteger(correctAnswerIndex) ||
+      correctAnswerIndex < 0 ||
+      correctAnswerIndex >= sanitizedOptions.length
+    ) {
       return NextResponse.json({ error: 'Invalid correctAnswerIndex' }, { status: 400 });
+    }
+    if (explanation !== undefined && explanation !== null && (typeof explanation !== 'string' || explanation.trim().length > MAX_EXPLANATION_LEN)) {
+      return NextResponse.json(
+        { error: `Explanation must be a string up to ${MAX_EXPLANATION_LEN} characters` },
+        { status: 400 }
+      );
+    }
+    if (category !== undefined && category !== null && (typeof category !== 'string' || category.trim().length > MAX_CATEGORY_LEN)) {
+      return NextResponse.json(
+        { error: `Category must be a string up to ${MAX_CATEGORY_LEN} characters` },
+        { status: 400 }
+      );
+    }
+    if (tags !== undefined && tags !== null && (typeof tags !== 'string' || tags.trim().length > MAX_TAGS_LEN)) {
+      return NextResponse.json(
+        { error: `Tags must be a string up to ${MAX_TAGS_LEN} characters` },
+        { status: 400 }
+      );
+    }
+    let newDifficulty = 'medium';
+    if (difficulty !== undefined && difficulty !== null && difficulty !== '') {
+      if (typeof difficulty !== 'string' || !ALLOWED_DIFFICULTIES.has(difficulty.trim().toLowerCase())) {
+        return NextResponse.json(
+          { error: 'Invalid difficulty. Allowed: easy, moderate, medium, hard' },
+          { status: 400 }
+        );
+      }
+      newDifficulty = difficulty.trim().toLowerCase();
     }
 
     const ref = getAdminDb().collection(COLLECTIONS.QUESTION_BANK).doc(id);
@@ -80,15 +146,16 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
 
     const now = Date.now();
     const stored = snap.data()!;
-    const newCategory = (category && category.trim()) || 'General';
-    const newTags = tags || '';
+    const newCategory = (typeof category === 'string' && category.trim()) || 'General';
+    const newTags = typeof tags === 'string' ? tags.trim() : '';
+    const newExplanation = typeof explanation === 'string' ? explanation.trim() : '';
     await ref.update({
       text: text.trim(),
-      options: options.map((o: string) => o.trim()),
+      options: sanitizedOptions,
       correctAnswerIndex,
-      explanation: explanation?.trim() || '',
+      explanation: newExplanation,
       category: newCategory,
-      difficulty: difficulty || 'medium',
+      difficulty: newDifficulty,
       tags: newTags,
       updatedAt: Timestamp.fromMillis(now),
       searchTokens: buildSearchTokens(stored.title, newCategory, newTags),
@@ -100,7 +167,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       actorRole: 'executive',
       action: 'question_bank_updated',
       target: id,
-      metadata: { category: category || 'General', difficulty: difficulty || 'medium' },
+      metadata: { category: newCategory, difficulty: newDifficulty },
     });
 
     return NextResponse.json({ success: true, id });

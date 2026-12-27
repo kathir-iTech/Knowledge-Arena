@@ -80,6 +80,12 @@ export function LandingHero() {
         <div className="relative mx-auto w-full max-w-md lg:max-w-none">
           <div className="absolute -inset-6 rounded-[32px] bg-gradient-to-br from-primary/20 via-accent/10 to-transparent blur-2xl animate-glow-pulse" aria-hidden="true" style={{ willChange: 'transform, opacity' }} />
           <div className="relative rounded-3xl border bg-card/90 p-5 shadow-elevation-large backdrop-blur animate-float" style={{ willChange: 'transform' }}>
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center rounded-full border border-border/60 bg-muted/60 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                Sample preview
+              </span>
+              <span className="text-[10px] text-muted-foreground">Illustrative data</span>
+            </div>
             <div className="flex items-center justify-between gap-3">
               <div>
                 <p className="font-headline text-lg font-bold tracking-tight">Midterm Review Quiz</p>

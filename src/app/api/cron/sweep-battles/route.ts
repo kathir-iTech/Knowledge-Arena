@@ -10,6 +10,7 @@ import {
   QUIZ_ABANDONED_AFTER_MS,
 } from '@/lib/constants';
 import { abandonBattle, getMsOrNull, writeBattleLog } from '@/lib/battle-server';
+import { isAuthorizedCron } from '@/lib/cron-auth';
 
 export const runtime = 'nodejs';
 
@@ -17,8 +18,7 @@ const MAX_SWEEP_BATCH = 200;
 
 export async function GET(req: NextRequest) {
   const auth = req.headers.get('Authorization') ?? '';
-  const expected = `Bearer ${process.env.CRON_SECRET ?? ''}`;
-  if (!process.env.CRON_SECRET || auth !== expected) {
+  if (!isAuthorizedCron(auth, process.env.CRON_SECRET)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 

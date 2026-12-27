@@ -260,7 +260,7 @@ export function LandingFeatures() {
   const features = [
     { icon: Zap, title: 'Live & adaptive modes', text: 'Run synchronized classroom assessments, shuffled independent timing, or IRT-calibrated Adaptive CAT progression with live squad standings.' },
     { icon: BrainCircuit, title: 'Leased AI PDF Forge', text: 'Browser extraction + leased background workers turn syllabi and STEM formulas into verified drafts with version history and diff inspection.' },
-    { icon: ShieldAlert, title: 'Cryptographic integrity', text: 'HMAC-SHA256 signed one-shot submissions, nonce CSP headers, fullscreen focus locks, and behavioral anomaly telemetry logs.' },
+    { icon: ShieldAlert, title: 'Cryptographic integrity', text: 'HMAC-SHA256 signed one-shot submissions, nonce CSP headers, visibility risk-budget tracking with room-wide outage guard, and behavioral anomaly telemetry logs.' },
     { icon: Radar, title: 'Domain-gated BYOK deploy', text: 'Restrict arenas to verified campus email domains while running on your own Firebase Spark/Blaze project and Gemini keys with zero seat fees.' },
     { icon: BarChart3, title: 'Analytics & replay', text: 'Inspect 2PL difficulty calibration, battle timeline replay, AI topic mind maps, and formula-escaped CSV gradebook exports.' },
     { icon: Layers, title: 'Three-tier RBAC & co-edit', text: 'Strict Executive, Commander, and Gladiator isolation with real-time co-commander editing presence and conflict guards.' },

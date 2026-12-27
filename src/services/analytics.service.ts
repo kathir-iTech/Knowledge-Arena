@@ -90,9 +90,9 @@ export interface QuestionAnalytics {
   pValue: number;
   /**
    * Point-biserial discrimination: Pearson corr(correct 0/1, total score).
-   * Null when per-student correctness is unavailable (writeQuestionStats
-   * intentionally stores only aggregates for privacy) or when
-   * submittedCount < 30 (too noisy — callers should use p-value only).
+   * Computed when per-student correctness (`userCorrect`) is present on
+   * `questionStats` (persisted by `writeQuestionStats` at N >= 10, while
+   * analytics dashboard gates 2PL estimation at `IRT_MIN_N` = 30).
    */
   discrimination: number | null;
   /** Stored difficulty label on the question doc, normalized (easy/medium/hard) or null. */
@@ -497,10 +497,9 @@ export function computeAnalytics(
     const quizAvgScore = quizParts.length
       ? quizParts.reduce((s, p) => s + (p.score || 0), 0) / quizParts.length
       : NaN;
-    // Ability proxy (theta) per participant: z-scored total. Used only to join
-    // with per-student correctness when a future stats payload carries it —
-    // current writeQuestionStats stores aggregates only (privacy), so
-    // discrimination stays null until such data exists. No schema change here.
+    // Score map per participant used to join with per-student correctness
+    // (`questionStats.userCorrect`) written by `writeQuestionStats`.
+    // Remains null for legacy docs written before `userCorrect` existed.
     const scoreByUser = new Map(quizParts.map(p => [p.user_id, p.score || 0]));
 
     for (const question of questions) {
@@ -549,9 +548,9 @@ export function computeAnalytics(
 
       let discrimination: number | null = null;
       if (submitted >= IRT_MIN_N && stats) {
-        // corr(correct 0/1, total score). Current aggregates carry no
-        // per-student correctness (privacy by design), so look only for an
-        // optional future payload without changing the stored schema.
+        // corr(correct 0/1, total score). Uses `userCorrect` persisted by
+        // `writeQuestionStats` (or legacy alias keys if present); stays null
+        // for historical docs without per-student correctness maps.
         const raw = stats as unknown as Record<string, unknown>;
         const perUser =
           (raw.userCorrect as Record<string, number | boolean> | undefined) ??

@@ -66,6 +66,7 @@ export async function POST(req: NextRequest) {
 
       const now = Date.now();
       const pendingPartUpdates: Array<{ ref: FirebaseFirestore.DocumentReference; data: DocumentData }> = [];
+      let syncFirstQuestionRef: FirebaseFirestore.DocumentReference | null = null;
 
       if (quiz.battle_mode === BATTLE_MODE_INDEPENDENT) {
         const [qSnap, partsSnap] = await Promise.all([
@@ -105,6 +106,9 @@ export async function POST(req: NextRequest) {
           }
           pendingPartUpdates.push({ ref: pSnap.ref, data: partUpdate });
         }
+      } else {
+        const qSnap = await tx.get(quizRef.collection(COLLECTIONS.QUESTIONS).orderBy('sort_index'));
+        syncFirstQuestionRef = qSnap.docs[0]?.ref ?? null;
       }
 
       didActivate = true;
@@ -115,6 +119,12 @@ export async function POST(req: NextRequest) {
         question_paused_ms: 0,
         commander_absent_since: null,
       });
+      if (syncFirstQuestionRef) {
+        tx.update(syncFirstQuestionRef, {
+          started_at: now,
+          question_paused_ms: 0,
+        });
+      }
       for (const pu of pendingPartUpdates) {
         tx.update(pu.ref, pu.data);
       }

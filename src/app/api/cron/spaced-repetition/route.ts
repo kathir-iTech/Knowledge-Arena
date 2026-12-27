@@ -19,6 +19,7 @@ import {
   DEFAULT_TIME_LIMIT_SECONDS,
 } from '@/lib/constants';
 import { getKeyHealth } from '@/ai/key-resolver';
+import { isAuthorizedCron } from '@/lib/cron-auth';
 
 export const runtime = 'nodejs';
 
@@ -149,8 +150,7 @@ function isSpacedRepetitionEnabled(settingsData: Record<string, unknown> | undef
 
 export async function GET(req: NextRequest) {
   const auth = req.headers.get('Authorization') ?? '';
-  const expected = `Bearer ${process.env.CRON_SECRET ?? ''}`;
-  if (!process.env.CRON_SECRET || auth !== expected) {
+  if (!isAuthorizedCron(auth, process.env.CRON_SECRET)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
@@ -188,12 +188,29 @@ export async function GET(req: NextRequest) {
     }
 
     const since = startedAt - RECENT_WINDOW_MS;
-    const snap = await db
-      .collectionGroup(COLLECTIONS.PARTICIPANTS)
-      .where('finished_at', '>=', since)
-      .limit(50)
-      .get()
-      .catch(() => db.collectionGroup(COLLECTIONS.PARTICIPANTS).limit(50).get());
+    let snap: FirebaseFirestore.QuerySnapshot;
+    try {
+      snap = await db
+        .collectionGroup(COLLECTIONS.PARTICIPANTS)
+        .where('finished_at', '>=', since)
+        .limit(50)
+        .get();
+    } catch (queryErr) {
+      const msg = queryErr instanceof Error ? queryErr.message : String(queryErr);
+      const code = (queryErr as { code?: unknown })?.code;
+      const isMissingIndex =
+        code === 9 ||
+        code === 'FAILED_PRECONDITION' ||
+        /FAILED_PRECONDITION|index/i.test(msg);
+      if (!isMissingIndex) {
+        throw queryErr;
+      }
+      console.warn(
+        '[SpacedRepetition] Indexed participants query unavailable; falling back to bounded scan filtered by finished_at:',
+        msg,
+      );
+      snap = await db.collectionGroup(COLLECTIONS.PARTICIPANTS).limit(500).get();
+    }
 
     const candidateMap = new Map<string, CandidateGladiator>();
     for (const d of snap.docs) {

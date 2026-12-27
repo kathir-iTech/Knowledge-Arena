@@ -30,6 +30,9 @@ jobs:
 
       - run: npm run typecheck
 
+      - name: Typecheck Cloudflare realtime worker
+        run: node node_modules/typescript/bin/tsc --noEmit -p workers/realtime/tsconfig.json
+
       - run: npm run lint
 
       - run: npm run test:unit

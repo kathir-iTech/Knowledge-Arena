@@ -6,6 +6,7 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
+import { enforceRateLimit, getClientIp, Limits } from '@/lib/rate-limiter';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -34,7 +35,7 @@ function withCors(response: Response): Response {
 function createMcpServer(): Server {
   const server = new Server(
     {
-      name: 'knowledge-arena-mcp',
+      name: 'quorena-mcp',
       version: '1.0.0',
     },
     {
@@ -48,7 +49,7 @@ function createMcpServer(): Server {
     tools: [
       {
         name: 'get_arena_status',
-        description: 'Check whether the Knowledge Arena MCP server endpoint is live.',
+        description: 'Check whether the Quorena MCP server endpoint is live.',
         inputSchema: {
           type: 'object',
           properties: {},
@@ -64,7 +65,7 @@ function createMcpServer(): Server {
         content: [
           {
             type: 'text',
-            text: 'Knowledge Arena MCP is live!',
+            text: 'Quorena MCP is live!',
           },
         ],
       };
@@ -85,6 +86,13 @@ function createMcpServer(): Server {
 }
 
 async function handleMcpRequest(req: NextRequest): Promise<Response> {
+  const ip = getClientIp(req);
+  const rateLimitResponse = await enforceRateLimit(`mcp:${ip}`, Limits.MCP_PER_IP, {
+    actor: ip,
+    target: 'api:mcp',
+  });
+  if (rateLimitResponse) return withCors(rateLimitResponse);
+
   const server = createMcpServer();
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,

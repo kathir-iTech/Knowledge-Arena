@@ -78,14 +78,17 @@ export function isSubmissionTimestampFresh(
   return Math.abs(Date.now() - clientTime) <= toleranceMs;
 }
 
-/** Client-side nonce generator with a crypto.randomUUID fallback. */
+/** Client-side nonce generator backed by Web Crypto. */
 export function generateSubmissionNonce(): string {
-  try {
-    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-      return crypto.randomUUID();
+  if (typeof globalThis.crypto !== 'undefined') {
+    if (typeof globalThis.crypto.randomUUID === 'function') {
+      return globalThis.crypto.randomUUID();
     }
-  } catch {
-    // fall through
+    if (typeof globalThis.crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16);
+      globalThis.crypto.getRandomValues(bytes);
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
   }
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`;
+  throw new Error('Cryptographically secure random generator unavailable');
 }

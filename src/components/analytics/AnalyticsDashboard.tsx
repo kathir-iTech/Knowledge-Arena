@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { exportAnalyticsCSV, exportAnalyticsHTML, type ExportPreferences } from '@/services/analytics.service';
 import { useFirebase } from '@/firebase';
+import { useToast } from '@/hooks/use-toast';
 
 interface AnalyticsChartData {
   dailyBattles: { date: string; value: number }[];
@@ -59,11 +60,13 @@ const AnalyticsCharts = dynamic(
 export function AnalyticsDashboard() {
   const { user } = useAuth();
   const { auth } = useFirebase();
+  const { toast } = useToast();
   const { data, isLoading, error, refetch } = useAnalytics(user?.id, user?.role);
   const [exportPrefs, setExportPrefs] = useState<ExportPreferences>(defaultExportPrefs);
   const [chartData, setChartData] = useState<AnalyticsChartData | null>(null);
   const [chartsLoading, setChartsLoading] = useState(true);
   const [chartsError, setChartsError] = useState<string | null>(null);
+  const [serverExporting, setServerExporting] = useState(false);
 
   useEffect(() => {
     if (user?.role !== 'executive') return;
@@ -153,6 +156,47 @@ export function AnalyticsDashboard() {
     URL.revokeObjectURL(url);
   };
 
+  const handleServerExport = async (type: 'users' | 'battles' | 'questions' | 'audit-logs', format: 'csv' | 'json', deidentified = false) => {
+    if (serverExporting) return;
+    setServerExporting(true);
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) return;
+      const params = new URLSearchParams({ type, format });
+      if (deidentified) params.set('mode', 'deidentified');
+      const res = await fetch(`/api/executive/export?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({} as { error?: string }));
+        toast({
+          variant: 'destructive',
+          title: 'Export failed',
+          description: err.error || `Unable to export ${type} (${res.status}).`,
+        });
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const disp = res.headers.get('Content-Disposition');
+      const match = disp ? /filename="([^"]+)"/i.exec(disp) : null;
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = match?.[1] || `${type}${deidentified ? '-deidentified' : ''}-export.${format}`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast({ title: 'Export complete', description: `Downloaded ${a.download}` });
+    } catch (e) {
+      toast({
+        variant: 'destructive',
+        title: 'Export failed',
+        description: e instanceof Error ? e.message : 'Unable to export data.',
+      });
+    } finally {
+      setServerExporting(false);
+    }
+  };
+
   return (
     <div className="space-y-8 animate-in">
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
@@ -174,13 +218,29 @@ export function AnalyticsDashboard() {
                 Export
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-40">
+            <DropdownMenuContent align="end" className="w-56">
               <DropdownMenuItem onClick={handleExportCSV}>
                 <Download className="w-4 h-4 mr-2" /> CSV
               </DropdownMenuItem>
               <DropdownMenuItem onClick={handleExportHTML}>
                 <FileText className="w-4 h-4 mr-2" /> Report
               </DropdownMenuItem>
+              {user?.role === 'executive' && (
+                <>
+                  <DropdownMenuItem disabled={serverExporting} onClick={() => void handleServerExport('users', 'csv', true)}>
+                    <Download className="w-4 h-4 mr-2" /> Users De-id CSV
+                  </DropdownMenuItem>
+                  <DropdownMenuItem disabled={serverExporting} onClick={() => void handleServerExport('battles', 'csv', false)}>
+                    <Download className="w-4 h-4 mr-2" /> Battles CSV
+                  </DropdownMenuItem>
+                  <DropdownMenuItem disabled={serverExporting} onClick={() => void handleServerExport('questions', 'csv', false)}>
+                    <Download className="w-4 h-4 mr-2" /> Question Bank CSV
+                  </DropdownMenuItem>
+                  <DropdownMenuItem disabled={serverExporting} onClick={() => void handleServerExport('audit-logs', 'json', false)}>
+                    <FileText className="w-4 h-4 mr-2" /> Audit Logs JSON
+                  </DropdownMenuItem>
+                </>
+              )}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>

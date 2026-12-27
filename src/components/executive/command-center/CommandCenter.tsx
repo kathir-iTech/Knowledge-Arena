@@ -55,7 +55,17 @@ function mapStatus(value: unknown): QuizStatus {
 }
 
 function eventId(prefix: string) {
-  return `${prefix}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`;
+  if (typeof globalThis.crypto !== 'undefined') {
+    if (typeof globalThis.crypto.randomUUID === 'function') {
+      return `${prefix}:${Date.now()}:${globalThis.crypto.randomUUID().slice(0, 8)}`;
+    }
+    if (typeof globalThis.crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(4);
+      globalThis.crypto.getRandomValues(bytes);
+      return `${prefix}:${Date.now()}:${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+    }
+  }
+  return `${prefix}:${Date.now()}:00000000`;
 }
 
 export function CommandCenter() {
