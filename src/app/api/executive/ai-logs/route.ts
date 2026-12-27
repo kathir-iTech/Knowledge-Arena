@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { aiLogService } from '@/services/ai-log.service';
-import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
+import { enforceMemoryRateLimit, Limits } from '@/lib/rate-limiter';
 
 export const runtime = 'nodejs';
 
@@ -11,7 +11,7 @@ export async function GET(req: NextRequest) {
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
-    const _rl = await enforceRateLimit(`executive:ai-logs:${auth.uid}`, Limits.READ_PER_USER);
+    const _rl = enforceMemoryRateLimit(`executive:ai-logs:${auth.uid}`, Limits.READ_PER_USER);
     if (_rl) return _rl;
 
     const { searchParams } = new URL(req.url);

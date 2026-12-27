@@ -11,6 +11,7 @@ import {
   normalizeGovernanceConfig,
   writeBattleLog,
   getMsOrNull,
+  getShardedParticipantCount,
 } from '@/lib/battle-server';
 import { logSecurityEventThrottled } from '@/lib/security-log';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
@@ -155,6 +156,7 @@ export async function POST(req: NextRequest) {
       }
       const eventType = rawEventType as IntegrityEventType;
       const now = Date.now();
+      const preShardedCount = await getShardedParticipantCount(quizId, null).catch(() => 0);
 
       let txResult: {
         notLive?: boolean;
@@ -270,9 +272,11 @@ export async function POST(req: NextRequest) {
         }
 
         const totalActiveParticipants =
-          typeof quizData.participantCount === 'number' && Number.isFinite(quizData.participantCount) && quizData.participantCount > 0
-            ? Math.floor(quizData.participantCount)
-            : 1;
+          preShardedCount > 0
+            ? preShardedCount
+            : typeof quizData.participantCount === 'number' && Number.isFinite(quizData.participantCount) && quizData.participantCount > 0
+              ? Math.floor(quizData.participantCount)
+              : 1;
         const nextOutageEvents = updateOutageEventWindow(
           quizData.integrity_outage_events,
           auth.uid,

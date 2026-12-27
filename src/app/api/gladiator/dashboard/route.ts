@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { getAdminDb } from '@/lib/firebase-admin';
-import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
+import { enforceMemoryRateLimit, Limits } from '@/lib/rate-limiter';
 import {
   COLLECTIONS,
   QUIZ_WAITING,
@@ -23,44 +23,78 @@ interface PracticeArenaSummary {
   createdAt: number;
 }
 
+function isMissingIndexError(err: unknown): boolean {
+  const e = err as { code?: string | number; message?: string };
+  return (
+    e?.code === 'FAILED_PRECONDITION' ||
+    e?.code === 9 ||
+    /index/i.test(String(e?.message ?? ''))
+  );
+}
+
+function toPracticeArenaSummary(d: FirebaseFirestore.QueryDocumentSnapshot): PracticeArenaSummary {
+  const data = d.data();
+  return {
+    quizId: d.id,
+    title: typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'Practice Arena',
+    category: typeof data.category === 'string' && data.category.trim() ? data.category.trim() : 'General',
+    difficulty: typeof data.difficulty === 'string' && data.difficulty.trim() ? data.difficulty.trim() : 'medium',
+    questionCount: Number(data.question_count || 0),
+    practiceDate: typeof data.practice_date === 'string' ? data.practice_date : '',
+    createdAt: Number(data.created_at || 0),
+  };
+}
+
+async function fetchPracticeArenas(
+  db: ReturnType<typeof getAdminDb>,
+  uid: string,
+): Promise<PracticeArenaSummary[]> {
+  try {
+    const snap = await db.collection(COLLECTIONS.QUIZZES)
+      .where('target_uid', '==', uid)
+      .where('source', '==', 'spaced_repetition')
+      .where('status', '==', QUIZ_WAITING)
+      .orderBy('created_at', 'desc')
+      .select('title', 'category', 'difficulty', 'question_count', 'practice_date', 'created_at', 'source', 'status')
+      .limit(3)
+      .get();
+    return snap.docs.map(toPracticeArenaSummary);
+  } catch (err) {
+    if (!isMissingIndexError(err)) {
+      console.warn('[GladiatorDashboard] practice arenas query failed:', err instanceof Error ? err.message : String(err));
+      return [];
+    }
+    const fallbackSnap = await db.collection(COLLECTIONS.QUIZZES)
+      .where('target_uid', '==', uid)
+      .select('title', 'category', 'difficulty', 'question_count', 'practice_date', 'created_at', 'source', 'status')
+      .limit(100)
+      .get()
+      .catch(() => null);
+    return (fallbackSnap?.docs ?? [])
+      .filter((d) => {
+        const data = d.data();
+        return data.source === 'spaced_repetition' && data.status === QUIZ_WAITING;
+      })
+      .map(toPracticeArenaSummary)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 3);
+  }
+}
+
 export async function GET(req: NextRequest) {
   try {
     const auth = await verifyFirebaseTokenWithRole(req, 'gladiator');
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
-    const _rl = await enforceRateLimit(`gladiator:dashboard:${auth.uid}`, Limits.READ_PER_USER);
+    const _rl = enforceMemoryRateLimit(`gladiator:dashboard:${auth.uid}`, Limits.READ_PER_USER);
     if (_rl) return _rl;
 
     const db = getAdminDb();
-    const [summarySnap, practiceSnap] = await Promise.all([
+    const [summarySnap, practiceArenas] = await Promise.all([
       db.collection(COLLECTIONS.USERS).doc(auth.uid).collection('stats').doc('summary').get().catch(() => null),
-      db.collection(COLLECTIONS.QUIZZES)
-        .where('target_uid', '==', auth.uid)
-        .limit(100)
-        .get()
-        .catch(() => null),
+      fetchPracticeArenas(db, auth.uid),
     ]);
-
-    const practiceArenas: PracticeArenaSummary[] = (practiceSnap?.docs ?? [])
-      .filter((d) => {
-        const data = d.data();
-        return data.source === 'spaced_repetition' && data.status === QUIZ_WAITING;
-      })
-      .map((d) => {
-        const data = d.data();
-        return {
-          quizId: d.id,
-          title: typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'Practice Arena',
-          category: typeof data.category === 'string' && data.category.trim() ? data.category.trim() : 'General',
-          difficulty: typeof data.difficulty === 'string' && data.difficulty.trim() ? data.difficulty.trim() : 'medium',
-          questionCount: Number(data.question_count || 0),
-          practiceDate: typeof data.practice_date === 'string' ? data.practice_date : '',
-          createdAt: Number(data.created_at || 0),
-        };
-      })
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, 3);
 
     const USER_SUMMARY_TTL_MS = 2 * 60 * 1000;
     const cachedSummary = summarySnap?.exists ? (summarySnap.data() as Partial<UserStatsSummary>) : null;

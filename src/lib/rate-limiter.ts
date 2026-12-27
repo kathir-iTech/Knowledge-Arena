@@ -102,6 +102,94 @@ class FirestoreRateLimiter {
 
 export const rateLimiter = new FirestoreRateLimiter();
 
+interface MemoryBucket {
+  timestamps: number[];
+  windowMs: number;
+}
+
+export const DEFAULT_MEMORY_RATE_LIMIT_MAX_KEYS = 2000;
+
+/**
+ * Bounded in-memory sliding-window rate limiter for non-billing read endpoints.
+ * Keeps read traffic off Firestore `rate_limits` transactions while bounding
+ * memory growth via expired-bucket sweeping and LRU eviction.
+ */
+export class BoundedMemoryRateLimiter {
+  private readonly buckets = new Map<string, MemoryBucket>();
+  private readonly maxKeys: number;
+
+  constructor(maxKeys: number = DEFAULT_MEMORY_RATE_LIMIT_MAX_KEYS) {
+    this.maxKeys = Math.max(1, Math.floor(maxKeys));
+  }
+
+  get size(): number {
+    return this.buckets.size;
+  }
+
+  private evictIfNeeded(now: number): void {
+    if (this.buckets.size < this.maxKeys) return;
+    for (const [k, bucket] of this.buckets.entries()) {
+      const latest = bucket.timestamps[bucket.timestamps.length - 1] ?? 0;
+      if (bucket.timestamps.length === 0 || now - latest >= bucket.windowMs) {
+        this.buckets.delete(k);
+      }
+    }
+    while (this.buckets.size >= this.maxKeys) {
+      const oldestKey = this.buckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.buckets.delete(oldestKey);
+    }
+  }
+
+  check(
+    key: string,
+    config: RateLimitConfig,
+    now: number = Date.now(),
+  ): RateLimitResult {
+    const safeKey = sanitizeRateLimitKey(key);
+    const windowMs = Math.max(1, Math.floor(config.windowMs));
+    const maxRequests = Math.max(1, Math.floor(config.maxRequests));
+    const cutoff = now - windowMs;
+
+    const existing = this.buckets.get(safeKey);
+    const timestamps = existing ? existing.timestamps.filter(ts => ts > cutoff) : [];
+
+    if (existing) {
+      // Refresh LRU insertion order.
+      this.buckets.delete(safeKey);
+    } else {
+      this.evictIfNeeded(now);
+    }
+
+    if (timestamps.length >= maxRequests) {
+      this.buckets.set(safeKey, { timestamps, windowMs });
+      return {
+        allowed: false,
+        remaining: 0,
+        resetAt: timestamps[0] + windowMs,
+      };
+    }
+
+    timestamps.push(now);
+    this.buckets.set(safeKey, { timestamps, windowMs });
+    return {
+      allowed: true,
+      remaining: Math.max(0, maxRequests - timestamps.length),
+      resetAt: timestamps[0] + windowMs,
+    };
+  }
+
+  clear(key?: string): void {
+    if (key === undefined) {
+      this.buckets.clear();
+      return;
+    }
+    this.buckets.delete(sanitizeRateLimitKey(key));
+  }
+}
+
+export const memoryRateLimiter = new BoundedMemoryRateLimiter();
+
 export const Limits = {
   LOGIN_PER_IP: { maxRequests: 25, windowMs: 60000, message: 'Too many login attempts from this network. Please wait 1 minute.' },
   LOGIN_PER_EMAIL: { maxRequests: 5, windowMs: 60000, message: 'Too many login attempts for this account. Please wait 1 minute.' },
@@ -150,6 +238,31 @@ export function buildRateLimitHeaders(result: { remaining: number; resetAt: numb
     'X-RateLimit-Reset': String(Math.ceil(result.resetAt / 1000)),
     'Retry-After': String(retryAfterSec),
   };
+}
+
+export function enforceMemoryRateLimit(
+  key: string,
+  config: RateLimitConfig,
+  meta?: { actor?: string; actorRole?: string; target?: string }
+): NextResponse | null {
+  const result = memoryRateLimiter.check(key, config);
+  if (result.allowed) return null;
+  logSecurityEventThrottled(`rate_limited:${key}`, {
+    event: 'rate_limited',
+    actor: meta?.actor ?? key,
+    actorRole: meta?.actorRole,
+    target: meta?.target ?? key,
+    detail: config.message ?? 'Rate limit exceeded.',
+    metadata: { key, maxRequests: config.maxRequests, windowMs: config.windowMs },
+  });
+  const headers = buildRateLimitHeaders(result);
+  return NextResponse.json(
+    {
+      error: config.message ?? 'Rate limit exceeded.',
+      retryAfter: parseInt(headers['Retry-After'], 10),
+    },
+    { status: 429, headers }
+  );
 }
 
 export async function enforceRateLimit(

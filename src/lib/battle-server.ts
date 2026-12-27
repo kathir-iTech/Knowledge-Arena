@@ -17,7 +17,9 @@ import {
   ANSWER_GRACE_MS,
   ANSWER_VIOLATION_MARGIN_MS,
   SUBMIT_CLOCK_SKEW_TOLERANCE_MS,
+  PARTICIPANT_SHARD_COUNT,
 } from '@/lib/constants';
+import type { LeaderboardSnapshot, LeaderboardSnapshotEntry } from '@/lib/schemas';
 import { logSecurityViolation } from '@/lib/security-log';
 import { notificationService } from '@/services/notification.service';
 import {
@@ -111,6 +113,168 @@ export function quizConfigRef(quizId: string) {
   return getAdminDb()
     .collection(COLLECTIONS.QUIZZES).doc(quizId)
     .collection(COLLECTIONS.QUIZ_CONFIG).doc(QUIZ_CONFIG_SETTINGS_DOC);
+}
+
+/**
+ * Deterministic shard bucket ('0'..'9') for a participant UID so concurrent
+ * joins spread writes across `PARTICIPANT_SHARD_COUNT` shard docs instead of
+ * hammering `quizzes/{quizId}` (1 write/sec hot-doc limit).
+ */
+export function participantShardId(uid: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < uid.length; i++) {
+    hash ^= uid.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return String((hash >>> 0) % PARTICIPANT_SHARD_COUNT);
+}
+
+export function participantShardRef(quizId: string, shardId: string) {
+  return getAdminDb()
+    .collection(COLLECTIONS.QUIZZES).doc(quizId)
+    .collection(COLLECTIONS.META_SHARDS).doc(shardId);
+}
+
+export function sumParticipantShards(
+  docs: ReadonlyArray<{ data: () => DocumentData | undefined }>,
+): number {
+  let total = 0;
+  for (const d of docs) {
+    const c = d.data()?.count;
+    if (typeof c === 'number' && Number.isFinite(c) && c > 0) {
+      total += Math.floor(c);
+    }
+  }
+  return total;
+}
+
+/**
+ * Reads participant count from `quizzes/{quizId}/meta_shards/*` (at most 11
+ * tiny docs including optional `legacy` baseline), falling back to legacy
+ * `quizData.participantCount` when shards have not been initialized yet.
+ */
+export async function getShardedParticipantCount(
+  quizId: string,
+  quizData?: DocumentData | null,
+): Promise<number> {
+  const db = getAdminDb();
+  const shardsSnap = await db
+    .collection(COLLECTIONS.QUIZZES).doc(quizId)
+    .collection(COLLECTIONS.META_SHARDS)
+    .get();
+  if (!shardsSnap.empty) {
+    return sumParticipantShards(shardsSnap.docs);
+  }
+  const legacy = quizData?.participantCount;
+  return typeof legacy === 'number' && Number.isFinite(legacy) && legacy >= 0
+    ? Math.floor(legacy)
+    : 0;
+}
+
+/**
+ * Looks up a single question document by `sort_index` (1 read on the normal
+ * contiguous path). Falls back to scanning `orderBy('sort_index')` only when
+ * no document matches directly (legacy quizzes with gaps/missing sort_index).
+ */
+export async function findQuestionDocByIndex(
+  quizRef: FirebaseFirestore.DocumentReference,
+  index: number,
+  tx?: FirebaseFirestore.Transaction,
+): Promise<FirebaseFirestore.QueryDocumentSnapshot | null> {
+  const indexedQuery = quizRef
+    .collection(COLLECTIONS.QUESTIONS)
+    .where('sort_index', '==', index)
+    .limit(1);
+  const directSnap = tx ? await tx.get(indexedQuery) : await indexedQuery.get();
+  if (!directSnap.empty) {
+    return directSnap.docs[0] ?? null;
+  }
+  const fallbackQuery = quizRef
+    .collection(COLLECTIONS.QUESTIONS)
+    .orderBy('sort_index');
+  const fallbackSnap = tx ? await tx.get(fallbackQuery) : await fallbackQuery.get();
+  return fallbackSnap.docs[index] ?? null;
+}
+
+export const LEADERBOARD_SNAPSHOT_MAX_ENTRIES = 50;
+
+export function buildLeaderboardSnapshot(
+  participants: ReadonlyArray<{ id: string; data: DocumentData }>,
+  creatorId?: string,
+  maxEntries: number = LEADERBOARD_SNAPSHOT_MAX_ENTRIES,
+  updatedAt: number = Date.now(),
+): LeaderboardSnapshot {
+  const eligible = participants
+    .filter((p) => (!creatorId || p.id !== creatorId) && p.data?.status !== PS_BLOCKED)
+    .map((p) => {
+      const rawScore = Number(p.data?.score ?? 0);
+      const score = Number.isFinite(rawScore) ? rawScore : 0;
+      const statusRaw = String(p.data?.status ?? 'playing');
+      const status: LeaderboardSnapshotEntry['status'] =
+        statusRaw === 'finished' || statusRaw === 'blocked' || statusRaw === 'flagged'
+          ? statusRaw
+          : 'playing';
+      const entry: LeaderboardSnapshotEntry = {
+        user_id: p.id,
+        score,
+        status,
+        rank: 0,
+      };
+      if (typeof p.data?.name === 'string' && p.data.name.trim()) {
+        entry.name = p.data.name.trim().slice(0, 80);
+      }
+      if (typeof p.data?.avatar === 'string' && p.data.avatar.trim()) {
+        entry.avatar = p.data.avatar.trim().slice(0, 32);
+      }
+      return entry;
+    })
+    .sort((a, b) => b.score - a.score || a.user_id.localeCompare(b.user_id));
+
+  const total = eligible.length;
+  let scoreSum = 0;
+  let maxScore = 0;
+  for (let i = 0; i < eligible.length; i++) {
+    eligible[i].rank = i + 1;
+    scoreSum += eligible[i].score;
+    if (i === 0 || eligible[i].score > maxScore) {
+      maxScore = eligible[i].score;
+    }
+  }
+
+  return {
+    entries: eligible.slice(0, Math.max(1, maxEntries)),
+    total,
+    avgScore: total > 0 ? Math.round(scoreSum / total) : 0,
+    maxScore: total > 0 ? maxScore : 0,
+    updatedAt,
+  };
+}
+
+/**
+ * Persists final `leaderboard_snapshot` and exact non-blocked `participantCount`
+ * onto `quizzes/{quizId}` once a battle reaches a finished state.
+ */
+export async function writeFinalQuizSummary(quizId: string): Promise<string[]> {
+  const db = getAdminDb();
+  const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
+  const [quizSnap, partsSnap] = await Promise.all([
+    quizRef.get(),
+    quizRef.collection(COLLECTIONS.PARTICIPANTS).select('status', 'score', 'name', 'avatar').get(),
+  ]);
+  const creatorId = typeof quizSnap.data()?.created_by === 'string'
+    ? (quizSnap.data()!.created_by as string)
+    : undefined;
+  const rows = partsSnap.docs.map((d) => ({ id: d.id, data: d.data() as DocumentData }));
+  const snapshot = buildLeaderboardSnapshot(rows, creatorId);
+  if (quizSnap.exists) {
+    await quizRef.update({
+      participantCount: snapshot.total,
+      leaderboard_snapshot: snapshot,
+    });
+  }
+  return rows
+    .filter((p) => (!creatorId || p.id !== creatorId) && p.data?.status !== PS_BLOCKED)
+    .map((p) => p.id);
 }
 
 export function scoringConfigFrom(doc: DocumentData | undefined, legacyQuiz?: DocumentData): DocumentData | null | undefined {
@@ -475,8 +639,6 @@ export async function updatePlatformStatsOnFinish(quizId: string): Promise<void>
         durationCount: nextDurationCount,
         averageBattleDuration:
           nextDurationCount > 0 ? Math.round(nextDurationMs / nextDurationCount / 60000) : 0,
-        // Mark cache dirty (0) so next executive workspace read refreshes live/active/recent counters cleanly.
-        updatedAt: 0,
       });
       tx.update(quizRef, { stats_aggregated: true });
     });
@@ -799,8 +961,8 @@ export async function awardBattleAchievements(quizId: string): Promise<void> {
     const questionCount = typeof quizData.question_count === 'number' ? quizData.question_count : 0;
 
     const [partsSnap, qSnap] = await Promise.all([
-      db.collection(COLLECTIONS.QUIZZES).doc(quizId).collection(COLLECTIONS.PARTICIPANTS).get(),
-      db.collection(COLLECTIONS.QUIZZES).doc(quizId).collection(COLLECTIONS.QUESTIONS).get(),
+      db.collection(COLLECTIONS.QUIZZES).doc(quizId).collection(COLLECTIONS.PARTICIPANTS).select('score', 'status', 'best_streak').get(),
+      db.collection(COLLECTIONS.QUIZZES).doc(quizId).collection(COLLECTIONS.QUESTIONS).select('questionStats').get(),
     ]);
 
     const gladiators = partsSnap.docs
@@ -817,7 +979,7 @@ export async function awardBattleAchievements(quizId: string): Promise<void> {
     for (const qDoc of qSnap.docs) {
       const qs = qDoc.data()?.questionStats as { correctOptionIndex?: number | null } | undefined;
       if (typeof qs?.correctOptionIndex !== 'number') continue;
-      const subs = await qDoc.ref.collection(COLLECTIONS.SUBMISSIONS).get();
+      const subs = await qDoc.ref.collection(COLLECTIONS.SUBMISSIONS).select('selected_option').get();
       for (const s of subs.docs) {
         if (s.data()?.selected_option === qs.correctOptionIndex) {
           totalCorrectByUid[s.id] = (totalCorrectByUid[s.id] || 0) + 1;
@@ -910,6 +1072,7 @@ async function runPostFinishSideEffects(quizId: string): Promise<void> {
     const qSnap = await getAdminDb()
       .collection(COLLECTIONS.QUIZZES).doc(quizId)
       .collection(COLLECTIONS.QUESTIONS)
+      .select()
       .get();
     await Promise.all(qSnap.docs.map(d => writeQuestionStats(quizId, d.id)));
   } catch (err) {
@@ -918,18 +1081,9 @@ async function runPostFinishSideEffects(quizId: string): Promise<void> {
 
   let participantUids: string[] = [];
   try {
-    const quizSnap = await getAdminDb().collection(COLLECTIONS.QUIZZES).doc(quizId).get();
-    const creatorId = typeof quizSnap.data()?.created_by === 'string' ? quizSnap.data()!.created_by : undefined;
-    const partsSnap = await getAdminDb()
-      .collection(COLLECTIONS.QUIZZES).doc(quizId)
-      .collection(COLLECTIONS.PARTICIPANTS)
-      .select('status')
-      .get();
-    participantUids = partsSnap.docs
-      .filter((d) => d.id !== creatorId && d.data()?.status !== PS_BLOCKED)
-      .map((d) => d.id);
+    participantUids = await writeFinalQuizSummary(quizId);
   } catch (err) {
-    console.error('[finishBattle] participants lookup for summaries failed:', err);
+    console.error('[finishBattle] final quiz summary update failed:', err);
   }
 
   await Promise.allSettled([
@@ -965,7 +1119,7 @@ export async function finishBattle(
 
     assertQuizTransition(status, QUIZ_FINISHED);
 
-    const partsCol = quizRef.collection(COLLECTIONS.PARTICIPANTS);
+    const partsCol = quizRef.collection(COLLECTIONS.PARTICIPANTS).select('status');
     const partsSnap = await tx.get(partsCol);
     const now = Date.now();
     const pendingFinishes: Array<{ ref: DocumentReference; data: DocumentData }> = [];
@@ -1053,6 +1207,7 @@ export async function notifyBattleCompleted(quizId: string): Promise<void> {
   const partsSnap = await db
     .collection(COLLECTIONS.QUIZZES).doc(quizId)
     .collection(COLLECTIONS.PARTICIPANTS)
+    .select('score', 'status', 'name')
     .get();
 
   const gladiators = partsSnap.docs
@@ -1150,7 +1305,7 @@ export async function advanceQuestion(quizId: string, expectedFromIndex: number)
     const pendingFinishes: Array<{ ref: DocumentReference; data: DocumentData }> = [];
     let nextQuestionRef: DocumentReference | null = null;
     if (ended) {
-      const partsCol = quizRef.collection(COLLECTIONS.PARTICIPANTS);
+      const partsCol = quizRef.collection(COLLECTIONS.PARTICIPANTS).select('status');
       const partsSnap = await tx.get(partsCol);
       for (const pSnap of partsSnap.docs) {
         if (pSnap.id === quiz.created_by || pSnap.data()?.status === PS_BLOCKED || pSnap.data()?.status === PS_FINISHED) {
@@ -1162,10 +1317,8 @@ export async function advanceQuestion(quizId: string, expectedFromIndex: number)
         });
       }
     } else {
-      const questionsSnap = await tx.get(
-        quizRef.collection(COLLECTIONS.QUESTIONS).orderBy('sort_index')
-      );
-      nextQuestionRef = questionsSnap.docs[nextIndex]?.ref ?? null;
+      const nextQuestionDoc = await findQuestionDocByIndex(quizRef, nextIndex, tx);
+      nextQuestionRef = nextQuestionDoc?.ref ?? null;
     }
 
     const quizUpdate: DocumentData = {
@@ -1549,7 +1702,13 @@ export async function evaluateQuestionForAll(
       const scoreToAdd = baseScore + streakBonus;
       plans.push({ ref: pSnap.ref, scoreToAdd, newStreak, bestStreak: Math.max(bestStreak, newStreak) });
     }
+    const deltaByUid = new Map<string, { scoreToAdd: number; newStreak: number; bestStreak: number }>();
     for (const plan of plans) {
+      deltaByUid.set(plan.ref.id, {
+        scoreToAdd: plan.scoreToAdd,
+        newStreak: plan.newStreak,
+        bestStreak: plan.bestStreak,
+      });
       const update: DocumentData = {
         current_streak: plan.newStreak,
         best_streak: plan.bestStreak,
@@ -1559,7 +1718,23 @@ export async function evaluateQuestionForAll(
       }
       tx.update(plan.ref, update);
     }
+    const creatorId = typeof quiz.created_by === 'string' ? quiz.created_by : undefined;
+    const snapshotRows = partsSnap.docs.map((pSnap) => {
+      const rawData = (pSnap.data() ?? {}) as DocumentData;
+      const plan = deltaByUid.get(pSnap.id);
+      if (!plan) return { id: pSnap.id, data: rawData };
+      const baseScore = Number(rawData.score ?? 0);
+      return {
+        id: pSnap.id,
+        data: {
+          ...rawData,
+          score: (Number.isFinite(baseScore) ? baseScore : 0) + plan.scoreToAdd,
+        },
+      };
+    });
+    const leaderboardSnapshot = buildLeaderboardSnapshot(snapshotRows, creatorId);
     tx.update(questionRef, { scored: true });
+    tx.update(quizRef, { leaderboard_snapshot: leaderboardSnapshot });
     didScore = true;
   });
 
@@ -1585,7 +1760,7 @@ export async function endBattleIfAllFinished(quizId: string): Promise<boolean> {
     }
     if (quiz.status !== QUIZ_LIVE && quiz.status !== QUIZ_PAUSED) return;
 
-    const partsSnap = await tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS));
+    const partsSnap = await tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS).select('status'));
     const creatorId = quiz.created_by;
     const students = partsSnap.docs.filter(d => d.id !== creatorId && d.data()?.status !== PS_BLOCKED);
     if (students.length === 0) return;

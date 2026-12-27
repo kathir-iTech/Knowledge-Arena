@@ -17,6 +17,7 @@ import {
   loadQuizDoc,
   sweepStaleLiveArena,
   getMsOrNull,
+  findQuestionDocByIndex,
 } from '@/lib/battle-server';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
 
@@ -70,11 +71,7 @@ export async function POST(req: NextRequest) {
     }
 
     const index = quiz.current_question_index ?? 0;
-    const qSnap = await quizRef
-      .collection(COLLECTIONS.QUESTIONS)
-      .orderBy('sort_index')
-      .get();
-    const currentQuestion = qSnap.docs[index];
+    const currentQuestion = await findQuestionDocByIndex(quizRef, index);
     if (!currentQuestion) {
       return NextResponse.json({ error: 'No active question to advance' }, { status: 409 });
     }
@@ -87,7 +84,7 @@ export async function POST(req: NextRequest) {
     }
 
     const commanderPresence = await getAdminRtdb().ref(`presence/${quizId}/${commanderUid}`).get();
-    if (commanderPresence.exists()) {
+    if (commanderPresence.exists() && commanderPresence.val()?.online !== false) {
       if (quiz.commander_absent_since) {
         await quizRef.update({ commander_absent_since: null }).catch(() => {});
       }

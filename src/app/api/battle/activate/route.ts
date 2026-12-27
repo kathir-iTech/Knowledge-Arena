@@ -16,7 +16,14 @@ import {
   buildPerQuestionOptionShuffle,
 } from '@/lib/battle-machine';
 import { selectNextQuestion } from '@/lib/cat-engine';
-import { writeBattleLog, getMsOrNull, isCreator, battleErrorResponse, toCatBank } from '@/lib/battle-server';
+import {
+  writeBattleLog,
+  getMsOrNull,
+  isCreator,
+  battleErrorResponse,
+  toCatBank,
+  findQuestionDocByIndex,
+} from '@/lib/battle-server';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
@@ -70,8 +77,8 @@ export async function POST(req: NextRequest) {
 
       if (quiz.battle_mode === BATTLE_MODE_INDEPENDENT) {
         const [qSnap, partsSnap] = await Promise.all([
-          tx.get(quizRef.collection(COLLECTIONS.QUESTIONS).orderBy('sort_index')),
-          tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS)),
+          tx.get(quizRef.collection(COLLECTIONS.QUESTIONS).select('options', 'questionStats', 'sort_index').orderBy('sort_index')),
+          tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS).select('status', 'current_question_index', 'question_order', 'option_shuffle')),
         ]);
         const questions = qSnap.docs.map(d => ({
           id: d.id,
@@ -107,8 +114,8 @@ export async function POST(req: NextRequest) {
           pendingPartUpdates.push({ ref: pSnap.ref, data: partUpdate });
         }
       } else {
-        const qSnap = await tx.get(quizRef.collection(COLLECTIONS.QUESTIONS).orderBy('sort_index'));
-        syncFirstQuestionRef = qSnap.docs[0]?.ref ?? null;
+        const firstQuestion = await findQuestionDocByIndex(quizRef, 0, tx);
+        syncFirstQuestionRef = firstQuestion?.ref ?? null;
       }
 
       didActivate = true;

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { getAdminDb, getAdminAuth, getAdminRtdb } from '@/lib/firebase-admin';
-import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
+import { enforceMemoryRateLimit, Limits } from '@/lib/rate-limiter';
 import { getConfiguredKeys, getKeyHealth } from '@/ai/key-resolver';
 import { QUIZ_WAITING, QUIZ_READY, QUIZ_LIVE, QUIZ_PAUSED, QUIZ_FINISHED, PS_BLOCKED } from '@/lib/constants';
 
@@ -73,13 +73,55 @@ async function getSystemHealth() {
   return checks;
 }
 
+const WORKSPACE_LOGS_TTL_MS = 60 * 1000;
+
+interface WorkspaceLogsSummary {
+  cachedAt: number;
+  recentActivity: Array<{
+    id: string;
+    timestamp: unknown;
+    actor: unknown;
+    actorRole: unknown;
+    action: unknown;
+    target: unknown;
+    metadata: Record<string, unknown>;
+  }>;
+  lastBackupAt: number | null;
+  latestAiFailures: Array<{
+    id: string;
+    model: string;
+    error: string | null;
+    createdAt: number;
+  }>;
+  aiSummary: {
+    total: number;
+    failures: number;
+    successRate: number | null;
+    avgDurationMs: number;
+    topModel: string | null;
+  };
+  failedLogins24h: number;
+  recentSecurityEvents: Array<{
+    id: string;
+    event: unknown;
+    actor: unknown;
+    actorRole: unknown;
+    target: unknown;
+    detail: unknown;
+    metadata: Record<string, unknown>;
+    timestamp: number | null;
+  }>;
+}
+
+let cachedLogsSummary: WorkspaceLogsSummary | null = null;
+
 export async function GET(req: NextRequest) {
   try {
     const auth = await verifyFirebaseTokenWithRole(req, 'executive');
     if (!auth) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
-    const _rl = await enforceRateLimit(`executive:workspace:${auth.uid}`, Limits.READ_PER_USER);
+    const _rl = enforceMemoryRateLimit(`executive:workspace:${auth.uid}`, Limits.READ_PER_USER);
     if (_rl) return _rl;
 
     const now = Date.now();
@@ -91,72 +133,119 @@ export async function GET(req: NextRequest) {
 
     const db = getAdminDb();
     const platformStatsRef = db.collection('platform_stats').doc('global');
-    const [statsSnap, auditSnap, aiLogsSnap, securitySnap] = await Promise.all([
-      platformStatsRef.get().catch(() => null),
-      db.collection('auditLogs').orderBy('timestamp', 'desc').limit(50).get(),
-      db.collection('ai_logs').orderBy('createdAt', 'desc').limit(200).get(),
-      db.collection('security_logs').orderBy('createdAt', 'desc').limit(100).get(),
-    ]);
+    const logsFresh =
+      cachedLogsSummary !== null &&
+      now - cachedLogsSummary.cachedAt >= 0 &&
+      now - cachedLogsSummary.cachedAt < WORKSPACE_LOGS_TTL_MS;
 
-    const recentActivity = auditSnap.docs.map(d => {
-      const data = d.data();
-      return {
-        id: d.id,
-        timestamp: data.timestamp,
-        actor: data.actor,
-        actorRole: data.actorRole,
-        action: data.action,
-        target: data.target,
-        metadata: data.metadata || {},
-      };
-    });
+    const statsSnap = await platformStatsRef.get().catch(() => null);
+    let logsSummary: WorkspaceLogsSummary;
 
-    const lastBackupAt = auditSnap.docs
-      .map(d => ({ action: d.data().action, timestamp: d.data().timestamp || 0 }))
-      .find(a => a.action === 'backup_created')?.timestamp ?? null;
+    if (logsFresh && cachedLogsSummary) {
+      logsSummary = cachedLogsSummary;
+    } else {
+      const [auditSnap, aiLogsSnap, securitySnap] = await Promise.all([
+        db.collection('auditLogs')
+          .orderBy('timestamp', 'desc')
+          .select('timestamp', 'actor', 'actorRole', 'action', 'target', 'metadata')
+          .limit(50)
+          .get(),
+        db.collection('ai_logs')
+          .orderBy('createdAt', 'desc')
+          .select('createdAt', 'success', 'model', 'durationMs', 'error')
+          .limit(200)
+          .get(),
+        db.collection('security_logs')
+          .orderBy('createdAt', 'desc')
+          .select('event', 'actor', 'actorRole', 'target', 'detail', 'metadata', 'createdAt', 'timestamp')
+          .limit(100)
+          .get(),
+      ]);
 
-    const aiLogs = aiLogsSnap.docs
-      .map(d => {
+      const recentActivity = auditSnap.docs.map(d => {
         const data = d.data();
         return {
           id: d.id,
-          createdAt: data.createdAt?.toMillis?.() ?? data.createdAt ?? 0,
-          success: !!data.success,
-          model: data.model || 'unknown',
-          durationMs: data.durationMs || 0,
-          error: data.error || null,
+          timestamp: data.timestamp,
+          actor: data.actor,
+          actorRole: data.actorRole,
+          action: data.action,
+          target: data.target,
+          metadata: data.metadata || {},
         };
-      })
-      .filter(l => l.createdAt >= now - 30 * dayMs);
-    const aiFailures = aiLogs.filter(l => !l.success);
-    const aiSummary = {
-      total: aiLogs.length,
-      failures: aiFailures.length,
-      successRate: aiLogs.length > 0 ? Math.round(((aiLogs.length - aiFailures.length) / aiLogs.length) * 100) : null,
-      avgDurationMs: aiLogs.length > 0 ? Math.round(aiLogs.reduce((s, l) => s + l.durationMs, 0) / aiLogs.length) : 0,
-      topModel: aiLogs.length > 0
-        ? Object.entries(aiLogs.reduce<Record<string, number>>((acc, l) => {
-            acc[l.model] = (acc[l.model] || 0) + 1;
-            return acc;
-          }, {})).sort(([, a], [, b]) => b - a)[0][0]
-        : null,
-    };
+      });
 
-    const securityEntries = securitySnap.docs.map(d => {
-      const data = d.data();
-      return {
-        id: d.id,
-        event: data.event,
-        actor: data.actor,
-        actorRole: data.actorRole || null,
-        target: data.target || null,
-        detail: data.detail || null,
-        metadata: data.metadata || {},
-        timestamp: data.createdAt?.toMillis?.() ?? data.timestamp ?? null,
+      const lastBackupAt = auditSnap.docs
+        .map(d => ({ action: d.data().action, timestamp: d.data().timestamp || 0 }))
+        .find(a => a.action === 'backup_created')?.timestamp ?? null;
+
+      const aiLogs = aiLogsSnap.docs
+        .map(d => {
+          const data = d.data();
+          return {
+            id: d.id,
+            createdAt: data.createdAt?.toMillis?.() ?? data.createdAt ?? 0,
+            success: !!data.success,
+            model: data.model || 'unknown',
+            durationMs: data.durationMs || 0,
+            error: data.error || null,
+          };
+        })
+        .filter(l => l.createdAt >= now - 30 * dayMs);
+      const aiFailures = aiLogs.filter(l => !l.success);
+      const aiSummary = {
+        total: aiLogs.length,
+        failures: aiFailures.length,
+        successRate: aiLogs.length > 0 ? Math.round(((aiLogs.length - aiFailures.length) / aiLogs.length) * 100) : null,
+        avgDurationMs: aiLogs.length > 0 ? Math.round(aiLogs.reduce((s, l) => s + l.durationMs, 0) / aiLogs.length) : 0,
+        topModel: aiLogs.length > 0
+          ? Object.entries(aiLogs.reduce<Record<string, number>>((acc, l) => {
+              acc[l.model] = (acc[l.model] || 0) + 1;
+              return acc;
+            }, {})).sort(([, a], [, b]) => b - a)[0][0]
+          : null,
       };
-    });
-    const failedLogins24h = securityEntries.filter(s => s.event === 'login_failed' && s.timestamp && s.timestamp >= now - dayMs).length;
-    const recentSecurityEvents = securityEntries.slice(0, 5);
+
+      const securityEntries = securitySnap.docs.map(d => {
+        const data = d.data();
+        return {
+          id: d.id,
+          event: data.event,
+          actor: data.actor,
+          actorRole: data.actorRole || null,
+          target: data.target || null,
+          detail: data.detail || null,
+          metadata: data.metadata || {},
+          timestamp: data.createdAt?.toMillis?.() ?? data.timestamp ?? null,
+        };
+      });
+      const failedLogins24h = securityEntries.filter(s => s.event === 'login_failed' && s.timestamp && s.timestamp >= now - dayMs).length;
+
+      logsSummary = {
+        cachedAt: now,
+        recentActivity,
+        lastBackupAt,
+        latestAiFailures: aiFailures.slice(0, 5).map(f => ({
+          id: f.id,
+          model: f.model,
+          error: f.error,
+          createdAt: f.createdAt,
+        })),
+        aiSummary,
+        failedLogins24h,
+        recentSecurityEvents: securityEntries.slice(0, 5),
+      };
+      cachedLogsSummary = logsSummary;
+    }
+
+    const {
+      recentActivity,
+      lastBackupAt,
+      latestAiFailures,
+      aiSummary,
+      failedLogins24h,
+      recentSecurityEvents,
+    } = logsSummary;
 
     const PLATFORM_STATS_TTL_MS = 5 * 60 * 1000;
     const cachedStats = statsSnap?.exists ? (statsSnap.data() as Record<string, unknown>) : null;
@@ -168,7 +257,23 @@ export async function GET(req: NextRequest) {
       now - cachedUpdatedAt >= 0 &&
       now - cachedUpdatedAt < PLATFORM_STATS_TTL_MS;
     if (cachedStats && isStatsFresh) {
-      const systemHealth = await getSystemHealth();
+      const [liveCounts, systemHealth] = await Promise.all([
+        Promise.allSettled([
+          db.collection('quizzes').where('status', '==', QUIZ_LIVE).count().get(),
+          db.collection('quizzes').where('status', 'in', [QUIZ_WAITING, QUIZ_READY]).count().get(),
+          db.collection('quizzes').where('status', '==', QUIZ_PAUSED).count().get(),
+        ]),
+        getSystemHealth(),
+      ]);
+      const liveActive = liveCounts[0]?.status === 'fulfilled'
+        ? liveCounts[0].value.data().count
+        : Number(cachedStats.activeBattles ?? 0);
+      const liveWaiting = liveCounts[1]?.status === 'fulfilled'
+        ? liveCounts[1].value.data().count
+        : Number(cachedStats.waitingBattles ?? 0);
+      const livePaused = liveCounts[2]?.status === 'fulfilled'
+        ? liveCounts[2].value.data().count
+        : Number(cachedStats.pausedBattles ?? 0);
       return NextResponse.json({
         executives: Number(cachedStats.executives ?? 0),
         commanders: Number(cachedStats.commanders ?? 0),
@@ -183,9 +288,9 @@ export async function GET(req: NextRequest) {
         questionsAddedThisWeek: Number(cachedStats.questionsAddedThisWeek ?? 0),
         battles: Number(cachedStats.battles ?? 0),
         completedBattles: Number(cachedStats.completedBattles ?? 0),
-        activeBattles: Number(cachedStats.activeBattles ?? 0),
-        waitingBattles: Number(cachedStats.waitingBattles ?? 0),
-        pausedBattles: Number(cachedStats.pausedBattles ?? 0),
+        activeBattles: liveActive,
+        waitingBattles: liveWaiting,
+        pausedBattles: livePaused,
         battlesToday: Number(cachedStats.battlesToday ?? 0),
         battlesThisWeek: Number(cachedStats.battlesThisWeek ?? 0),
         newUsersToday: Number(cachedStats.newUsersToday ?? 0),
@@ -201,18 +306,13 @@ export async function GET(req: NextRequest) {
         activeCommandersList: Array.isArray(cachedStats.activeCommandersList) ? cachedStats.activeCommandersList : [],
         recentRequests: Array.isArray(cachedStats.recentRequests) ? cachedStats.recentRequests : [],
         recentActivity,
-        latestAiFailures: aiFailures.slice(0, 5).map(f => ({
-          id: f.id,
-          model: f.model,
-          error: f.error,
-          createdAt: f.createdAt,
-        })),
+        latestAiFailures,
         aiSummary,
         failedLogins24h,
         recentSecurityEvents,
         lastBackupAt,
         realtime: {
-          liveBattles: Number(cachedStats.activeBattles ?? 0),
+          liveBattles: liveActive,
           connections: Number(cachedStats.realtimeConnections ?? 0),
         },
         storage: {
@@ -239,7 +339,7 @@ export async function GET(req: NextRequest) {
       db.collection('question_bank').select('createdBy', 'source', 'category', 'createdAt').limit(5000).get(),
       db.collection('quizzes').select('title', 'status', 'created_by', 'created_at', 'finished_at', 'participantCount', 'question_count', 'difficulty').limit(2000).get(),
       db.collection('conversations').select('messageCount').get(),
-      db.collection('announcements').get(),
+      db.collection('announcements').select().get(),
       db.collection('executive_requests').select('status', 'createdAt', 'title', 'commanderId', 'commanderEmail', 'type').get(),
     ]);
 
@@ -495,12 +595,7 @@ export async function GET(req: NextRequest) {
       activeCommandersList,
       recentRequests,
       recentActivity,
-      latestAiFailures: aiFailures.slice(0, 5).map(f => ({
-        id: f.id,
-        model: f.model,
-        error: f.error,
-        createdAt: f.createdAt,
-      })),
+      latestAiFailures,
       aiSummary,
       failedLogins24h,
       recentSecurityEvents,

@@ -25,6 +25,9 @@ import {
   sweepStaleLiveArena,
   writeQuestionStats,
   awardBattleAchievements,
+  findQuestionDocByIndex,
+  writeFinalQuizSummary,
+  updatePlatformStatsOnFinish,
 } from '@/lib/battle-server';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
 
@@ -70,11 +73,7 @@ export async function POST(req: NextRequest) {
     }
 
     const expectedIndex = requestedFromIndex ?? (preQuiz.current_question_index ?? 0);
-    const preQuestionsSnap = await quizRef
-      .collection(COLLECTIONS.QUESTIONS)
-      .orderBy('sort_index')
-      .get();
-    const targetQuestion = preQuestionsSnap.docs[expectedIndex];
+    const targetQuestion = await findQuestionDocByIndex(quizRef, expectedIndex);
     if (!targetQuestion) {
       throw new Error('No question to skip');
     }
@@ -108,17 +107,26 @@ export async function POST(req: NextRequest) {
         return;
       }
 
-      const questionsSnap = await tx.get(
-        quizRef.collection(COLLECTIONS.QUESTIONS).orderBy('sort_index')
-      );
-      const question = questionsSnap.docs[index];
+      const question = await findQuestionDocByIndex(quizRef, index, tx);
       if (!question) throw new Error('No question to skip');
       skippedQuestionId = question.id;
 
-      const questionCount = quiz.question_count ?? questionsSnap.docs.length;
+      let questionCount =
+        typeof quiz.question_count === 'number' && Number.isFinite(quiz.question_count)
+          ? quiz.question_count
+          : null;
+      if (questionCount === null) {
+        const countSnap = await tx.get(quizRef.collection(COLLECTIONS.QUESTIONS).select());
+        questionCount = countSnap.size;
+      }
       const now = Date.now();
       const nextIndex = index + 1;
       ended = nextIndex >= questionCount;
+      let nextQuestionRef: DocumentReference | null = null;
+      if (!ended) {
+        const nextQuestion = await findQuestionDocByIndex(quizRef, nextIndex, tx);
+        nextQuestionRef = nextQuestion?.ref ?? null;
+      }
       if (ended) {
         assertQuizTransition(String(quiz.status), QUIZ_FINISHED);
       }
@@ -173,11 +181,8 @@ export async function POST(req: NextRequest) {
         tx.set(cfgRef, { skipped_question_ids: [question.id], scoring_config: quiz.scoring_config ?? null });
       }
       tx.update(question.ref, { skipped: true, closed: true });
-      if (!ended) {
-        const nextQuestion = questionsSnap.docs[nextIndex];
-        if (nextQuestion) {
-          tx.update(nextQuestion.ref, { started_at: now, question_paused_ms: 0 });
-        }
+      if (nextQuestionRef) {
+        tx.update(nextQuestionRef, { started_at: now, question_paused_ms: 0 });
       }
       for (const pu of participantUpdates) {
         tx.update(pu.ref, pu.data);
@@ -203,12 +208,15 @@ export async function POST(req: NextRequest) {
         actorRole: 'commander',
         metadata: { reason: 'question_skipped_last' },
       });
+      const allQuestionIdsSnap = await quizRef.collection(COLLECTIONS.QUESTIONS).select().get();
       await Promise.allSettled(
-        preQuestionsSnap.docs.map(d => writeQuestionStats(quizId, d.id))
+        allQuestionIdsSnap.docs.map(d => writeQuestionStats(quizId, d.id))
       );
       await Promise.allSettled([
+        writeFinalQuizSummary(quizId),
         notifyBattleCompleted(quizId),
         awardBattleAchievements(quizId),
+        updatePlatformStatsOnFinish(quizId),
       ]);
     }
     return NextResponse.json({ ok: true, ended });

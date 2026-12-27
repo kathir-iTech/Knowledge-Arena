@@ -70,7 +70,8 @@ export const COMMANDER_PRESENCE_WINDOW_MS = 45000;
 export const RECONNECT_SUSPICION_WINDOW_MS = 60000;
 export const ANSWER_GRACE_MS = 3000;
 export const ANSWER_VIOLATION_MARGIN_MS = 15000;
-export const SUBMIT_CLOCK_SKEW_TOLERANCE_MS = 5000;
+export const SUBMIT_CLOCK_SKEW_TOLERANCE_MS = 15000;
+export const PARTICIPANT_SHARD_COUNT = 10;
 
 export const COLLECTIONS = {
   USERS: 'users',
@@ -113,6 +114,8 @@ export const COLLECTIONS = {
   // V1.2 AI Forge version snapshots & Gladiator achievement milestones.
   QUIZ_GENERATIONS: 'quiz_generations',
   ACHIEVEMENTS: 'achievements',
+  // Sharded atomic counters under quizzes/{quizId}/meta_shards/{0..9} (Admin SDK only).
+  META_SHARDS: 'meta_shards',
   // Commander-issued student invite codes (Admin SDK only).
   INVITE_CODES: 'invite_codes',
 } as const;

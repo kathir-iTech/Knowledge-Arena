@@ -49,7 +49,42 @@ export default function QuizResults({ quiz, currentUserId }: { quiz: ValidatedQu
     }
   }, []);
 
+  const completeSnapshot = useMemo(() => {
+    const snap = quiz.leaderboard_snapshot;
+    if (
+      snap &&
+      Array.isArray(snap.entries) &&
+      snap.entries.length > 0 &&
+      typeof snap.total === 'number' &&
+      snap.total <= snap.entries.length &&
+      quiz.start_config?.squads_enabled !== true
+    ) {
+      return snap;
+    }
+    return null;
+  }, [quiz.leaderboard_snapshot, quiz.start_config?.squads_enabled]);
+
   useEffect(() => {
+    if (completeSnapshot) {
+      const mapped: ValidatedParticipant[] = completeSnapshot.entries.map((entry) => ({
+        user_id: entry.user_id,
+        name: entry.name,
+        avatar: entry.avatar,
+        score: entry.score,
+        status: entry.status,
+      }));
+      setParticipants(mapped);
+      setIsLoading(false);
+      setLoadError(false);
+      if (firstLoadRef.current && mapped.length > 0 && !reducedMotionRef.current) {
+        const uid = currentUserId || user?.id || '';
+        if (mapped[0].user_id === uid) {
+          setShowCelebration(true);
+        }
+        firstLoadRef.current = false;
+      }
+      return;
+    }
     setIsLoading(true);
     setLoadError(false);
     const unsub = participantService.subscribeToParticipants(quiz.id, (parts) => {
@@ -71,7 +106,7 @@ export default function QuizResults({ quiz, currentUserId }: { quiz: ValidatedQu
       setIsLoading(false);
     });
     return () => { unsub(); };
-  }, [quiz.id, quiz.created_by, currentUserId, user?.id]);
+  }, [completeSnapshot, quiz.id, quiz.created_by, currentUserId, user?.id]);
 
   useEffect(() => {
     const unsub = participantService.subscribeToSquads(quiz.id, setSquads, () => {});

@@ -4,6 +4,7 @@ import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { QUIZ_WAITING, QUIZ_LIVE, QUIZ_FINISHED } from '@/lib/constants';
+import { getShardedParticipantCount } from '@/lib/battle-server';
 
 export const runtime = 'nodejs';
 
@@ -64,10 +65,19 @@ export async function GET(req: NextRequest) {
       ? Math.round(finishedScores.reduce((a, b) => a + b, 0) / finishedScores.length)
       : 0;
 
+    const liveAndUpcoming = [...activeBattles, ...upcomingBattles].slice(0, 20);
+    const liveCounts = new Map<string, number>();
+    await Promise.allSettled(
+      liveAndUpcoming.map(async (q) => {
+        const count = await getShardedParticipantCount(q.id, q);
+        liveCounts.set(q.id, count);
+      }),
+    );
+
     return NextResponse.json({
       totalBattles: allQuizzes.length,
-      activeBattles: activeBattles.map(q => ({ id: q.id, title: q.title, participantCount: q.participantCount || 0, createdAt: q.created_at })),
-      upcomingBattles: upcomingBattles.map(q => ({ id: q.id, title: q.title, participantCount: q.participantCount || 0, createdAt: q.created_at })),
+      activeBattles: activeBattles.map(q => ({ id: q.id, title: q.title, participantCount: liveCounts.get(q.id) ?? q.participantCount ?? 0, createdAt: q.created_at })),
+      upcomingBattles: upcomingBattles.map(q => ({ id: q.id, title: q.title, participantCount: liveCounts.get(q.id) ?? q.participantCount ?? 0, createdAt: q.created_at })),
       recentBattles: recentBattles.map(q => ({ id: q.id, title: q.title, participantCount: q.participantCount || 0, winnerName: q.winnerName || null, createdAt: q.created_at, score: q.score })),
       stats: {
         totalBattles: allQuizzes.length,

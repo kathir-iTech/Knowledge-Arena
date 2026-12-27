@@ -22,11 +22,30 @@ export interface ScoringConfig {
   time_decay?: boolean;
 }
 
+export interface LeaderboardSnapshotEntry {
+  user_id: string;
+  name?: string;
+  avatar?: string;
+  score: number;
+  status: 'playing' | 'finished' | 'blocked' | 'flagged';
+  rank: number;
+}
+
+export interface LeaderboardSnapshot {
+  entries: LeaderboardSnapshotEntry[];
+  total: number;
+  avgScore: number;
+  maxScore: number;
+  updatedAt: number;
+}
+
 export interface ValidatedQuiz {
   id: string;
   title: string;
   status: 'waiting' | 'ready' | 'starting' | 'live' | 'paused' | 'finished' | 'archived' | 'abandoned';
   created_by: string;
+  participantCount?: number;
+  leaderboard_snapshot?: LeaderboardSnapshot;
   current_question_index?: number;
   question_count?: number;
   question_start_at?: number | null;

@@ -11,6 +11,7 @@ import {
   getMsOrNull,
   battleErrorResponse,
   sweepStaleLiveArena,
+  findQuestionDocByIndex,
 } from '@/lib/battle-server';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
 
@@ -68,11 +69,7 @@ export async function POST(req: NextRequest) {
       if (startedAt === null) {
         throw new Error('Question timer has not started yet');
       }
-      const questionsSnap = await quizRef
-        .collection(COLLECTIONS.QUESTIONS)
-        .orderBy('sort_index')
-        .get();
-      const question = questionsSnap.docs[index];
+      const question = await findQuestionDocByIndex(quizRef, index);
       if (!question) {
         throw new Error('Question not found');
       }

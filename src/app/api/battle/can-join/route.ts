@@ -9,6 +9,7 @@ import {
   normalizeGovernanceConfig,
   governanceConfigFrom,
   canGladiatorAccessArena,
+  getShardedParticipantCount,
 } from '@/lib/battle-server';
 import { logSecurityEventThrottled } from '@/lib/security-log';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
@@ -82,13 +83,7 @@ export async function POST(req: NextRequest) {
         ? Math.floor(maxPartsRaw)
         : null;
     if (maxParts !== null && !partSnap.exists) {
-      let count = typeof quizData.participantCount === 'number' && Number.isFinite(quizData.participantCount)
-        ? quizData.participantCount
-        : null;
-      if (count === null) {
-        const partsSnap = await quizRef.collection(COLLECTIONS.PARTICIPANTS).get();
-        count = partsSnap.docs.filter(d => d.id !== quizData.created_by && d.data()?.status !== PS_BLOCKED).length;
-      }
+      const count = await getShardedParticipantCount(quizId, quizData);
       if (count >= maxParts) {
         return NextResponse.json({ allowed: false, reason: 'This arena is full. Please contact your Commander.' });
       }

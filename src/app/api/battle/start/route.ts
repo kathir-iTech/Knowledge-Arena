@@ -38,13 +38,13 @@ export async function POST(req: NextRequest) {
       if (currentStatus === QUIZ_STARTING) return;
       assertQuizTransition(currentStatus, QUIZ_STARTING);
 
-      const qSnap = await tx.get(quizRef.collection(COLLECTIONS.QUESTIONS));
+      const qSnap = await tx.get(quizRef.collection(COLLECTIONS.QUESTIONS).limit(1));
       if (qSnap.empty) {
         throw new Error('Cannot start an arena with no questions');
       }
 
       if (quiz.start_config?.require_all_ready === true) {
-        const partsSnap = await tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS));
+        const partsSnap = await tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS).select('ready', 'status'));
         const gladiators = partsSnap.docs.filter(
           d => d.id !== quiz.created_by && d.data()?.status !== PS_BLOCKED
         );

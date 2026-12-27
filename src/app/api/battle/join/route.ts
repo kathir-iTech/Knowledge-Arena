@@ -27,6 +27,8 @@ import {
   toCatBank,
   canGladiatorAccessArena,
   getMsOrNull,
+  participantShardId,
+  sumParticipantShards,
 } from '@/lib/battle-server';
 import { logSecurityEventThrottled } from '@/lib/security-log';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
@@ -88,12 +90,11 @@ export async function POST(req: NextRequest) {
     let responseSessionNonce: string | undefined = sessionNonce;
 
     await db.runTransaction(async (tx) => {
-      const [quizSnap, cfgSnap, userSnap, existingPartSnap, partsSnap] = await Promise.all([
+      const [quizSnap, cfgSnap, userSnap, existingPartSnap] = await Promise.all([
         tx.get(quizRef),
         tx.get(quizConfigRef(quizId)),
         tx.get(userRef),
         tx.get(partRef),
-        tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS)),
       ]);
 
       if (!quizSnap.exists) throw new Error('Quiz not found');
@@ -140,17 +141,48 @@ export async function POST(req: NextRequest) {
         throw new Error(access.reason || 'You do not have access to this battle.');
       }
 
-      const activeGladiatorCount = partsSnap.docs.filter(
-        d => d.id !== quizData.created_by && d.data()?.status !== PS_BLOCKED
-      ).length;
-
       const maxPartsRaw = quizData.max_participants;
       const maxParts =
         typeof maxPartsRaw === 'number' && Number.isFinite(maxPartsRaw) && maxPartsRaw > 0
           ? Math.floor(maxPartsRaw)
           : null;
-      if (!existingPartSnap.exists && !isCreatorUser && maxParts !== null && activeGladiatorCount >= maxParts) {
-        throw new Error('This arena is full. Please contact your Commander.');
+      const shardsInitialized = quizData.participantShardsInit === true;
+      let targetShardRef: FirebaseFirestore.DocumentReference | null = null;
+      let nextShardCount = 1;
+      let legacyBaselineToSeed = 0;
+
+      if (!existingPartSnap.exists && !isCreatorUser) {
+        const shardId = participantShardId(auth.uid);
+        targetShardRef = quizRef.collection(COLLECTIONS.META_SHARDS).doc(shardId);
+        const shouldReadAllShards = maxParts !== null || !shardsInitialized;
+        const [shardSnap, allShardsSnap] = await Promise.all([
+          tx.get(targetShardRef),
+          shouldReadAllShards ? tx.get(quizRef.collection(COLLECTIONS.META_SHARDS)) : Promise.resolve(null),
+        ]);
+
+        const rawShardCount = shardSnap.exists ? shardSnap.data()?.count : 0;
+        const currentShardCount =
+          typeof rawShardCount === 'number' && Number.isFinite(rawShardCount) && rawShardCount > 0
+            ? Math.floor(rawShardCount)
+            : 0;
+        nextShardCount = currentShardCount + 1;
+
+        if (allShardsSnap) {
+          const legacyRaw = quizData.participantCount;
+          const legacyCount =
+            typeof legacyRaw === 'number' && Number.isFinite(legacyRaw) && legacyRaw > 0
+              ? Math.floor(legacyRaw)
+              : 0;
+          const currentActiveCount = allShardsSnap.empty
+            ? legacyCount
+            : sumParticipantShards(allShardsSnap.docs);
+          if (allShardsSnap.empty && legacyCount > 0) {
+            legacyBaselineToSeed = legacyCount;
+          }
+          if (maxParts !== null && currentActiveCount >= maxParts) {
+            throw new Error('This arena is full. Please contact your Commander.');
+          }
+        }
       }
 
       const isActiveIndependent =
@@ -238,9 +270,6 @@ export async function POST(req: NextRequest) {
         }
 
         tx.update(partRef, update);
-        if (!isCreatorUser) {
-          tx.update(quizRef, { participantCount: activeGladiatorCount });
-        }
         return;
       }
 
@@ -260,9 +289,17 @@ export async function POST(req: NextRequest) {
       if (name) newParticipant.name = name;
 
       tx.set(partRef, newParticipant);
-      tx.update(quizRef, {
-        participantCount: isCreatorUser ? activeGladiatorCount : activeGladiatorCount + 1,
-      });
+      if (targetShardRef) {
+        if (legacyBaselineToSeed > 0) {
+          tx.set(quizRef.collection(COLLECTIONS.META_SHARDS).doc('legacy'), {
+            count: legacyBaselineToSeed,
+          });
+        }
+        tx.set(targetShardRef, { count: nextShardCount }, { merge: true });
+        if (!shardsInitialized) {
+          tx.update(quizRef, { participantShardsInit: true });
+        }
+      }
     });
 
     if (isNewJoin && joinedRole === 'gladiator') {

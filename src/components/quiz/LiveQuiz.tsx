@@ -23,6 +23,14 @@ import {
   hmacHex,
   submissionKey,
 } from '@/lib/submit-answer';
+import {
+  offlineQueueKey,
+  isQueueableNetworkError,
+  readOfflineQueue,
+  enqueueOfflineAnswer,
+  removeOfflineAnswer,
+  recordOfflineRetryAttempt,
+} from '@/lib/offline-queue';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { useToast } from '@/hooks/use-toast';
 import { LoadingScreen } from '@/components/LoadingScreen';
@@ -574,6 +582,8 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
     timeLeftRef.current = timeLeft;
   });
   const autoAdvanceAttemptedRef = useRef(new Set<string>());
+  const flushingQueueRef = useRef(false);
+  const queueErrorNotifiedRef = useRef<string | null>(null);
   const offsetRef = useRef(0);
   const [unblockingId, setUnblockingId] = useState<string | null>(null);
   const [isTransitioning, setIsTransitioning] = useState(false);
@@ -1032,7 +1042,7 @@ const tryAutoAdvance = useCallback(() => {
       const sessionToken = getSessionToken(quiz.id);
       if (!sessionToken) throw new Error('Battle session token missing — please rejoin the battle');
       const nonce = generateSubmissionNonce();
-      const clientTime = Date.now();
+      const clientTime = Math.floor(Date.now() + offsetRef.current);
       const signature = await hmacHex(
         submissionKey(sessionToken, user.id, quiz.id),
         canonicalSubmissionPayload({
@@ -1043,22 +1053,30 @@ const tryAutoAdvance = useCallback(() => {
           clientTime,
         }),
       );
-      const res = await fetch('/api/battle/submit', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          quizId: quiz.id,
-          questionId,
-          selectedOption: canonicalOption,
-          nonce,
-          clientTime,
-          signature,
-          ...(sessionNonce ? { sessionNonce } : {}),
-        }),
-      });
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 10_000);
+      let res: Response;
+      try {
+        res = await fetch('/api/battle/submit', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            quizId: quiz.id,
+            questionId,
+            selectedOption: canonicalOption,
+            nonce,
+            clientTime,
+            signature,
+            ...(sessionNonce ? { sessionNonce } : {}),
+          }),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
       const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
       if (res.status === 409 && data.code === 'SESSION_SUPERSEDED') {
         setSessionSupersededByApi(true);
@@ -1117,7 +1135,8 @@ const tryAutoAdvance = useCallback(() => {
     if (!qId || hasAnswered || isTeacher || !user || !participant || isExpired || quiz.status !== 'live' || participant.status === 'blocked' || isAdvancing) return;
     if (confirmedQuestionIds.current.has(qId)) return;
     const canonicalOption = displayToCanonicalOption(qId, idx);
-    const pendingKey = `quorena_pending_submit_${quiz.id}_${user.id}`;
+    const pendingKey = offlineQueueKey(quiz.id, user.id);
+    const store = typeof window !== 'undefined' ? window.sessionStorage : null;
     const telemetryVector = {
       keystrokeDeltasMs: [...keystrokeDeltasRef.current],
       focusLostCount: questionFocusLossRef.current,
@@ -1145,7 +1164,7 @@ const tryAutoAdvance = useCallback(() => {
         });
         return;
       }
-      try { localStorage.removeItem(pendingKey); } catch {}
+      removeOfflineAnswer(store, pendingKey, qId);
       setAnswerSynced(true);
       confirmedQuestionIds.current.add(qId);
       if (independent) {
@@ -1162,23 +1181,26 @@ const tryAutoAdvance = useCallback(() => {
       }
     } catch (e) {
       if (e instanceof Error && e.message.includes('permission')) {
-        try { localStorage.removeItem(pendingKey); } catch {}
+        removeOfflineAnswer(store, pendingKey, qId);
         setAnswerSynced(true);
         confirmedQuestionIds.current.add(qId);
       } else {
-        if (typeof navigator !== 'undefined' && !navigator.onLine) {
-          try {
-            localStorage.setItem(pendingKey, JSON.stringify({ qId, canonicalOption, savedAt: Date.now() }));
-          } catch {}
+        const shouldQueue = isQueueableNetworkError(e);
+        if (shouldQueue) {
+          enqueueOfflineAnswer(store, pendingKey, qId, canonicalOption);
+          queueErrorNotifiedRef.current = null;
         }
         setHasAnswered(false);
         setSelectedAnswer(null);
+        const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
         toast({
           variant: 'destructive',
-          title: typeof navigator !== 'undefined' && !navigator.onLine ? 'Offline — Answer Queued' : 'Error',
-          description: typeof navigator !== 'undefined' && !navigator.onLine
-            ? 'You appear offline. Your choice is queued and will retry automatically when back online.'
-            : 'Failed to submit answer. Please try again.',
+          title: shouldQueue
+            ? (isOffline ? 'Offline — Answer Queued' : 'Connection Interrupted — Answer Queued')
+            : 'Error',
+          description: shouldQueue
+            ? 'Your choice is queued locally for this session and will retry automatically when connectivity stabilizes.'
+            : (e instanceof Error && e.message ? e.message : 'Failed to submit answer. Please try again.'),
         });
       }
     }
@@ -1186,37 +1208,93 @@ const tryAutoAdvance = useCallback(() => {
 
   useEffect(() => {
     if (isTeacher || !user) return;
-    const pendingKey = `quorena_pending_submit_${quiz.id}_${user.id}`;
-    const flushPending = async () => {
-      void reportReconnect();
-      let raw: string | null = null;
-      try { raw = localStorage.getItem(pendingKey); } catch {}
-      if (!raw) return;
+    const pendingKey = offlineQueueKey(quiz.id, user.id);
+    const flushPending = async (fromOnlineEvent: boolean) => {
+      if (fromOnlineEvent) {
+        void reportReconnect();
+      }
+      if (flushingQueueRef.current) return;
+      const store = typeof window !== 'undefined' ? window.sessionStorage : null;
+      const queue = readOfflineQueue(store, pendingKey);
+      const qId = currentQuestion?.id;
+      if (!qId || quiz.status !== 'live') return;
+      const queued = queue[qId];
+      if (!queued) return;
+      if (confirmedQuestionIds.current.has(qId)) {
+        removeOfflineAnswer(store, pendingKey, qId);
+        return;
+      }
+      flushingQueueRef.current = true;
       try {
-        const queued = JSON.parse(raw) as { qId?: string; canonicalOption?: number };
-        if (!queued.qId || typeof queued.canonicalOption !== 'number') {
-          localStorage.removeItem(pendingKey);
+        const submitOutcome = await submitSignedAnswer(queued.questionId, queued.canonicalOption);
+        if (submitOutcome === 'superseded') {
+          removeOfflineAnswer(store, pendingKey, queued.questionId);
+          toast({
+            title: 'Session Moved',
+            description: 'This battle session is now active in another tab or device.',
+          });
           return;
         }
-        if (currentQuestion?.id !== queued.qId || quiz.status !== 'live') return;
-        const submitOutcome = await submitSignedAnswer(queued.qId, queued.canonicalOption);
-        if (submitOutcome === 'superseded') return;
-        localStorage.removeItem(pendingKey);
-        confirmedQuestionIds.current.add(queued.qId);
-        setSelectedAnswer(canonicalToDisplayOption(queued.qId, queued.canonicalOption));
+        removeOfflineAnswer(store, pendingKey, queued.questionId);
+        queueErrorNotifiedRef.current = null;
+        confirmedQuestionIds.current.add(queued.questionId);
+        setSelectedAnswer(canonicalToDisplayOption(queued.questionId, queued.canonicalOption));
         setHasAnswered(true);
         setAnswerSynced(true);
         if (independent) {
-          evalPendingQidRef.current = queued.qId;
-          await battleService.evaluateSelf(quiz.id, queued.qId);
-          evaluatedQidsRef.current.add(queued.qId);
-          if (evalPendingQidRef.current === queued.qId) evalPendingQidRef.current = null;
+          evalPendingQidRef.current = queued.questionId;
+          try {
+            await battleService.evaluateSelf(quiz.id, queued.questionId);
+            evaluatedQidsRef.current.add(queued.questionId);
+            if (evalPendingQidRef.current === queued.questionId) evalPendingQidRef.current = null;
+          } catch (evalErr) {
+            if (!(evalErr instanceof Error && evalErr.message.includes('not live'))) {
+              toast({
+                variant: 'destructive',
+                title: 'Sync Issue',
+                description: 'Queued answer saved. Retrying evaluation...',
+              });
+            }
+          }
         }
-      } catch {}
+      } catch (err) {
+        if (isQueueableNetworkError(err)) {
+          recordOfflineRetryAttempt(store, pendingKey, queued.questionId);
+          const message = err instanceof Error ? err.message : 'Network retry failed';
+          console.warn('[LiveQuiz] Queued answer retry failed:', message);
+          if (queueErrorNotifiedRef.current !== queued.questionId) {
+            queueErrorNotifiedRef.current = queued.questionId;
+            toast({
+              variant: 'destructive',
+              title: 'Retry Pending',
+              description: 'Could not sync your queued answer yet. We will retry when your connection recovers.',
+            });
+          }
+        } else {
+          removeOfflineAnswer(store, pendingKey, queued.questionId);
+          const message = err instanceof Error && err.message
+            ? err.message
+            : 'Queued answer could not be submitted.';
+          console.warn('[LiveQuiz] Dropping unrecoverable queued answer:', message);
+          toast({
+            variant: 'destructive',
+            title: 'Answer Sync Failed',
+            description: message,
+          });
+        }
+      } finally {
+        flushingQueueRef.current = false;
+      }
     };
-    window.addEventListener('online', flushPending);
-    return () => window.removeEventListener('online', flushPending);
-  }, [isTeacher, user, quiz.id, quiz.status, currentQuestion?.id, independent, canonicalToDisplayOption, reportReconnect, submitSignedAnswer]);
+    const onOnline = () => {
+      void flushPending(true);
+    };
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      void flushPending(false);
+    }
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [isTeacher, user, quiz.id, quiz.status, currentQuestion?.id, independent, canonicalToDisplayOption, reportReconnect, submitSignedAnswer, toast]);
 
   useEffect(() => {
     if (independent && !isTeacher && currentQuestion && quiz.status === 'live' && participant?.status === 'playing') {

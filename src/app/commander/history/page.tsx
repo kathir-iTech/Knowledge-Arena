@@ -112,22 +112,46 @@ export default function CommanderHistoryPage() {
 }
 
 function BattleHistoryCard({ quiz }: { quiz: ValidatedQuiz }) {
+  const snapshot =
+    quiz.leaderboard_snapshot &&
+    Array.isArray(quiz.leaderboard_snapshot.entries) &&
+    typeof quiz.leaderboard_snapshot.total === 'number'
+      ? quiz.leaderboard_snapshot
+      : null;
   const [participants, setParticipants] = useState<ValidatedParticipant[]>([]);
 
   useEffect(() => {
+    if (snapshot) return;
     const sub = participantService.subscribeToParticipants(quiz.id, setParticipants);
     return () => sub();
-  }, [quiz.id]);
+  }, [quiz.id, snapshot]);
 
-  const studentParticipants = participants.filter(p => p.user_id !== quiz.created_by);
-  const participantCount = studentParticipants.length;
-  const sorted = [...studentParticipants].sort((a, b) => b.score - a.score);
+  const studentParticipants = snapshot
+    ? snapshot.entries
+    : participants.filter(p => p.user_id !== quiz.created_by);
+  const participantCount = snapshot ? snapshot.total : studentParticipants.length;
+  const sorted = snapshot
+    ? snapshot.entries
+    : [...studentParticipants].sort((a, b) => b.score - a.score);
   const winner = sorted[0];
-  const avgScore = sorted.length > 0 ? Math.round(sorted.reduce((s, p) => s + p.score, 0) / sorted.length) : 0;
+  const avgScore = snapshot
+    ? snapshot.avgScore
+    : (sorted.length > 0 ? Math.round(sorted.reduce((s, p) => s + p.score, 0) / sorted.length) : 0);
 
-  const exportCSV = () => {
+  const exportCSV = async () => {
+    let exportRows = sorted;
+    if (snapshot && snapshot.entries.length < snapshot.total) {
+      try {
+        const all = await participantService.getAllParticipants(quiz.id);
+        exportRows = all
+          .filter(p => p.user_id !== quiz.created_by && p.status !== 'blocked')
+          .sort((a, b) => b.score - a.score);
+      } catch {
+        // Fall back to snapshot entries if live fetch fails.
+      }
+    }
     const rows = [['Rank', 'Name', 'Score', 'Status']];
-    sorted.forEach((p, i) => {
+    exportRows.forEach((p, i) => {
       rows.push([String(i + 1), p.name || p.user_id.slice(0, 8), String(p.score), p.status]);
     });
     const csv = rows.map(r => `"${r.map(c => c.replace(/"/g, '""')).join('","')}"`).join('\n');

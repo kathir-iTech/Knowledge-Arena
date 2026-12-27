@@ -15,6 +15,65 @@ import { isAuthorizedCron } from '@/lib/cron-auth';
 export const runtime = 'nodejs';
 
 const MAX_SWEEP_BATCH = 200;
+const TTL_FLAT_COLLECTIONS = [
+  COLLECTIONS.RATE_LIMITS,
+  COLLECTIONS.FORGE_CACHE,
+  COLLECTIONS.AI_TRANSLATIONS,
+] as const;
+
+async function cleanupExpiredFlatCollection(
+  db: ReturnType<typeof getAdminDb>,
+  collectionName: string,
+  now: number,
+): Promise<number> {
+  const snap = await db
+    .collection(collectionName)
+    .where('expiresAt', '<', now)
+    .select()
+    .limit(MAX_SWEEP_BATCH)
+    .get();
+  if (snap.empty) return 0;
+
+  const batch = db.batch();
+  for (const doc of snap.docs) {
+    batch.delete(doc.ref);
+  }
+  await batch.commit();
+  return snap.docs.length;
+}
+
+async function cleanupExpiredAiJobs(
+  db: ReturnType<typeof getAdminDb>,
+  now: number,
+): Promise<number> {
+  const snap = await db
+    .collection(COLLECTIONS.AI_JOBS)
+    .where('expiresAt', '<', now)
+    .select()
+    .limit(MAX_SWEEP_BATCH)
+    .get();
+  if (snap.empty) return 0;
+
+  const hasRecursiveDelete =
+    typeof (db as { recursiveDelete?: (ref: FirebaseFirestore.DocumentReference) => Promise<void> }).recursiveDelete === 'function';
+
+  let removed = 0;
+  for (const doc of snap.docs) {
+    if (hasRecursiveDelete) {
+      await db.recursiveDelete(doc.ref);
+    } else {
+      const payloadSnap = await doc.ref.collection('payload').select().get();
+      const batch = db.batch();
+      for (const pDoc of payloadSnap.docs) {
+        batch.delete(pDoc.ref);
+      }
+      batch.delete(doc.ref);
+      await batch.commit();
+    }
+    removed++;
+  }
+  return removed;
+}
 
 export async function GET(req: NextRequest) {
   const auth = req.headers.get('Authorization') ?? '';
@@ -88,5 +147,21 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  return NextResponse.json({ ok: true, swept, skipped, errors });
+  const ttlCleaned: Record<string, number> = {};
+  for (const colName of TTL_FLAT_COLLECTIONS) {
+    try {
+      ttlCleaned[colName] = await cleanupExpiredFlatCollection(db, colName, now);
+    } catch (err) {
+      ttlCleaned[colName] = 0;
+      errors.push(`ttl:${colName}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  try {
+    ttlCleaned[COLLECTIONS.AI_JOBS] = await cleanupExpiredAiJobs(db, now);
+  } catch (err) {
+    ttlCleaned[COLLECTIONS.AI_JOBS] = 0;
+    errors.push(`ttl:${COLLECTIONS.AI_JOBS}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  return NextResponse.json({ ok: true, swept, skipped, ttlCleaned, errors });
 }

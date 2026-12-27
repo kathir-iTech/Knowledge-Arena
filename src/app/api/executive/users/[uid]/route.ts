@@ -307,31 +307,43 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ uid:
         async () => {
           const accuracyQuizIds = quizIds.slice(0, 10);
           const accuracyPromises = accuracyQuizIds.map(async quizId => {
-            const keySnap = await db.collection('quizzes').doc(quizId).collection('answerKeys').get().catch(() => null);
-            if (!keySnap || keySnap.empty) return;
+            const quizRef = db.collection('quizzes').doc(quizId);
+            const [keySnap, questionsSnap] = await Promise.all([
+              quizRef.collection('answerKeys').get().catch(() => null),
+              quizRef.collection('questions').select('sort_index').get().catch(() => null),
+            ]);
+            if (!keySnap || keySnap.empty || !questionsSnap || questionsSnap.empty) return [];
             const keys = new Map<string, number>();
             keySnap.docs.forEach(k => {
               const idx = k.data().correct_option_index;
               if (typeof idx === 'number') keys.set(k.id, idx);
             });
-            if (keys.size === 0) return;
-            const questionsSnap = await db.collection('quizzes').doc(quizId).collection('questions').select('sort_index').get().catch(() => null);
-            if (!questionsSnap || questionsSnap.empty) return;
-            const correctKeyed = new Map<string, number>();
+            if (keys.size === 0) return [];
+            const refs: Array<{ ref: FirebaseFirestore.DocumentReference; correctIdx: number }> = [];
             questionsSnap.docs.forEach(q => {
               const idx = keys.get(q.id);
-              if (idx !== undefined) correctKeyed.set(q.id, idx);
+              if (idx !== undefined) {
+                refs.push({
+                  ref: quizRef.collection('questions').doc(q.id).collection('submissions').doc(uid),
+                  correctIdx: idx,
+                });
+              }
             });
-            for (const [qid, correctIdx] of correctKeyed.entries()) {
-              const sub = await db.collection('quizzes').doc(quizId).collection('questions').doc(qid).collection('submissions').doc(uid).get().catch(() => null);
-              if (!sub?.exists) continue;
-              const sData = sub.data();
-              if (!sData) continue;
-              answered++;
-              if (sData.selected_option === correctIdx) correct++;
-            }
+            return refs;
           });
-          await Promise.all(accuracyPromises);
+          const perQuizRefs = await Promise.all(accuracyPromises);
+          const allSubmissionRefs = perQuizRefs.flat();
+          for (let i = 0; i < allSubmissionRefs.length; i += 100) {
+            const chunk = allSubmissionRefs.slice(i, i + 100);
+            const snaps = await db.getAll(...chunk.map(item => item.ref)).catch(() => []);
+            snaps.forEach((sub, idx) => {
+              if (!sub?.exists) return;
+              const sData = sub.data();
+              if (!sData) return;
+              answered++;
+              if (sData.selected_option === chunk[idx].correctIdx) correct++;
+            });
+          }
           return null;
         },
         null

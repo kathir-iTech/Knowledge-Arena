@@ -5,7 +5,15 @@ import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getAdminDb } from '@/lib/firebase-admin';
 import { COLLECTIONS, QUIZ_LIVE, BATTLE_MODE_INDEPENDENT } from '@/lib/constants';
 import { assertQuizTransition } from '@/lib/battle-machine';
-import { writeBattleLog, isCreator, getMs, getMsOrNull, battleErrorResponse, sweepStaleLiveArena } from '@/lib/battle-server';
+import {
+  writeBattleLog,
+  isCreator,
+  getMs,
+  getMsOrNull,
+  battleErrorResponse,
+  sweepStaleLiveArena,
+  findQuestionDocByIndex,
+} from '@/lib/battle-server';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
 
 export const runtime = 'nodejs';
@@ -58,7 +66,9 @@ export async function POST(req: NextRequest) {
       const pendingPartUpdates: Array<{ ref: FirebaseFirestore.DocumentReference; data: DocumentData }> = [];
       let activeQuestionUpdate: { ref: FirebaseFirestore.DocumentReference; data: DocumentData } | null = null;
       if (quiz.battle_mode === BATTLE_MODE_INDEPENDENT) {
-        const partsSnap = await tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS));
+        const partsSnap = await tx.get(
+          quizRef.collection(COLLECTIONS.PARTICIPANTS).select('question_start_at')
+        );
         for (const pSnap of partsSnap.docs) {
           const pData = pSnap.data() as DocumentData;
           if (pData?.question_start_at) {
@@ -72,12 +82,11 @@ export async function POST(req: NextRequest) {
           }
         }
       } else if (pausedMs > 0) {
-        const qSnap = await tx.get(quizRef.collection(COLLECTIONS.QUESTIONS).orderBy('sort_index'));
         const activeIdx =
           typeof quiz.current_question_index === 'number' && quiz.current_question_index >= 0
             ? quiz.current_question_index
             : 0;
-        const activeQ = qSnap.docs[activeIdx];
+        const activeQ = await findQuestionDocByIndex(quizRef, activeIdx, tx);
         const activeQStartedAt = activeQ ? getMsOrNull(activeQ.data()?.started_at) : null;
         if (activeQ && activeQStartedAt !== null && activeQStartedAt > 0) {
           activeQuestionUpdate = {
