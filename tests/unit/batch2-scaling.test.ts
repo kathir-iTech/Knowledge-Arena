@@ -15,10 +15,14 @@ import {
 import {
   MAX_OFFLINE_QUEUE_ENTRIES,
   OFFLINE_QUEUE_TTL_MS,
+  OFFLINE_QUEUE_BACKOFF_BASE_MS,
+  OFFLINE_QUEUE_BACKOFF_MAX_MS,
   enqueueOfflineAnswer,
   getOfflineAnswer,
   isQueueableNetworkError,
+  migrateLegacyLocalStorageQueue,
   offlineQueueKey,
+  offlineRetryDelayMs,
   readOfflineQueue,
   recordOfflineRetryAttempt,
   removeOfflineAnswer,
@@ -443,6 +447,7 @@ const autoAdvanceMod = await import('@/app/api/battle/auto-advance/route');
 const startMod = await import('@/app/api/battle/start/route');
 const endMod = await import('@/app/api/battle/end/route');
 const sweepMod = await import('@/app/api/cron/sweep-battles/route');
+const skipMod = await import('@/app/api/battle/skip/route');
 const gladiatorDashboardMod = await import('@/app/api/gladiator/dashboard/route');
 const userDetailMod = await import('@/app/api/executive/users/[uid]/route');
 const workspaceMod = await import('@/app/api/executive/workspace/route');
@@ -1161,4 +1166,233 @@ test('GET /api/executive/workspace cache hit uses .count().get() without scannin
     activeDb.docWrites.filter((p) => p.startsWith(`${COLLECTIONS.RATE_LIMITS}/`)).length,
     0,
   );
+});
+
+// ---------------------------------------------------------------------------
+// 10. Review regression tests (Batch 2 audit fixes)
+// ---------------------------------------------------------------------------
+
+test('client-clock records sent before fetch so mobile RTT does not skew offset negative', async () => {
+  const prevFetch = globalThis.fetch;
+  const { getServerOffset } = await import('@/lib/client-clock');
+  try {
+    let serverClockSample = 0;
+    globalThis.fetch = (async () => {
+      await new Promise((r) => setTimeout(r, 80));
+      serverClockSample = Date.now();
+      await new Promise((r) => setTimeout(r, 80));
+      return {
+        ok: true,
+        async json() {
+          return { serverTime: serverClockSample };
+        },
+      } as Response;
+    }) as typeof fetch;
+
+    const offset = await getServerOffset();
+    // With sent captured BEFORE fetch, midpoint matches serverClockSample within ~40ms
+    // instead of being biased by ~-80ms to -160ms.
+    assert.ok(Math.abs(offset) < 60, `Expected near-zero offset across symmetric RTT, got ${offset}ms`);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('offline queue migrates legacy localStorage entry into sessionStorage and computes bounded backoff', () => {
+  const legacyStore = new MemoryStorage();
+  const sessionStore = new MemoryStorage();
+  const key = offlineQueueKey('QZ9', 'U9');
+  const t0 = 1_700_000_000_000;
+
+  legacyStore.setItem(key, JSON.stringify({ qId: 'q-old', canonicalOption: 2, savedAt: t0 + 100 }));
+  enqueueOfflineAnswer(sessionStore, key, 'q-old', 1, t0 + 50); // older than legacy
+  enqueueOfflineAnswer(sessionStore, key, 'q-keep', 3, t0 + 200);
+
+  const migrated = migrateLegacyLocalStorageQueue(legacyStore, sessionStore, key, t0 + 300);
+  assert.equal(migrated['q-old']?.canonicalOption, 2);
+  assert.equal(migrated['q-keep']?.canonicalOption, 3);
+  assert.equal(legacyStore.getItem(key), null, 'legacy localStorage key should be cleared');
+  assert.equal(getOfflineAnswer(sessionStore, key, 'q-old', t0 + 300)?.canonicalOption, 2);
+
+  assert.equal(offlineRetryDelayMs(0), OFFLINE_QUEUE_BACKOFF_BASE_MS);
+  assert.equal(offlineRetryDelayMs(1), OFFLINE_QUEUE_BACKOFF_BASE_MS * 2);
+  assert.equal(offlineRetryDelayMs(10), OFFLINE_QUEUE_BACKOFF_MAX_MS);
+});
+
+test('sweep-battles isolates per-job ai_jobs errors and chunks >450 payload deletions', async () => {
+  resetEnv();
+  const prevSecret = process.env.CRON_SECRET;
+  process.env.CRON_SECRET = 'test-cron-secret';
+  try {
+    const now = Date.now();
+    await activeDb.collection(COLLECTIONS.AI_JOBS).doc('job-fail').set({ expiresAt: now - 1000 });
+    await activeDb.collection(`${COLLECTIONS.AI_JOBS}/job-fail/payload`).doc('p0').set({ text: 'x' });
+    await activeDb.collection(COLLECTIONS.AI_JOBS).doc('job-big').set({ expiresAt: now - 1000 });
+    for (let i = 0; i < 452; i++) {
+      await activeDb.collection(`${COLLECTIONS.AI_JOBS}/job-big/payload`).doc(`p_${i}`).set({ text: 'c' });
+    }
+
+    const origBatch = activeDb.batch.bind(activeDb);
+    let maxOpsInBatch = 0;
+    const origDelete = MockDocRef.prototype.delete;
+    MockDocRef.prototype.delete = async function (this: MockDocRef) {
+      if (this.path === `${COLLECTIONS.AI_JOBS}/job-fail/payload/p0`) {
+        throw new Error('simulated delete error');
+      }
+      return origDelete.call(this);
+    };
+    activeDb.batch = () => {
+      const b = origBatch();
+      let ops = 0;
+      const origDel = b.delete;
+      b.delete = (ref: MockDocRef) => {
+        ops++;
+        maxOpsInBatch = Math.max(maxOpsInBatch, ops);
+        origDel(ref);
+      };
+      return b;
+    };
+
+    try {
+      const res = await sweepMod.GET(
+        new NextRequest('https://quorena.app/api/cron/sweep-battles', {
+          headers: { Authorization: 'Bearer test-cron-secret' },
+        }),
+      );
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.ttlCleaned[COLLECTIONS.AI_JOBS], 1, 'should continue past failing job and remove job-big');
+      assert.ok(body.errors.some((e: string) => e.includes('job-fail')));
+      assert.equal((await activeDb.collection(COLLECTIONS.AI_JOBS).doc('job-big').get()).exists, false);
+      assert.equal((await activeDb.collection(COLLECTIONS.AI_JOBS).doc('job-fail').get()).exists, true);
+      assert.ok(maxOpsInBatch <= 451, `batch exceeded safe op cap: ${maxOpsInBatch}`);
+    } finally {
+      MockDocRef.prototype.delete = origDelete;
+      activeDb.batch = origBatch;
+    }
+  } finally {
+    process.env.CRON_SECRET = prevSecret;
+  }
+});
+
+test('auto-advance treats primitive boolean false RTDB presence as offline', async () => {
+  resetEnv();
+  const now = Date.now();
+  const quizId = 'AUTO02';
+  await activeDb.collection(COLLECTIONS.QUIZZES).doc(quizId).set({
+    title: 'Bool Presence Arena',
+    status: QUIZ_LIVE,
+    created_by: 'cmd-1',
+    current_question_index: 0,
+    question_count: 1,
+    question_start_at: now - 90_000,
+  });
+  await activeDb.collection(`${COLLECTIONS.QUIZZES}/${quizId}/${COLLECTIONS.QUESTIONS}`).doc('q0').set({
+    sort_index: 0,
+    timer: 30,
+  });
+  await activeDb.collection(`${COLLECTIONS.QUIZZES}/${quizId}/${COLLECTIONS.ANSWER_KEYS}`).doc('q0').set({
+    correct_option_index: 0,
+  });
+  await activeDb.collection(`${COLLECTIONS.QUIZZES}/${quizId}/${COLLECTIONS.PARTICIPANTS}`).doc('g-1').set({
+    user_id: 'g-1',
+    status: PS_PLAYING,
+    score: 0,
+  });
+  activeTokens.set('t-g1', { uid: 'g-1', role: 'gladiator' });
+  await activeDb.collection(COLLECTIONS.USERS).doc('g-1').set({ role: 'gladiator' });
+  rtdbData.set(`presence/${quizId}/cmd-1`, false);
+
+  const res = await autoAdvanceMod.POST(
+    new NextRequest('https://quorena.app/api/battle/auto-advance', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer t-g1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quizId }),
+    }),
+  );
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).ended, true);
+});
+
+test('POST /api/battle/skip narrows participants query to select(status)', async () => {
+  resetEnv();
+  const quizId = 'SKIP01';
+  await activeDb.collection(COLLECTIONS.QUIZZES).doc(quizId).set({
+    title: 'Skip Arena',
+    status: QUIZ_LIVE,
+    created_by: 'cmd-1',
+    current_question_index: 0,
+    question_count: 2,
+    question_start_at: Date.now() - 10_000,
+  });
+  await activeDb.collection(`${COLLECTIONS.QUIZZES}/${quizId}/${COLLECTIONS.QUESTIONS}`).doc('q0').set({
+    sort_index: 0,
+    timer: 30,
+  });
+  await activeDb.collection(`${COLLECTIONS.QUIZZES}/${quizId}/${COLLECTIONS.QUESTIONS}`).doc('q1').set({
+    sort_index: 1,
+    timer: 30,
+  });
+  await activeDb.collection(`${COLLECTIONS.QUIZZES}/${quizId}/${COLLECTIONS.ANSWER_KEYS}`).doc('q0').set({
+    correct_option_index: 0,
+  });
+  await activeDb.collection(`${COLLECTIONS.QUIZZES}/${quizId}/${COLLECTIONS.PARTICIPANTS}`).doc('g-1').set({
+    user_id: 'g-1',
+    status: PS_PLAYING,
+    score: 0,
+  });
+  activeTokens.set('t-cmd', { uid: 'cmd-1', role: 'commander' });
+  await activeDb.collection(COLLECTIONS.USERS).doc('cmd-1').set({ role: 'commander' });
+
+  activeDb.queryLogs.length = 0;
+  const res = await skipMod.POST(
+    new NextRequest('https://quorena.app/api/battle/skip', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer t-cmd', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quizId }),
+    }),
+  );
+  assert.equal(res.status, 200);
+  const skipPartQueries = activeDb.queryLogs.filter(
+    (q) => q.path === `${COLLECTIONS.QUIZZES}/${quizId}/${COLLECTIONS.PARTICIPANTS}` && q.selectedFields !== null,
+  );
+  assert.ok(skipPartQueries.some((q) => JSON.stringify(q.selectedFields) === JSON.stringify(['status'])));
+});
+
+test('GET /api/executive/workspace cache miss reads ended_at for avgDuration and hydrates sharded counts on recentBattles', async () => {
+  resetEnv();
+  const now = Date.now();
+  activeTokens.set('t-exec', { uid: 'exec-1', role: 'executive' });
+  await activeDb.collection(COLLECTIONS.USERS).doc('exec-1').set({ role: 'executive' });
+  // Ensure platform_stats cache is missing to force recompute.
+  await activeDb.collection(COLLECTIONS.QUIZZES).doc('FIN_END').set({
+    title: 'Finished Via EndedAt',
+    status: 'finished',
+    created_by: 'cmd-1',
+    created_at: now - 10 * 60_000,
+    ended_at: now - 4 * 60_000,
+    participantCount: 2,
+  });
+  await activeDb.collection(COLLECTIONS.QUIZZES).doc('LIVE_SHARD').set({
+    title: 'Live Sharded',
+    status: QUIZ_LIVE,
+    created_by: 'cmd-1',
+    created_at: now - 60_000,
+    participantCount: 0,
+    participantShardsInit: true,
+  });
+  await activeDb.collection(`${COLLECTIONS.QUIZZES}/LIVE_SHARD/${COLLECTIONS.META_SHARDS}`).doc('2').set({
+    count: 7,
+  });
+
+  const res = await workspaceMod.GET(
+    new NextRequest('https://quorena.app/api/executive/workspace', {
+      headers: { Authorization: 'Bearer t-exec' },
+    }),
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.averageBattleDuration, 6);
+  const liveRecent = body.recentBattles.find((b: { id: string }) => b.id === 'LIVE_SHARD');
+  assert.equal(liveRecent?.participantCount, 7);
 });

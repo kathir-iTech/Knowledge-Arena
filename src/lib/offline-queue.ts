@@ -6,6 +6,17 @@
 
 export const OFFLINE_QUEUE_TTL_MS = 5 * 60 * 1000;
 export const MAX_OFFLINE_QUEUE_ENTRIES = 50;
+export const OFFLINE_QUEUE_BACKOFF_BASE_MS = 3_000;
+export const OFFLINE_QUEUE_BACKOFF_MAX_MS = 30_000;
+export const MAX_OFFLINE_AUTO_RETRIES = 5;
+
+export function offlineRetryDelayMs(attempts: number): number {
+  const safeAttempts = Number.isFinite(attempts) && attempts > 0 ? Math.floor(attempts) : 0;
+  return Math.min(
+    OFFLINE_QUEUE_BACKOFF_MAX_MS,
+    OFFLINE_QUEUE_BACKOFF_BASE_MS * (2 ** Math.min(safeAttempts, 4)),
+  );
+}
 
 export interface QueuedSubmission {
   questionId: string;
@@ -218,4 +229,48 @@ export function recordOfflineRetryAttempt(
   map[questionId] = updated;
   writeOfflineQueue(storage, key, map);
   return updated;
+}
+
+/**
+ * One-time migration from pre-Batch-2 single-entry `localStorage` queue into
+ * the per-question `sessionStorage` map. Preserves newer entries already
+ * present in `sessionStorage` and clears the legacy `localStorage` key.
+ */
+export function migrateLegacyLocalStorageQueue(
+  legacyStorage: StorageLike | null | undefined,
+  targetStorage: StorageLike | null | undefined,
+  key: string,
+  nowMs: number = Date.now(),
+  ttlMs: number = OFFLINE_QUEUE_TTL_MS,
+): Record<string, QueuedSubmission> {
+  if (!targetStorage || !key) return {};
+  const target = readOfflineQueue(targetStorage, key, nowMs, ttlMs);
+  if (!legacyStorage) return target;
+
+  let rawLegacy: string | null = null;
+  try {
+    rawLegacy = legacyStorage.getItem(key);
+  } catch {
+    return target;
+  }
+  if (!rawLegacy) return target;
+
+  const legacy = readOfflineQueue(legacyStorage, key, nowMs, ttlMs);
+  let changed = false;
+  for (const [qId, entry] of Object.entries(legacy)) {
+    const existing = target[qId];
+    if (!existing || entry.savedAt > existing.savedAt) {
+      target[qId] = entry;
+      changed = true;
+    }
+  }
+  if (changed) {
+    writeOfflineQueue(targetStorage, key, pruneMap(target, nowMs, ttlMs));
+  }
+  try {
+    legacyStorage.removeItem(key);
+  } catch {
+    // Ignore storage removal errors cleanly.
+  }
+  return target;
 }

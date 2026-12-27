@@ -13,6 +13,7 @@ import { participantService } from '@/services/participant.service';
 import { Swords, Users, Calendar, ArrowLeft, Search, Download, Star, Trophy, AlertTriangle, RefreshCw, BarChart3 } from 'lucide-react';
 
 import { useRouter } from 'next/navigation';
+import { useToast } from '@/hooks/use-toast';
 import type { ValidatedQuiz, ValidatedParticipant } from '@/lib/schemas';
 
 export default function CommanderHistoryPage() {
@@ -112,6 +113,7 @@ export default function CommanderHistoryPage() {
 }
 
 function BattleHistoryCard({ quiz }: { quiz: ValidatedQuiz }) {
+  const { toast } = useToast();
   const snapshot =
     quiz.leaderboard_snapshot &&
     Array.isArray(quiz.leaderboard_snapshot.entries) &&
@@ -147,7 +149,12 @@ function BattleHistoryCard({ quiz }: { quiz: ValidatedQuiz }) {
           .filter(p => p.user_id !== quiz.created_by && p.status !== 'blocked')
           .sort((a, b) => b.score - a.score);
       } catch {
-        // Fall back to snapshot entries if live fetch fails.
+        // Fall back to snapshot entries if live fetch fails, and warn the Commander.
+        toast({
+          variant: 'destructive',
+          title: 'Partial Export',
+          description: `Could not load all ${snapshot.total} participants — exported top ${snapshot.entries.length} snapshot rows.`,
+        });
       }
     }
     const rows = [['Rank', 'Name', 'Score', 'Status']];

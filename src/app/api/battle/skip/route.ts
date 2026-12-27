@@ -135,7 +135,7 @@ export async function POST(req: NextRequest) {
       const cfgSnap = await tx.get(cfgRef);
       const config = normalizeSkipConfig(scoringConfigFrom(cfgSnap.exists ? cfgSnap.data() : undefined, quiz));
 
-      const partsSnap = await tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS));
+      const partsSnap = await tx.get(quizRef.collection(COLLECTIONS.PARTICIPANTS).select('status'));
       const participantUpdates: Array<{ ref: DocumentReference; data: DocumentData }> = [];
       for (const pSnap of partsSnap.docs) {
         if (pSnap.id === quiz.created_by || pSnap.data()?.status === PS_BLOCKED) continue;

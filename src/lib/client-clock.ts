@@ -20,11 +20,11 @@ let inFlight: Promise<number> | null = null;
 
 async function refreshOffset(): Promise<number> {
   try {
+    const sent = Date.now();
     const res = await fetch('/api/clock', { cache: 'no-store' });
+    const received = Date.now();
     if (!res.ok) throw new Error(`clock endpoint returned ${res.status}`);
     const data = await res.json();
-    const sent = Date.now();
-    const received = Date.now();
     if (typeof data.serverTime !== 'number' || !Number.isFinite(data.serverTime)) {
       throw new Error('clock endpoint returned an invalid serverTime');
     }

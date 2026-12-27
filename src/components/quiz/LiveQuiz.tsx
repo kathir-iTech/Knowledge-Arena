@@ -30,6 +30,9 @@ import {
   enqueueOfflineAnswer,
   removeOfflineAnswer,
   recordOfflineRetryAttempt,
+  migrateLegacyLocalStorageQueue,
+  offlineRetryDelayMs,
+  MAX_OFFLINE_AUTO_RETRIES,
 } from '@/lib/offline-queue';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { useToast } from '@/hooks/use-toast';
@@ -583,7 +586,10 @@ export default function LiveQuiz({ quiz, participant, isTeacher, allParticipants
   });
   const autoAdvanceAttemptedRef = useRef(new Set<string>());
   const flushingQueueRef = useRef(false);
+  const queueRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queueErrorNotifiedRef = useRef<string | null>(null);
+  const lastQueueRetryTickRef = useRef(0);
+  const [queueRetryTick, setQueueRetryTick] = useState(0);
   const offsetRef = useRef(0);
   const [unblockingId, setUnblockingId] = useState<string | null>(null);
   const [isTransitioning, setIsTransitioning] = useState(false);
@@ -1150,6 +1156,10 @@ const tryAutoAdvance = useCallback(() => {
       battleService.reportAnomalyTelemetry(quiz.id, qId, telemetryVector);
     }
     if (roundDelta) dismissRoundDelta();
+    if (queueRetryTimerRef.current) {
+      clearTimeout(queueRetryTimerRef.current);
+      queueRetryTimerRef.current = null;
+    }
     setHasAnswered(true);
     setSelectedAnswer(idx);
     setAnswerSynced(false);
@@ -1189,6 +1199,7 @@ const tryAutoAdvance = useCallback(() => {
         if (shouldQueue) {
           enqueueOfflineAnswer(store, pendingKey, qId, canonicalOption);
           queueErrorNotifiedRef.current = null;
+          setQueueRetryTick((n) => n + 1);
         }
         setHasAnswered(false);
         setSelectedAnswer(null);
@@ -1209,19 +1220,45 @@ const tryAutoAdvance = useCallback(() => {
   useEffect(() => {
     if (isTeacher || !user) return;
     const pendingKey = offlineQueueKey(quiz.id, user.id);
+    let disposed = false;
+
+    const clearRetryTimer = () => {
+      if (queueRetryTimerRef.current) {
+        clearTimeout(queueRetryTimerRef.current);
+        queueRetryTimerRef.current = null;
+      }
+    };
+
+    const scheduleRetry = (attempts: number) => {
+      if (disposed || attempts >= MAX_OFFLINE_AUTO_RETRIES) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      clearRetryTimer();
+      queueRetryTimerRef.current = setTimeout(() => {
+        queueRetryTimerRef.current = null;
+        void flushPending(false);
+      }, offlineRetryDelayMs(attempts));
+    };
+
     const flushPending = async (fromOnlineEvent: boolean) => {
       if (fromOnlineEvent) {
         void reportReconnect();
       }
-      if (flushingQueueRef.current) return;
+      if (flushingQueueRef.current || disposed) return;
       const store = typeof window !== 'undefined' ? window.sessionStorage : null;
-      const queue = readOfflineQueue(store, pendingKey);
+      const legacyStore = typeof window !== 'undefined' ? window.localStorage : null;
+      const queue = migrateLegacyLocalStorageQueue(legacyStore, store, pendingKey);
       const qId = currentQuestion?.id;
       if (!qId || quiz.status !== 'live') return;
       const queued = queue[qId];
       if (!queued) return;
-      if (confirmedQuestionIds.current.has(qId)) {
+      if (
+        participant?.status === 'blocked' ||
+        participant?.status === 'finished' ||
+        isSessionSuperseded ||
+        confirmedQuestionIds.current.has(qId)
+      ) {
         removeOfflineAnswer(store, pendingKey, qId);
+        clearRetryTimer();
         return;
       }
       flushingQueueRef.current = true;
@@ -1229,6 +1266,7 @@ const tryAutoAdvance = useCallback(() => {
         const submitOutcome = await submitSignedAnswer(queued.questionId, queued.canonicalOption);
         if (submitOutcome === 'superseded') {
           removeOfflineAnswer(store, pendingKey, queued.questionId);
+          clearRetryTimer();
           toast({
             title: 'Session Moved',
             description: 'This battle session is now active in another tab or device.',
@@ -1236,6 +1274,7 @@ const tryAutoAdvance = useCallback(() => {
           return;
         }
         removeOfflineAnswer(store, pendingKey, queued.questionId);
+        clearRetryTimer();
         queueErrorNotifiedRef.current = null;
         confirmedQuestionIds.current.add(queued.questionId);
         setSelectedAnswer(canonicalToDisplayOption(queued.questionId, queued.canonicalOption));
@@ -1259,7 +1298,7 @@ const tryAutoAdvance = useCallback(() => {
         }
       } catch (err) {
         if (isQueueableNetworkError(err)) {
-          recordOfflineRetryAttempt(store, pendingKey, queued.questionId);
+          const updated = recordOfflineRetryAttempt(store, pendingKey, queued.questionId);
           const message = err instanceof Error ? err.message : 'Network retry failed';
           console.warn('[LiveQuiz] Queued answer retry failed:', message);
           if (queueErrorNotifiedRef.current !== queued.questionId) {
@@ -1267,11 +1306,15 @@ const tryAutoAdvance = useCallback(() => {
             toast({
               variant: 'destructive',
               title: 'Retry Pending',
-              description: 'Could not sync your queued answer yet. We will retry when your connection recovers.',
+              description: 'Could not sync your queued answer yet. We will retry automatically when connectivity stabilizes.',
             });
+          }
+          if (updated) {
+            scheduleRetry(updated.attempts);
           }
         } else {
           removeOfflineAnswer(store, pendingKey, queued.questionId);
+          clearRetryTimer();
           const message = err instanceof Error && err.message
             ? err.message
             : 'Queued answer could not be submitted.';
@@ -1289,12 +1332,24 @@ const tryAutoAdvance = useCallback(() => {
     const onOnline = () => {
       void flushPending(true);
     };
-    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    const isNewQueueTick = queueRetryTick !== lastQueueRetryTickRef.current;
+    lastQueueRetryTickRef.current = queueRetryTick;
+    if (isNewQueueTick) {
+      const store = typeof window !== 'undefined' ? window.sessionStorage : null;
+      const queued = currentQuestion?.id ? readOfflineQueue(store, pendingKey)[currentQuestion.id] : undefined;
+      if (queued) {
+        scheduleRetry(queued.attempts);
+      }
+    } else if (typeof navigator === 'undefined' || navigator.onLine !== false) {
       void flushPending(false);
     }
     window.addEventListener('online', onOnline);
-    return () => window.removeEventListener('online', onOnline);
-  }, [isTeacher, user, quiz.id, quiz.status, currentQuestion?.id, independent, canonicalToDisplayOption, reportReconnect, submitSignedAnswer, toast]);
+    return () => {
+      disposed = true;
+      clearRetryTimer();
+      window.removeEventListener('online', onOnline);
+    };
+  }, [isTeacher, user, quiz.id, quiz.status, currentQuestion?.id, participant?.status, isSessionSuperseded, queueRetryTick, independent, canonicalToDisplayOption, reportReconnect, submitSignedAnswer, toast]);
 
   useEffect(() => {
     if (independent && !isTeacher && currentQuestion && quiz.status === 'live' && participant?.status === 'playing') {

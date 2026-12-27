@@ -84,7 +84,7 @@ export async function POST(req: NextRequest) {
     }
 
     const commanderPresence = await getAdminRtdb().ref(`presence/${quizId}/${commanderUid}`).get();
-    if (commanderPresence.exists() && commanderPresence.val()?.online !== false) {
+    if (commanderPresence.exists() && commanderPresence.val() !== false && commanderPresence.val()?.online !== false) {
       if (quiz.commander_absent_since) {
         await quizRef.update({ commander_absent_since: null }).catch(() => {});
       }

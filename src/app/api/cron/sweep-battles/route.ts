@@ -15,6 +15,8 @@ import { isAuthorizedCron } from '@/lib/cron-auth';
 export const runtime = 'nodejs';
 
 const MAX_SWEEP_BATCH = 200;
+const MAX_AI_JOB_SWEEP_BATCH = 50;
+const MAX_DELETE_BATCH_OPS = 450;
 const TTL_FLAT_COLLECTIONS = [
   COLLECTIONS.RATE_LIMITS,
   COLLECTIONS.FORGE_CACHE,
@@ -45,12 +47,13 @@ async function cleanupExpiredFlatCollection(
 async function cleanupExpiredAiJobs(
   db: ReturnType<typeof getAdminDb>,
   now: number,
+  errors: string[],
 ): Promise<number> {
   const snap = await db
     .collection(COLLECTIONS.AI_JOBS)
     .where('expiresAt', '<', now)
     .select()
-    .limit(MAX_SWEEP_BATCH)
+    .limit(MAX_AI_JOB_SWEEP_BATCH)
     .get();
   if (snap.empty) return 0;
 
@@ -59,18 +62,30 @@ async function cleanupExpiredAiJobs(
 
   let removed = 0;
   for (const doc of snap.docs) {
-    if (hasRecursiveDelete) {
-      await db.recursiveDelete(doc.ref);
-    } else {
-      const payloadSnap = await doc.ref.collection('payload').select().get();
-      const batch = db.batch();
-      for (const pDoc of payloadSnap.docs) {
-        batch.delete(pDoc.ref);
+    try {
+      if (hasRecursiveDelete) {
+        await db.recursiveDelete(doc.ref);
+      } else {
+        const payloadSnap = await doc.ref.collection('payload').select().get();
+        for (let i = 0; i < payloadSnap.docs.length; i += MAX_DELETE_BATCH_OPS) {
+          const chunk = payloadSnap.docs.slice(i, i + MAX_DELETE_BATCH_OPS);
+          const batch = db.batch();
+          for (const pDoc of chunk) {
+            batch.delete(pDoc.ref);
+          }
+          if (i + MAX_DELETE_BATCH_OPS >= payloadSnap.docs.length) {
+            batch.delete(doc.ref);
+          }
+          await batch.commit();
+        }
+        if (payloadSnap.empty) {
+          await doc.ref.delete();
+        }
       }
-      batch.delete(doc.ref);
-      await batch.commit();
+      removed++;
+    } catch (err) {
+      errors.push(`ttl:${COLLECTIONS.AI_JOBS}:${doc.id}: ${err instanceof Error ? err.message : String(err)}`);
     }
-    removed++;
   }
   return removed;
 }
@@ -157,7 +172,7 @@ export async function GET(req: NextRequest) {
     }
   }
   try {
-    ttlCleaned[COLLECTIONS.AI_JOBS] = await cleanupExpiredAiJobs(db, now);
+    ttlCleaned[COLLECTIONS.AI_JOBS] = await cleanupExpiredAiJobs(db, now, errors);
   } catch (err) {
     ttlCleaned[COLLECTIONS.AI_JOBS] = 0;
     errors.push(`ttl:${COLLECTIONS.AI_JOBS}: ${err instanceof Error ? err.message : String(err)}`);

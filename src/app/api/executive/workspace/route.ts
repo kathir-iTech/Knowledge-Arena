@@ -3,6 +3,7 @@ import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { getAdminDb, getAdminAuth, getAdminRtdb } from '@/lib/firebase-admin';
 import { enforceMemoryRateLimit, Limits } from '@/lib/rate-limiter';
 import { getConfiguredKeys, getKeyHealth } from '@/ai/key-resolver';
+import { getShardedParticipantCount } from '@/lib/battle-server';
 import { QUIZ_WAITING, QUIZ_READY, QUIZ_LIVE, QUIZ_PAUSED, QUIZ_FINISHED, PS_BLOCKED } from '@/lib/constants';
 
 export const runtime = 'nodejs';
@@ -337,7 +338,7 @@ export async function GET(req: NextRequest) {
       db.collection('users').where('role', '==', 'commander').select('displayName', 'name', 'disabled', 'deleted', 'createdAt', 'lastActive').get(),
       db.collection('users').where('role', '==', 'gladiator').select('displayName', 'name', 'disabled', 'createdAt', 'lastActive').get(),
       db.collection('question_bank').select('createdBy', 'source', 'category', 'createdAt').limit(5000).get(),
-      db.collection('quizzes').select('title', 'status', 'created_by', 'created_at', 'finished_at', 'participantCount', 'question_count', 'difficulty').limit(2000).get(),
+      db.collection('quizzes').select('title', 'status', 'created_by', 'created_at', 'finished_at', 'ended_at', 'participantCount', 'question_count', 'difficulty').limit(2000).get(),
       db.collection('conversations').select('messageCount').get(),
       db.collection('announcements').select().get(),
       db.collection('executive_requests').select('status', 'createdAt', 'title', 'commanderId', 'commanderEmail', 'type').get(),
@@ -425,13 +426,14 @@ export async function GET(req: NextRequest) {
     }
     const averageBattleScore = scoredParticipants > 0 ? Math.round(totalScore / scoredParticipants) : 0;
 
-    // Average battle duration
+    // Average battle duration (battle-server writes `ended_at`; legacy docs may carry `finished_at`)
     let totalDuration = 0;
     let durationCount = 0;
     quizzesSnap.docs.forEach(d => {
       const data = d.data();
-      if (data.status === QUIZ_FINISHED && data.created_at && data.finished_at) {
-        totalDuration += (data.finished_at - data.created_at);
+      const completedAt = data.finished_at ?? data.ended_at;
+      if (data.status === QUIZ_FINISHED && typeof data.created_at === 'number' && typeof completedAt === 'number' && completedAt >= data.created_at) {
+        totalDuration += (completedAt - data.created_at);
         durationCount++;
       }
     });
@@ -445,24 +447,30 @@ export async function GET(req: NextRequest) {
 
     const unreadRequests = requestsSnap.docs.filter(d => d.data().status === 'pending').length;
 
-    // Recent battles (last 5 by created_at, any status)
+    // Recent battles (last 5 by created_at, any status); hydrate sharded counts for active/waiting battles.
     const sortedQuizzes = [...quizzesSnap.docs]
       .sort((a, b) => (b.data().created_at || 0) - (a.data().created_at || 0))
       .slice(0, 5);
-    const recentBattles = sortedQuizzes.map(d => {
-      const data = d.data();
-      const creatorDoc = commandersSnap.docs.find(c => c.id === data.created_by);
-      const uData = creatorDoc?.data() || {};
-      return {
-        id: d.id,
-        title: data.title || 'Untitled Battle',
-        commanderName: uData.displayName || uData.name || 'Unknown Commander',
-        status: data.status || 'unknown',
-        participantCount: data.participantCount || 0,
-        createdAt: data.created_at || 0,
-        difficulty: data.difficulty || 'medium',
-      };
-    });
+    const recentBattles = await Promise.all(
+      sortedQuizzes.map(async d => {
+        const data = d.data();
+        const creatorDoc = commandersSnap.docs.find(c => c.id === data.created_by);
+        const uData = creatorDoc?.data() || {};
+        const participantCount =
+          data.status === QUIZ_FINISHED
+            ? Number(data.participantCount || 0)
+            : await getShardedParticipantCount(d.id, data).catch(() => Number(data.participantCount || 0));
+        return {
+          id: d.id,
+          title: data.title || 'Untitled Battle',
+          commanderName: uData.displayName || uData.name || 'Unknown Commander',
+          status: data.status || 'unknown',
+          participantCount,
+          createdAt: data.created_at || 0,
+          difficulty: data.difficulty || 'medium',
+        };
+      }),
+    );
 
     // Active commanders list (sorted by arena count)
     const activeCommandersList = Object.entries(commanderArenaCount)
