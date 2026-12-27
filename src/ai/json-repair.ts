@@ -3,7 +3,7 @@
  * and context-aware JSON repair.
  */
 
-const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpe?g|webp|gif);base64,(?=\s*[A-Za-z0-9+/])[A-Za-z0-9+/=\s]+$/i;
 
 /**
  * Validates that an image reference is strictly an inline base64 raster image

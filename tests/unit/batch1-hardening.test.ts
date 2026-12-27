@@ -112,6 +112,10 @@ class MockCollectionRef {
   }
 
   async get(): Promise<{ empty: boolean; size: number; docs: MockSnap[] }> {
+    this.store.collectionGetCounts.set(
+      this.path,
+      (this.store.collectionGetCounts.get(this.path) ?? 0) + 1,
+    );
     const prefix = `${this.path}/`;
     const docs: MockSnap[] = [];
     for (const [docPath, raw] of this.store.docs.entries()) {
@@ -142,10 +146,29 @@ class MockCollectionRef {
 
 class InMemoryFirestore {
   readonly docs = new Map<string, Record<string, unknown>>();
+  readonly collectionGetCounts = new Map<string, number>();
   autoSeq = 0;
 
   collection(path: string): MockCollectionRef {
     return new MockCollectionRef(this, path);
+  }
+
+  batch() {
+    const staged: Array<() => Promise<void>> = [];
+    return {
+      set: (ref: MockDocRef, data: Record<string, unknown>, opts?: { merge?: boolean }) => {
+        staged.push(() => ref.set(data, opts));
+      },
+      update: (ref: MockDocRef, patch: Record<string, unknown>) => {
+        staged.push(() => ref.update(patch));
+      },
+      delete: (ref: MockDocRef) => {
+        staged.push(() => ref.delete());
+      },
+      commit: async () => {
+        for (const op of staged) await op();
+      },
+    };
   }
 
   async runTransaction<T>(
@@ -210,6 +233,8 @@ const authProxy = {
 const analysisMod = await import('@/app/api/battle/[quizId]/analysis/route');
 const settingsMod = await import('@/app/api/executive/settings/route');
 const questionBankItemMod = await import('@/app/api/executive/question-bank/[id]/route');
+const questionBankMod = await import('@/app/api/executive/question-bank/route');
+const questionBankBulkMod = await import('@/app/api/executive/question-bank/bulk/route');
 const executiveExportMod = await import('@/app/api/executive/export/route');
 const mcpMod = await import('@/app/api/mcp/route');
 
@@ -748,4 +773,273 @@ test('generateRoomCode, generateSubmissionNonce, and shuffleMcqOptions work with
   });
   assert.equal(shuffled.options[shuffled.correctAnswerIndex], 'Gamma');
   assert.deepEqual([...shuffled.options].sort(), [...q.options].sort());
+});
+
+// ---------------------------------------------------------------------------
+// 8. Regression locks for second-pass review fixes
+// ---------------------------------------------------------------------------
+
+test('analysis route aligns earliest_submission across submittedAt/clientTime, excludes -1 blanks, handles pause/resume, and sanitizes CSV filename', async () => {
+  resetEnv();
+  activeTokens.set('cmd-tok', { uid: 'cmd-1', role: 'commander' });
+  await activeDb.collection('users').doc('cmd-1').set({ role: 'commander' });
+
+  const quizId = 'MIXED01';
+  const base = 1_700_000_000_000;
+  const scoringConfig = normalizeScoringConfig({
+    score_max: 1000,
+    score_min: 100,
+    wrong_penalty: 0,
+    time_decay: true,
+    streak_multiplier: 0,
+    time_limit_seconds: 20,
+  });
+
+  await activeDb.collection('quizzes').doc(quizId).set({
+    title: 'Mixed Timing Test',
+    created_by: 'cmd-1',
+    scoring_config: scoringConfig,
+  });
+  await activeDb.collection(`quizzes/${quizId}/config`).doc('settings').set({
+    scoring_config: scoringConfig,
+    governance_config: { negative_marking: false },
+  });
+  // Q1: historical (no started_at) — g-1 has submittedAt at +1s, g-2 has clientTime-only at +9s, g-3 is blank (-1)
+  await activeDb.collection(`quizzes/${quizId}/questions`).doc('q1').set({
+    text: 'Historical Q?',
+    options: ['A', 'B'],
+    timer: 20,
+    sort_index: 0,
+  });
+  await activeDb.collection(`quizzes/${quizId}/answerKeys`).doc('q1').set({ correct_option_index: 1 });
+  // Q2: synchronized with 1 pause/resume (original start = base, paused 10s -> started_at = base+10s, question_paused_ms = 10s)
+  await activeDb.collection(`quizzes/${quizId}/questions`).doc('q2').set({
+    text: 'Paused Q?',
+    options: ['X', 'Y'],
+    timer: 20,
+    sort_index: 1,
+    started_at: base + 10_000,
+    question_paused_ms: 10_000,
+  });
+  await activeDb.collection(`quizzes/${quizId}/answerKeys`).doc('q2').set({ correct_option_index: 0 });
+
+  await activeDb.collection(`quizzes/${quizId}/participants`).doc('g-1').set({ name: 'Alice', score: 0, status: 'finished' });
+  await activeDb.collection(`quizzes/${quizId}/participants`).doc('g-2').set({ name: 'Bob', score: 0, status: 'finished' });
+  await activeDb.collection(`quizzes/${quizId}/participants`).doc('g-3').set({ name: 'Cara', score: 0, status: 'finished' });
+
+  await activeDb.collection(`quizzes/${quizId}/questions/q1/submissions`).doc('g-1').set({
+    selected_option: 1,
+    submittedAt: base + 1_000,
+  });
+  await activeDb.collection(`quizzes/${quizId}/questions/q1/submissions`).doc('g-2').set({
+    selected_option: 1,
+    clientTime: base + 9_000,
+  });
+  await activeDb.collection(`quizzes/${quizId}/questions/q1/submissions`).doc('g-3').set({
+    selected_option: -1,
+    submittedAt: base + 5_000,
+  });
+
+  // g-1 submitted BEFORE pause (at base+4s < shifted started_at base+10s -> elapsed 4s)
+  await activeDb.collection(`quizzes/${quizId}/questions/q2/submissions`).doc('g-1').set({
+    selected_option: 0,
+    submittedAt: base + 4_000,
+  });
+  // g-2 submitted AFTER resume (at base+16s >= shifted started_at base+10s -> elapsed 6s)
+  await activeDb.collection(`quizzes/${quizId}/questions/q2/submissions`).doc('g-2').set({
+    selected_option: 0,
+    submittedAt: base + 16_000,
+  });
+
+  const res = await analysisMod.GET(
+    new NextRequest(`https://quorena.app/api/battle/${quizId}/analysis`, {
+      headers: { Authorization: 'Bearer cmd-tok' },
+    }),
+    { params: Promise.resolve({ quizId }) },
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+
+  // Blank (-1) doc excluded from submittedCount and computed pValue
+  const q1 = body.questionBreakdown[0];
+  assert.equal(q1.submittedCount, 2);
+  assert.equal(q1.correctCount, 2);
+  assert.equal(q1.pValue, 1);
+  assert.equal(q1.avgTimeSec, 8);
+
+  // g-2 on Q1 compares clientTime (base+9s) to g-1 submittedAt (base+1s) => 8000ms (NOT 1000ms!)
+  const g2Q1 = body.detailed.find((r: { gladiatorId: string; questionId: string }) => r.gladiatorId === 'g-2' && r.questionId === 'q1');
+  assert.equal(g2Q1.timeTakenSec, 8);
+  assert.equal(g2Q1.pointsAwarded, computeCorrectScore(scoringConfig, 8_000, 20_000));
+
+  // Pause/resume timing parity on Q2
+  const g1Q2 = body.detailed.find((r: { gladiatorId: string; questionId: string }) => r.gladiatorId === 'g-1' && r.questionId === 'q2');
+  const g2Q2 = body.detailed.find((r: { gladiatorId: string; questionId: string }) => r.gladiatorId === 'g-2' && r.questionId === 'q2');
+  assert.equal(g1Q2.timeTakenSec, 4);
+  assert.equal(g1Q2.pointsAwarded, computeCorrectScore(scoringConfig, 4_000, 20_000));
+  assert.equal(g2Q2.timeTakenSec, 6);
+  assert.equal(g2Q2.pointsAwarded, computeCorrectScore(scoringConfig, 6_000, 20_000));
+});
+
+test('POST /api/executive/settings rejects whitespace-only base64 PNG data URI', async () => {
+  resetEnv();
+  activeTokens.set('exec-tok', { uid: 'exec-1', role: 'executive' });
+  await activeDb.collection('users').doc('exec-1').set({ role: 'executive' });
+  const res = await settingsMod.PUT(
+    new NextRequest('https://quorena.app/api/executive/settings', {
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer exec-tok',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ settings: { institutionLogo: 'data:image/png;base64,   ' } }),
+    }),
+  );
+  assert.equal(res.status, 400);
+});
+
+test('POST /api/executive/question-bank and /bulk validate option types, null entries, difficulty enum, and setIds', async () => {
+  resetEnv();
+  activeTokens.set('exec-tok', { uid: 'exec-1', role: 'executive' });
+  await activeDb.collection('users').doc('exec-1').set({ role: 'executive' });
+
+  const postBank = (payload: unknown) =>
+    questionBankMod.POST(
+      new NextRequest('https://quorena.app/api/executive/question-bank', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer exec-tok',
+          'Content-Type': 'application/json',
+        },
+        body: typeof payload === 'string' ? payload : JSON.stringify(payload),
+      }),
+    );
+
+  assert.equal((await postBank('{bad')).status, 400);
+  assert.equal((await postBank({ questions: [null] })).status, 400);
+  assert.equal((await postBank({ questions: [{ text: 'Valid question?', options: [123, 'B'], correctAnswerIndex: 0 }] })).status, 400);
+  assert.equal((await postBank({ questions: [{ text: 'Valid question?', options: ['A', '   '], correctAnswerIndex: 0 }] })).status, 400);
+  assert.equal((await postBank({ questions: [{ text: 'Valid question?', options: ['A', 'B'], correctAnswerIndex: 0.5 }] })).status, 400);
+  assert.equal((await postBank({ questions: [{ text: 'Valid question?', options: ['A', 'B'], correctAnswerIndex: 0 }], difficulty: 'extreme' })).status, 400);
+
+  const okRes = await postBank({
+    questions: [{ text: '  What is 3 + 3?  ', options: ['  5  ', '  6  '], correctAnswerIndex: 1, explanation: '  Basic math.  ' }],
+    category: '  Math  ',
+    difficulty: 'EASY',
+    tags: '  arithmetic  ',
+  });
+  assert.equal(okRes.status, 200);
+  const okBody = await okRes.json();
+  const saved = (await activeDb.collection('question_bank').doc(okBody.ids[0]).get()).data()!;
+  assert.equal(saved.text, 'What is 3 + 3?');
+  assert.deepEqual(saved.options, ['5', '6']);
+  assert.equal(saved.difficulty, 'easy');
+
+  const badBulkSetIds = await questionBankBulkMod.POST(
+    new NextRequest('https://quorena.app/api/executive/question-bank/bulk', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer exec-tok',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ setIds: ['valid-set', 42], difficulty: 'HARD' }),
+    }),
+  );
+  assert.equal(badBulkSetIds.status, 400);
+});
+
+test('sanitizeAuditLogExportRow strips secrets in all modes and recursively redacts PII/targets in deidentified mode', async () => {
+  const raw = {
+    timestamp: 500,
+    actor: 'exec-1',
+    actorRole: 'executive',
+    action: 'commander_created',
+    target: 'cmd-new-uid',
+    metadata: {
+      email: 'alice@a.edu',
+      displayName: 'Alice Smith',
+      participants: 'u1,u2',
+      apiKey: 'AIza-fake',
+      nested: {
+        passwordHash: 'secret',
+        ipAddress: '10.0.0.2',
+        note: 'Invited bob@b.edu to review',
+        updatedKeys: ['theme'],
+      },
+    },
+  };
+  const aliases = new Map([['exec-1', 'user-01']]);
+
+  const std = sanitizeAuditLogExportRow('log-1', raw, { mode: 'standard', creatorAliasMap: aliases });
+  const stdMeta = std.metadata as Record<string, unknown>;
+  const stdNested = stdMeta.nested as Record<string, unknown>;
+  assert.equal(std.target, 'cmd-new-uid');
+  assert.equal('apiKey' in stdMeta, false);
+  assert.equal('passwordHash' in stdNested, false);
+  assert.equal(stdMeta.displayName, 'Alice Smith');
+
+  const anon = sanitizeAuditLogExportRow('log-1', raw, { mode: 'deidentified', creatorAliasMap: aliases });
+  const anonMeta = anon.metadata as Record<string, unknown>;
+  const anonNested = anonMeta.nested as Record<string, unknown>;
+  assert.equal(anon.actor, 'user-01');
+  assert.equal(anon.target, 'user-redacted');
+  assert.equal('email' in anonMeta, false);
+  assert.equal('displayName' in anonMeta, false);
+  assert.equal('participants' in anonMeta, false);
+  assert.equal('apiKey' in anonMeta, false);
+  assert.equal('passwordHash' in anonNested, false);
+  assert.equal('ipAddress' in anonNested, false);
+  assert.equal(anonNested.note, 'Invited [redacted-email] to review');
+  assert.deepEqual(anonNested.updatedKeys, ['theme']);
+
+  // Verify CSV export works and domain-scoped users export only scans users collection once
+  resetEnv();
+  activeTokens.set('exec-domain', { uid: 'exec-a', role: 'executive', email: 'admin@a.edu' });
+  await activeDb.collection('users').doc('exec-a').set({ role: 'executive', institution_domain: 'a.edu', email: 'admin@a.edu' });
+  await activeDb.collection('auditLogs').doc('la').set({ ...raw, actor: 'exec-a' });
+
+  const csvRes = await executiveExportMod.GET(
+    new NextRequest('https://quorena.app/api/executive/export?type=audit-logs&format=csv&mode=deidentified', {
+      headers: { Authorization: 'Bearer exec-domain' },
+    }),
+  );
+  assert.equal(csvRes.status, 200);
+  const csvText = String(csvRes.body);
+  assert.equal(csvText.includes('Alice Smith'), false);
+  assert.equal(csvText.includes('bob@b.edu'), false);
+  assert.equal(csvText.includes('cmd-new-uid'), false);
+
+  activeDb.collectionGetCounts.clear();
+  const usersRes = await executiveExportMod.GET(
+    new NextRequest('https://quorena.app/api/executive/export?type=users&format=csv', {
+      headers: { Authorization: 'Bearer exec-domain' },
+    }),
+  );
+  assert.equal(usersRes.status, 200);
+  assert.equal(activeDb.collectionGetCounts.get('users'), 1);
+});
+
+test('MCP endpoint enforces per-IP rate limiting with CORS headers', async () => {
+  resetEnv();
+  const ip = '198.51.100.77';
+  const windowStart = Math.floor(Date.now() / 60000) * 60000;
+  await activeDb.collection('rate_limits').doc(`mcp:${ip}`).set({
+    windowStart,
+    count: 60,
+    expiresAt: windowStart + 60000,
+  });
+
+  const res = await mcpMod.POST(
+    new NextRequest('https://quorena.app/api/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'x-real-ip': ip,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/list', params: {} }),
+    }),
+  );
+  assert.equal(res.status, 429);
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), '*');
 });

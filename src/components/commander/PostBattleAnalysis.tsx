@@ -212,7 +212,7 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
       a.href = url;
       a.download = `battle-${quizId}-analysis${deidentified ? '-deidentified' : ''}.csv`;
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       toast({
         title: deidentified ? 'De-identified CSV Exported' : 'CSV Exported',
         description: deidentified
@@ -349,6 +349,12 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
     ? data.integritySummary?.[timelineUid] ?? null
     : null;
   const trimmedRationaleLen = rationale.trim().length;
+  const replayTimestampCount = new Set(
+    data.detailed
+      .map((d) => (typeof d.submittedAt === 'number' && Number.isFinite(d.submittedAt) && d.submittedAt > 0 ? d.submittedAt : null))
+      .filter((t): t is number => t !== null)
+  ).size;
+  const replayTitle = replayTimestampCount >= 2 ? 'Battle Replay' : 'Battle Replay (question-step)';
 
   return (
     <div className="space-y-6">
@@ -404,12 +410,12 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
                   ? (d.gladiatorId === g.gladiatorId && d.questionId === q.questionId)
                   : (d.gladiatorName === g.name && d.questionText === q.text)
             );
-            if (!row || row.answerGiven === '—') {
+            if (!row) {
               return { questionId: q.questionId, selectedOption: null, submittedAt: null };
             }
             const optIdx = typeof row.selectedOption === 'number'
               ? row.selectedOption
-              : q.options.indexOf(row.answerGiven);
+              : (row.answerGiven === '—' ? -1 : q.options.indexOf(row.answerGiven));
             return {
               questionId: q.questionId,
               selectedOption: optIdx >= 0 ? optIdx : null,
@@ -422,7 +428,7 @@ export function PostBattleAnalysis({ quizId }: { quizId: string }) {
         }))}
         timeline={[]}
         engagement={data.engagement}
-        title="Battle Replay (question-step)"
+        title={replayTitle}
       />
 
       {/* Advisory Statistical Forensics (creator / executive only) */}

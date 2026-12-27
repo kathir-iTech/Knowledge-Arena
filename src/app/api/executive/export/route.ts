@@ -50,24 +50,32 @@ function userMatchesDomain(data: Record<string, unknown>, domain: string): boole
   return extractEmailDomain(data.email) === domain;
 }
 
+interface DomainScope {
+  execDomain: string;
+  allowedUserIds: Set<string> | null;
+  scopedUserDocs: FirebaseFirestore.QueryDocumentSnapshot[] | null;
+}
+
 async function loadDomainScope(
   db: FirebaseFirestore.Firestore,
   execUid: string,
-): Promise<{ execDomain: string; allowedUserIds: Set<string> | null }> {
+): Promise<DomainScope> {
   const execSnap = await db.collection('users').doc(execUid).get();
   const execDomain = normalizeDomain(execSnap.data()?.institution_domain);
   if (!execDomain) {
-    return { execDomain: '', allowedUserIds: null };
+    return { execDomain: '', allowedUserIds: null, scopedUserDocs: null };
   }
   const usersSnap = await db.collection('users').get();
   const allowedUserIds = new Set<string>();
+  const scopedUserDocs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
   for (const d of usersSnap.docs) {
     if (userMatchesDomain(d.data() as Record<string, unknown>, execDomain)) {
       allowedUserIds.add(d.id);
+      scopedUserDocs.push(d);
     }
   }
   allowedUserIds.add(execUid);
-  return { execDomain, allowedUserIds };
+  return { execDomain, allowedUserIds, scopedUserDocs };
 }
 
 function buildCreatorAliasMap(ids: Iterable<string>): Map<string, string> {
@@ -85,14 +93,11 @@ const exportHandlers: Record<
   (
     db: FirebaseFirestore.Firestore,
     mode: UserExportMode,
-    scope: { execDomain: string; allowedUserIds: Set<string> | null },
+    scope: DomainScope,
   ) => Promise<Record<string, unknown>[]>
 > = {
   users: async (db, mode, scope) => {
-    const snap = await db.collection('users').get();
-    const docs = scope.execDomain
-      ? snap.docs.filter((d) => userMatchesDomain(d.data() as Record<string, unknown>, scope.execDomain))
-      : snap.docs;
+    const docs = scope.scopedUserDocs ?? (await db.collection('users').get()).docs;
     const total = docs.length;
     return docs.map((d, index) =>
       sanitizeUserExportRow(d.id, d.data() as Record<string, unknown>, { mode, index, total }),
@@ -153,13 +158,12 @@ const exportHandlers: Record<
     );
   },
   analytics: async (db, mode, scope) => {
-    const [usersSnap, quizzesSnap] = await Promise.all([
-      db.collection('users').get(),
+    const [userDocs, quizzesSnap] = await Promise.all([
+      scope.scopedUserDocs
+        ? Promise.resolve(scope.scopedUserDocs)
+        : db.collection('users').get().then((s) => s.docs),
       db.collection('quizzes').get(),
     ]);
-    const userDocs = scope.execDomain
-      ? usersSnap.docs.filter((d) => userMatchesDomain(d.data() as Record<string, unknown>, scope.execDomain))
-      : usersSnap.docs;
     const quizDocs = scope.execDomain
       ? quizzesSnap.docs.filter((d) => {
           const data = d.data() as Record<string, unknown>;

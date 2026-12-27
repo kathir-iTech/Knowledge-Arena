@@ -4,7 +4,7 @@ import { getAdminDb } from '@/lib/firebase-admin';
 import { Timestamp } from 'firebase-admin/firestore';
 import { randomUUID } from 'crypto';
 import { auditService } from '@/services/audit.service';
-import { COLLECTIONS } from '@/lib/constants';
+import { COLLECTIONS, MAX_BATCH_OPS } from '@/lib/constants';
 import { buildSearchTokens } from '@/lib/quiz-sets';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
@@ -12,6 +12,14 @@ import { assertTrustedOrigin } from '@/lib/origin-guard';
 export const runtime = 'nodejs';
 
 const PAGE_SIZE = 50;
+const ALLOWED_DIFFICULTIES = new Set(['easy', 'moderate', 'medium', 'hard']);
+const MAX_QUESTION_TEXT_LEN = 4000;
+const MAX_OPTIONS_COUNT = 10;
+const MAX_OPTION_LEN = 1000;
+const MAX_EXPLANATION_LEN = 4000;
+const MAX_CATEGORY_LEN = 120;
+const MAX_TAGS_LEN = 500;
+const MAX_SOURCE_LEN = 80;
 
 export async function GET(req: NextRequest) {
   try {
@@ -78,54 +86,119 @@ export async function POST(req: NextRequest) {
     const rateLimitResponse = await enforceRateLimit(`write:${auth.uid}`, Limits.WRITE_PER_USER);
     if (rateLimitResponse) return rateLimitResponse;
 
-    const { questions, category, difficulty, tags, source, title, importSessionId } = await req.json();
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== 'object') {
+      return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    const { questions, category, difficulty, tags, source, title, importSessionId } = body as Record<string, unknown>;
 
-    if (!questions || !Array.isArray(questions) || questions.length === 0) {
+    if (!Array.isArray(questions) || questions.length === 0) {
       return NextResponse.json({ error: 'questions array is required' }, { status: 400 });
     }
+    if (questions.length > MAX_BATCH_OPS) {
+      return NextResponse.json({ error: `Cannot import more than ${MAX_BATCH_OPS} questions at once` }, { status: 400 });
+    }
 
-    if (title !== undefined && (typeof title !== 'string' || title.trim().length > 120)) {
+    if (title !== undefined && title !== null && (typeof title !== 'string' || title.trim().length > 120)) {
       return NextResponse.json({ error: 'title must be a string of at most 120 characters' }, { status: 400 });
     }
-    if (importSessionId !== undefined && (typeof importSessionId !== 'string' || !importSessionId.trim() || importSessionId.length > 100)) {
+    if (importSessionId !== undefined && importSessionId !== null && (typeof importSessionId !== 'string' || !importSessionId.trim() || importSessionId.length > 100)) {
       return NextResponse.json({ error: 'importSessionId must be a string of at most 100 characters' }, { status: 400 });
     }
+    if (category !== undefined && category !== null && (typeof category !== 'string' || category.trim().length > MAX_CATEGORY_LEN)) {
+      return NextResponse.json({ error: `category must be a string up to ${MAX_CATEGORY_LEN} characters` }, { status: 400 });
+    }
+    if (tags !== undefined && tags !== null && (typeof tags !== 'string' || tags.trim().length > MAX_TAGS_LEN)) {
+      return NextResponse.json({ error: `tags must be a string up to ${MAX_TAGS_LEN} characters` }, { status: 400 });
+    }
+    if (source !== undefined && source !== null && (typeof source !== 'string' || source.trim().length > MAX_SOURCE_LEN)) {
+      return NextResponse.json({ error: `source must be a string up to ${MAX_SOURCE_LEN} characters` }, { status: 400 });
+    }
+    let normalizedDifficulty = 'medium';
+    if (difficulty !== undefined && difficulty !== null && difficulty !== '') {
+      if (typeof difficulty !== 'string' || !ALLOWED_DIFFICULTIES.has(difficulty.trim().toLowerCase())) {
+        return NextResponse.json({ error: 'Invalid difficulty. Allowed: easy, moderate, medium, hard' }, { status: 400 });
+      }
+      normalizedDifficulty = difficulty.trim().toLowerCase();
+    }
 
-    for (const q of questions) {
-      if (!q.text || typeof q.text !== 'string' || q.text.trim().length < 5) {
-        return NextResponse.json({ error: 'Each question must have text (min 5 chars)' }, { status: 400 });
+    const sanitizedQuestions: Array<{
+      text: string;
+      options: string[];
+      correctAnswerIndex: number;
+      explanation: string;
+    }> = [];
+
+    for (let qi = 0; qi < questions.length; qi++) {
+      const rawQ = questions[qi];
+      if (!rawQ || typeof rawQ !== 'object' || Array.isArray(rawQ)) {
+        return NextResponse.json({ error: `Question ${qi + 1} must be an object` }, { status: 400 });
       }
-      if (!q.options || !Array.isArray(q.options) || q.options.length < 2) {
-        return NextResponse.json({ error: 'Each question must have at least 2 options' }, { status: 400 });
+      const q = rawQ as Record<string, unknown>;
+      if (typeof q.text !== 'string' || q.text.trim().length < 5 || q.text.trim().length > MAX_QUESTION_TEXT_LEN) {
+        return NextResponse.json({ error: `Question ${qi + 1} text is required (5-${MAX_QUESTION_TEXT_LEN} chars)` }, { status: 400 });
       }
-      if (typeof q.correctAnswerIndex !== 'number' || q.correctAnswerIndex < 0 || q.correctAnswerIndex >= q.options.length) {
-        return NextResponse.json({ error: 'Each question must have a valid correctAnswerIndex' }, { status: 400 });
+      if (!Array.isArray(q.options) || q.options.length < 2 || q.options.length > MAX_OPTIONS_COUNT) {
+        return NextResponse.json({ error: `Question ${qi + 1} must have between 2 and ${MAX_OPTIONS_COUNT} options` }, { status: 400 });
       }
+      const sanitizedOptions: string[] = [];
+      for (let oi = 0; oi < q.options.length; oi++) {
+        const opt = q.options[oi];
+        if (typeof opt !== 'string') {
+          return NextResponse.json({ error: `Question ${qi + 1} option ${oi + 1} must be a string` }, { status: 400 });
+        }
+        const trimmedOpt = opt.trim();
+        if (!trimmedOpt || trimmedOpt.length > MAX_OPTION_LEN) {
+          return NextResponse.json({ error: `Question ${qi + 1} option ${oi + 1} must be 1-${MAX_OPTION_LEN} characters` }, { status: 400 });
+        }
+        sanitizedOptions.push(trimmedOpt);
+      }
+      if (
+        typeof q.correctAnswerIndex !== 'number' ||
+        !Number.isInteger(q.correctAnswerIndex) ||
+        q.correctAnswerIndex < 0 ||
+        q.correctAnswerIndex >= sanitizedOptions.length
+      ) {
+        return NextResponse.json({ error: `Question ${qi + 1} must have a valid integer correctAnswerIndex` }, { status: 400 });
+      }
+      if (q.explanation !== undefined && q.explanation !== null && (typeof q.explanation !== 'string' || q.explanation.trim().length > MAX_EXPLANATION_LEN)) {
+        return NextResponse.json({ error: `Question ${qi + 1} explanation must be a string up to ${MAX_EXPLANATION_LEN} characters` }, { status: 400 });
+      }
+      sanitizedQuestions.push({
+        text: q.text.trim(),
+        options: sanitizedOptions,
+        correctAnswerIndex: q.correctAnswerIndex,
+        explanation: typeof q.explanation === 'string' ? q.explanation.trim() : '',
+      });
     }
 
     const db = getAdminDb();
     const batch = db.batch();
     const now = Date.now();
-    const sessionId = importSessionId || randomUUID();
+    const normalizedTitle = typeof title === 'string' ? title.trim() : '';
+    const normalizedCategory = (typeof category === 'string' && category.trim()) || 'General';
+    const normalizedTags = typeof tags === 'string' ? tags.trim() : '';
+    const normalizedSource = (typeof source === 'string' && source.trim()) || 'ai_pdf_forge';
+    const sessionId = typeof importSessionId === 'string' && importSessionId.trim() ? importSessionId.trim() : randomUUID();
     const savedIds: string[] = [];
 
-    for (const q of questions) {
+    for (const q of sanitizedQuestions) {
       const docRef = db.collection(COLLECTIONS.QUESTION_BANK).doc();
       batch.set(docRef, {
-        text: q.text.trim(),
-        options: q.options.map((o: string) => o.trim()),
+        text: q.text,
+        options: q.options,
         correctAnswerIndex: q.correctAnswerIndex,
-        explanation: q.explanation?.trim() || '',
-        category: category || 'General',
-        difficulty: difficulty || 'medium',
-        tags: tags || '',
-        source: source || 'ai_pdf_forge',
-        title: title?.trim() || '',
+        explanation: q.explanation,
+        category: normalizedCategory,
+        difficulty: normalizedDifficulty,
+        tags: normalizedTags,
+        source: normalizedSource,
+        title: normalizedTitle,
         importSessionId: sessionId,
         createdBy: auth.uid,
         createdAt: Timestamp.fromMillis(now),
         updatedAt: Timestamp.fromMillis(now),
-        searchTokens: buildSearchTokens(title, category || 'General', tags),
+        searchTokens: buildSearchTokens(normalizedTitle, normalizedCategory, normalizedTags),
       });
       savedIds.push(docRef.id);
     }
@@ -138,7 +211,13 @@ export async function POST(req: NextRequest) {
       actorRole: 'executive',
       action: 'question_bank_import',
       target: 'question_bank',
-      metadata: { count: questions.length, category, difficulty, source: source || 'ai_pdf_forge', importSessionId: sessionId },
+      metadata: {
+        count: sanitizedQuestions.length,
+        category: normalizedCategory,
+        difficulty: normalizedDifficulty,
+        source: normalizedSource,
+        importSessionId: sessionId,
+      },
     });
 
     return NextResponse.json({ success: true, saved: savedIds.length, ids: savedIds, importSessionId: sessionId });

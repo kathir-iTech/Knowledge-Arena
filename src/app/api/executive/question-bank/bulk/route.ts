@@ -37,8 +37,11 @@ export async function POST(req: NextRequest) {
     if (setIds.length > 50) {
       return NextResponse.json({ error: 'Bulk update limited to 50 sets at once' }, { status: 400 });
     }
+    if (setIds.some((id) => typeof id !== 'string' || !id.trim())) {
+      return NextResponse.json({ error: 'All setIds must be non-empty strings' }, { status: 400 });
+    }
     if (difficulty !== undefined && difficulty !== null && difficulty !== '') {
-      if (typeof difficulty !== 'string' || !ALLOWED_DIFFICULTIES.has(difficulty)) {
+      if (typeof difficulty !== 'string' || !ALLOWED_DIFFICULTIES.has(difficulty.trim().toLowerCase())) {
         return NextResponse.json({ error: 'Invalid difficulty. Allowed: easy, moderate, medium, hard' }, { status: 400 });
       }
     }
@@ -51,7 +54,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'At least one of difficulty or tag is required' }, { status: 400 });
     }
 
-    const normalizedDifficulty = difficulty && typeof difficulty === 'string' && difficulty.trim() ? difficulty.trim() : null;
+    const normalizedDifficulty =
+      difficulty && typeof difficulty === 'string' && difficulty.trim()
+        ? difficulty.trim().toLowerCase()
+        : null;
     const normalizedTag = tag && typeof tag === 'string' && tag.trim() ? tag.trim() : null;
 
     // Collect all underlying question docs for the selected sets

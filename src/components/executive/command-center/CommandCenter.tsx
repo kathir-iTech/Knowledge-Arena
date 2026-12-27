@@ -54,6 +54,8 @@ function mapStatus(value: unknown): QuizStatus {
     .find(x => x === s) ?? 'waiting';
 }
 
+let fallbackEventSeq = 0;
+
 function eventId(prefix: string) {
   if (typeof globalThis.crypto !== 'undefined') {
     if (typeof globalThis.crypto.randomUUID === 'function') {
@@ -65,7 +67,8 @@ function eventId(prefix: string) {
       return `${prefix}:${Date.now()}:${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
     }
   }
-  return `${prefix}:${Date.now()}:00000000`;
+  fallbackEventSeq += 1;
+  return `${prefix}:${Date.now()}:${fallbackEventSeq.toString(36)}`;
 }
 
 export function CommandCenter() {

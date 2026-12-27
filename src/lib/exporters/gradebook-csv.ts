@@ -262,6 +262,29 @@ export const AUDIT_LOG_EXPORT_ALLOWLIST = [
   'metadata',
 ] as const;
 
+const AUDIT_SECRET_KEY_RE =
+  /(?:password|passwd|secret|token|apikey|api_key|privatekey|private_key|authorization|cookie|credential)/i;
+
+const AUDIT_PII_KEY_RE =
+  /(?:email|displayname|display_name|^name$|studentname|student_name|phone|ipaddress|ip_address|^ip$|participants|^uid$|userid|user_id|invitedby|invited_by|^actor$|targetuid|target_uid|targetemail|target_email)/i;
+
+const EMAIL_LIKE_VALUE_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+
+const USER_TARGET_AUDIT_ACTIONS = new Set([
+  'commander_created',
+  'gladiator_created',
+  'commander_disabled',
+  'commander_enabled',
+  'password_reset',
+  'commander_renamed',
+  'role_changed',
+  'commander_domain_updated',
+  'user_created',
+  'user_updated',
+  'user_deleted',
+  'gladiator_deleted',
+]);
+
 function normalizeExportValue(val: unknown): unknown {
   if (val && typeof (val as { toMillis?: () => number }).toMillis === 'function') {
     return (val as { toMillis: () => number }).toMillis();
@@ -269,15 +292,31 @@ function normalizeExportValue(val: unknown): unknown {
   return val;
 }
 
-function sanitizeMetadataForDeidentified(raw: unknown): unknown {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    const lower = key.toLowerCase();
-    if (lower.includes('email') || lower.includes('password') || lower.includes('token') || lower.includes('secret')) {
-      continue;
+function sanitizeAuditMetadata(
+  raw: unknown,
+  mode: UserExportMode,
+  creatorAliasMap?: ReadonlyMap<string, string>,
+  depth = 0,
+): unknown {
+  if (depth > 6) return '[truncated]';
+  const normalized = normalizeExportValue(raw);
+  if (normalized === null || normalized === undefined) return normalized;
+  if (typeof normalized === 'string') {
+    if (mode !== 'deidentified') return normalized;
+    if (creatorAliasMap?.has(normalized)) {
+      return creatorAliasMap.get(normalized)!;
     }
-    out[key] = normalizeExportValue(value);
+    return normalized.replace(EMAIL_LIKE_VALUE_RE, '[redacted-email]');
+  }
+  if (typeof normalized !== 'object') return normalized;
+  if (Array.isArray(normalized)) {
+    return normalized.map((item) => sanitizeAuditMetadata(item, mode, creatorAliasMap, depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(normalized as Record<string, unknown>)) {
+    if (AUDIT_SECRET_KEY_RE.test(key)) continue;
+    if (mode === 'deidentified' && AUDIT_PII_KEY_RE.test(key)) continue;
+    out[key] = sanitizeAuditMetadata(value, mode, creatorAliasMap, depth + 1);
   }
   return out;
 }
@@ -337,6 +376,7 @@ export function sanitizeAuditLogExportRow(
   options?: { mode?: UserExportMode; creatorAliasMap?: ReadonlyMap<string, string> },
 ): Record<string, unknown> {
   const mode = options?.mode ?? 'standard';
+  const action = typeof data.action === 'string' ? data.action.trim().toLowerCase() : '';
   const out: Record<string, unknown> = { id };
   for (const field of AUDIT_LOG_EXPORT_ALLOWLIST) {
     if (!Object.prototype.hasOwnProperty.call(data, field)) continue;
@@ -346,8 +386,18 @@ export function sanitizeAuditLogExportRow(
       out[field] = options?.creatorAliasMap?.get(rawVal) ?? 'user-redacted';
       continue;
     }
-    if (mode === 'deidentified' && field === 'metadata') {
-      out[field] = sanitizeMetadataForDeidentified(rawVal);
+    if (mode === 'deidentified' && field === 'target' && typeof rawVal === 'string' && rawVal) {
+      if (options?.creatorAliasMap?.has(rawVal)) {
+        out[field] = options.creatorAliasMap.get(rawVal)!;
+      } else if (USER_TARGET_AUDIT_ACTIONS.has(action)) {
+        out[field] = 'user-redacted';
+      } else {
+        out[field] = rawVal.replace(EMAIL_LIKE_VALUE_RE, '[redacted-email]');
+      }
+      continue;
+    }
+    if (field === 'metadata') {
+      out[field] = sanitizeAuditMetadata(rawVal, mode, options?.creatorAliasMap);
       continue;
     }
     out[field] = normalizeExportValue(rawVal);

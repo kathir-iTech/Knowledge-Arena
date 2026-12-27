@@ -9,6 +9,7 @@ import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { normalizeIntegrityState, type IntegrityEventRecord, type IntegrityStatus } from '@/lib/integrity/stateMachine';
 import { runBattleForensics, type ForensicsResponseInput } from '@/lib/integrity/forensics';
 import { toRfc4180Csv } from '@/lib/exporters/gradebook-csv';
+import { safeExportFilenameStem } from '@/lib/exporters/types';
 
 export const runtime = 'nodejs';
 
@@ -34,30 +35,34 @@ function padAlias(index: number, total: number): string {
 
 function resolveQuestionTimingRef(
   q: { startedAt: number; questionPausedMs: number },
-  subs: ReadonlyArray<{ submittedAt: number; clientTime?: number }>,
-): { timingSource: TimingSource; earliestSubmittedAt: number; earliestClientTime: number } {
-  const validSubmitted = subs.map((s) => s.submittedAt).filter((t) => t > 0);
-  const earliestSubmittedAt = validSubmitted.length > 0 ? Math.min(...validSubmitted) : 0;
-  const validClient = subs
-    .map((s) => (typeof s.clientTime === 'number' && Number.isFinite(s.clientTime) && s.clientTime > 0 ? s.clientTime : 0))
+  subs: ReadonlyArray<{ submittedAt: number; clientTime?: number; selected_option?: number }>,
+): { timingSource: TimingSource; earliestEventTime: number } {
+  const eventTimes = subs
+    .filter((s) => s.selected_option === undefined || s.selected_option >= 0)
+    .map((s) => {
+      if (s.submittedAt > 0) return s.submittedAt;
+      if (typeof s.clientTime === 'number' && Number.isFinite(s.clientTime) && s.clientTime > 0) {
+        return s.clientTime;
+      }
+      return 0;
+    })
     .filter((t) => t > 0);
-  const earliestClientTime = validClient.length > 0 ? Math.min(...validClient) : 0;
+  const earliestEventTime = eventTimes.length > 0 ? Math.min(...eventTimes) : 0;
   if (q.startedAt > 0) {
-    return { timingSource: 'question_start', earliestSubmittedAt, earliestClientTime };
+    return { timingSource: 'question_start', earliestEventTime };
   }
-  if (earliestSubmittedAt > 0 || earliestClientTime > 0) {
-    return { timingSource: 'earliest_submission', earliestSubmittedAt, earliestClientTime };
+  if (earliestEventTime > 0) {
+    return { timingSource: 'earliest_submission', earliestEventTime };
   }
-  return { timingSource: 'unavailable', earliestSubmittedAt: 0, earliestClientTime: 0 };
+  return { timingSource: 'unavailable', earliestEventTime: 0 };
 }
 
 function computeElapsedMs(
   q: { startedAt: number; questionPausedMs: number },
-  ref: { timingSource: TimingSource; earliestSubmittedAt: number; earliestClientTime: number },
+  ref: { timingSource: TimingSource; earliestEventTime: number },
   sub: { submittedAt: number; clientTime?: number },
 ): { elapsedMs: number; usedFallback: boolean } {
-  const hasSubmittedAt = sub.submittedAt > 0;
-  const eventTime = hasSubmittedAt
+  const eventTime = sub.submittedAt > 0
     ? sub.submittedAt
     : (typeof sub.clientTime === 'number' && Number.isFinite(sub.clientTime) && sub.clientTime > 0 ? sub.clientTime : 0);
   if (eventTime <= 0) {
@@ -68,9 +73,8 @@ function computeElapsedMs(
     const effectiveStart = eventTime < q.startedAt ? originalStartAt : q.startedAt;
     return { elapsedMs: Math.max(0, eventTime - effectiveStart), usedFallback: false };
   }
-  const earliest = hasSubmittedAt ? ref.earliestSubmittedAt : ref.earliestClientTime;
-  if (earliest > 0) {
-    const diff = Math.max(0, eventTime - earliest);
+  if (ref.earliestEventTime > 0) {
+    const diff = Math.max(0, eventTime - ref.earliestEventTime);
     return { elapsedMs: diff === 0 ? 1000 : diff, usedFallback: true };
   }
   return { elapsedMs: 5000, usedFallback: true };
@@ -219,7 +223,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
 
     const timingRefByQuestion = new Map<
       string,
-      { timingSource: TimingSource; earliestSubmittedAt: number; earliestClientTime: number }
+      { timingSource: TimingSource; earliestEventTime: number }
     >();
     let timingFallbackUsed = false;
 
@@ -232,16 +236,21 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
       if (usingFallbackTiming) timingFallbackUsed = true;
 
       const correctIdx = answerKeyMap.get(q.id) ?? null;
+      let submittedCount = 0;
       let correctCount = 0;
       const optionCounts: Record<number, number> = {};
       const times: number[] = [];
       const exactElapsedMsList: number[] = [];
       for (const s of subs) {
         if (s.selected_option < 0) continue;
+        submittedCount++;
         optionCounts[s.selected_option] = (optionCounts[s.selected_option] || 0) + 1;
         if (correctIdx !== null && s.selected_option === correctIdx) correctCount++;
-        if (s.submittedAt > 0) times.push(s.submittedAt);
-        if (ref.timingSource === 'question_start' && (s.submittedAt > 0 || (s.clientTime && s.clientTime > 0))) {
+        const eventTime = s.submittedAt > 0
+          ? s.submittedAt
+          : (s.clientTime && s.clientTime > 0 ? s.clientTime : 0);
+        if (eventTime > 0) times.push(eventTime);
+        if (ref.timingSource === 'question_start' && eventTime > 0) {
           const { elapsedMs } = computeElapsedMs(q, ref, s);
           if (elapsedMs >= 0 && elapsedMs < 3600000) exactElapsedMsList.push(elapsedMs);
         }
@@ -267,13 +276,13 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
         }
         if (maxIdx >= 0 && q.options[maxIdx]) mostCommonWrong = { option: q.options[maxIdx], count: max };
       }
-      const computedPValue = subs.length > 0 ? Math.round((correctCount / subs.length) * 10000) / 10000 : 0;
+      const computedPValue = submittedCount > 0 ? Math.round((correctCount / submittedCount) * 10000) / 10000 : 0;
       return {
         questionId: q.id,
         text: q.text,
         options: q.options,
         correctOptionIndex: correctIdx,
-        submittedCount: subs.length,
+        submittedCount,
         correctCount,
         avgTimeSec,
         timingSource: ref.timingSource,
@@ -326,8 +335,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
         const subs = submissionsByQuestion[q.id] || [];
         const ref = timingRefByQuestion.get(q.id) ?? {
           timingSource: 'unavailable' as const,
-          earliestSubmittedAt: 0,
-          earliestClientTime: 0,
+          earliestEventTime: 0,
         };
         const sub = subs.find(s => s.userId === g.id);
         const correctIdx = answerKeyMap.get(q.id) ?? null;
@@ -478,10 +486,11 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ quiz
       const headers = ['Gladiator', 'Question', 'Answer Given', 'Correct/Wrong', 'Time Taken (s)', 'Points Awarded'];
       const csv = toRfc4180Csv(headers, csvRows);
       const suffix = deidentified ? '-deidentified' : '';
+      const safeStem = safeExportFilenameStem(quizId, 'battle');
       return new NextResponse(csv, {
         headers: {
           'Content-Type': 'text/csv; charset=utf-8',
-          'Content-Disposition': `attachment; filename="battle-${quizId}-analysis${suffix}.csv"`,
+          'Content-Disposition': `attachment; filename="battle-${safeStem}-analysis${suffix}.csv"`,
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
         },
