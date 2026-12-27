@@ -1,15 +1,23 @@
 /**
- * Central Gemini API key resolver — multi-key rotation with quota-aware cooldown.
+ * Central Gemini API key resolver — ToS-compliant single-key Free Tier default,
+ * with explicit paid-tier opt-in for multi-key rotation.
+ *
+ * Google APIs Terms of Service s.2(d) prohibits creating multiple accounts or
+ * rotating across multiple Free Tier API keys/projects to circumvent rate limits.
+ * By default this resolver uses only the single primary configured key even if
+ * multiple comma-separated keys are present in GEMINI_API_KEYS. Multi-key
+ * round-robin rotation and cooldown failover are enabled ONLY when the paid-tier
+ * opt-in flag `AI_ALLOW_KEY_ROTATION=true` is explicitly set.
  *
  * Design goals:
- * - Reads a comma-separated list from GEMINI_API_KEYS (plural). Falls back to
- *   legacy single-key vars for backward compatibility (one configured key = no behavior change).
- * - Exposes getGeminiApiKey(scope?) / getGeminiClient(scope?) with round-robin and 429 cooldown.
- * - Tracks which keys recently hit 429 in-memory (per instance) and skips them for
- *   retryDelay if provided, otherwise 60s default.
- * - If ALL keys are in cooldown, waits bounded (max 15s) for the shortest remaining cooldown,
- *   otherwise fails fast with a clear "all AI capacity exhausted" error — never hangs indefinitely.
- * - Accepts optional scope param for future per-client key assignment (resolver-internals change only).
+ * - Reads GEMINI_API_KEYS (plural) and falls back to legacy single-key vars
+ *   (GOOGLE_GENERATIVE_AI_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY, GOOGLE_GENAI_API_KEY).
+ * - Exposes getGeminiApiKey(scope?) / getGeminiClient(scope?) with cooldown tracking.
+ * - Tracks 429 cooldowns in-memory (per instance) using retryDelay if provided,
+ *   otherwise 60s default.
+ * - Bounded wait (max 15s) when cooling down; otherwise fails fast with
+ *   "all AI capacity exhausted" so callers never hang indefinitely.
+ * - Accepts optional scope param for future per-client key assignment.
  */
 
 const DEFAULT_COOLDOWN_MS = 60_000;
@@ -26,11 +34,22 @@ const SINGLE_KEY_VARS = [
 ] as const;
 
 let cachedKeys: string[] | null = null;
+let cachedRotationAllowed: boolean | null = null;
+let warnedSingleKeyClamp = false;
 let roundRobinIndex = 0;
 /** apiKey -> cooldown expiry timestamp (ms since epoch) */
 const cooldowns = new Map<string, number>();
 
-function parseKeysFromEnv(): string[] {
+/**
+ * Returns true only when the operator explicitly opts into multi-key rotation
+ * for authorized paid-tier keys (`AI_ALLOW_KEY_ROTATION=true`).
+ * Defaults to false to comply with Google APIs Terms of Service s.2(d).
+ */
+export function isKeyRotationAllowed(): boolean {
+  return process.env.AI_ALLOW_KEY_ROTATION?.trim().toLowerCase() === 'true';
+}
+
+function parseAllKeysFromEnv(): string[] {
   // Prefer plural comma-separated list. Trim, drop empties, dedupe.
   const rawPlural = process.env.GEMINI_API_KEYS?.trim();
   if (rawPlural) {
@@ -43,23 +62,34 @@ function parseKeysFromEnv(): string[] {
       return [...new Set(parts)];
     }
   }
-  // Fallback to single-key vars (first set wins; but also collect all set? spec says one key fallback)
-  // For backward compat if only one is set, return that single key.
-  // Also if multiple legacy vars are set (edge), prefer GOOGLE_GENERATIVE_AI_API_KEY first.
-  // (GEMINI_API_KEYS is covered by the plural branch above and is empty here, so it contributes nothing.)
+  // Fallback to single-key vars (prefer GOOGLE_GENERATIVE_AI_API_KEY first).
   const legacyOrder: string[] = SINGLE_KEY_VARS.filter((v) => v !== 'GEMINI_API_KEYS').map(
     (v) => process.env[v] || '',
   );
   const found = legacyOrder.map((k) => k.trim()).filter((k) => k.length > 0);
   if (found.length > 0) {
-    // Dedupe
     return [...new Set(found)];
   }
   return [];
 }
 
+function parseKeysFromEnv(): string[] {
+  const all = parseAllKeysFromEnv();
+  if (all.length <= 1) return all;
+  if (isKeyRotationAllowed()) return all;
+  if (!warnedSingleKeyClamp) {
+    warnedSingleKeyClamp = true;
+    console.warn(
+      `[KeyResolver] ${all.length} keys detected, using primary key only (Google APIs ToS s.2(d) Free Tier default). Set AI_ALLOW_KEY_ROTATION=true only for authorized paid-tier keys.`
+    );
+  }
+  return [all[0]];
+}
+
 export function getConfiguredKeys(): string[] {
-  if (cachedKeys === null) {
+  const rotationAllowed = isKeyRotationAllowed();
+  if (cachedKeys === null || cachedRotationAllowed !== rotationAllowed) {
+    cachedRotationAllowed = rotationAllowed;
     cachedKeys = parseKeysFromEnv();
   }
   return [...cachedKeys];
@@ -68,6 +98,8 @@ export function getConfiguredKeys(): string[] {
 /** For tests / env reload (called internally only). */
 export function _resetKeyResolverForTesting(): void {
   cachedKeys = null;
+  cachedRotationAllowed = null;
+  warnedSingleKeyClamp = false;
   roundRobinIndex = 0;
   cooldowns.clear();
 }

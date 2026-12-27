@@ -8,6 +8,7 @@ import {
   formatCharCount,
   getPdfJs,
   prepareDocuments,
+  reconstructPageTextWithLayout,
   PROGRESS_THROTTLE_MS,
   resetPdfJsCacheForTest,
   type PrepareProgressEvent,
@@ -156,11 +157,43 @@ test('prepareDocuments emits real time-throttled PDF progress instead of 10-page
   assert.ok(messages.some((m) => m.includes('Reading page')));
 });
 
-test('prepareDocuments budgets combined character count across multiple uploaded text files', async () => {
+test('prepareDocuments budgets combined character count across multiple uploaded text files when explicitly requested', async () => {
   const f1 = new File(['A'.repeat(2000)], 'part1.txt', { type: 'text/plain' });
   const f2 = new File(['B'.repeat(2000)], 'part2.txt', { type: 'text/plain' });
   const docs = await prepareDocuments([f1, f2], () => {}, undefined, { maxTotalChars: 2500 });
   const totalLen = docs.reduce((sum, d) => sum + d.text.length, 0);
   assert.ok(totalLen <= 2500, `expected combined <= 2500 chars, got ${totalLen}`);
   assert.equal(docs.some((d) => d.truncated), true);
+});
+
+test('prepareDocuments removes default 450k truncation cap and attaches chunking warning metadata', async () => {
+  const largeText = 'Algorithm complexity notes. '.repeat(20_000); // ~560k chars
+  assert.ok(largeText.length > 450_000);
+  const file = new File([largeText], 'textbook.txt', { type: 'text/plain' });
+  const docs = await prepareDocuments([file], () => {});
+  assert.equal(docs.length, 1);
+  assert.equal(docs[0]?.text.length, largeText.length);
+  assert.equal(docs[0]?.truncated, false);
+  assert.ok((docs[0]?.chunkCount ?? 0) > 30);
+  assert.match(docs[0]?.chunkWarning ?? '', /without truncation/i);
+});
+
+test('reconstructPageTextWithLayout preserves line breaks (hasEOL) and coordinate-based code indentation', () => {
+  const items = [
+    { str: 'def compute(x):', hasEOL: true, transform: [10, 0, 0, 10, 50, 700], width: 75, height: 10 },
+    { str: 'if x > 0:', hasEOL: true, transform: [10, 0, 0, 10, 70, 686], width: 45, height: 10 },
+    { str: 'return x * 2', hasEOL: true, transform: [10, 0, 0, 10, 90, 672], width: 60, height: 10 },
+    { str: 'return 0', hasEOL: false, transform: [10, 0, 0, 10, 70, 658], width: 40, height: 10 },
+  ];
+  const reconstructed = cleanExtractedPageText(reconstructPageTextWithLayout(items));
+  const lines = reconstructed.split('\n');
+  assert.equal(lines.length, 4);
+  assert.equal(lines[0], 'def compute(x):');
+  assert.match(lines[1], /^\s{2,}if x > 0:$/);
+  assert.match(lines[2], /^\s{4,}return x \* 2$/);
+  const indent1 = lines[1].match(/^\s*/)?.[0].length ?? 0;
+  const indent2 = lines[2].match(/^\s*/)?.[0].length ?? 0;
+  const indent3 = lines[3].match(/^\s*/)?.[0].length ?? 0;
+  assert.ok(indent2 > indent1 && indent1 > 0, `expected nested indentation, got ${indent1}/${indent2}`);
+  assert.equal(indent3, indent1);
 });

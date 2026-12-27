@@ -139,7 +139,7 @@ export function repairJson(raw: string): string {
 export function chunkText(text: string, maxChunkSize: number): string[] {
   const normalized = text
     .replace(/\r\n?/g, '\n')
-    .replace(/[ \t]+/g, ' ')
+    .replace(/([^\n \t])[ \t]+/g, '$1 ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 

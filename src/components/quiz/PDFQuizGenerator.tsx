@@ -6,9 +6,10 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Slider } from '@/components/ui/slider';
-import { FileText, Loader2, Upload, X, Sparkles, AlertCircle, Key, RefreshCw, Check, Clock } from 'lucide-react';
+import { FileText, Loader2, Upload, X, Sparkles, AlertCircle, Key, RefreshCw, Check, Clock, ShieldAlert } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { prepareDocuments, PrepareError, formatCharCount, type PreparedDocument, type PrepareProgressEvent } from '@/lib/prepare-documents';
+import { scanTextForPii, type PiiScanResult } from '@/lib/pii-scanner';
 import type { ForgeTickOutput } from '@/ai/flows/generate-quiz-pdf-flow';
 import { FORGE_JOB_TTL_MS } from '@/lib/constants';
 import { useToast } from '@/hooks/use-toast';
@@ -134,6 +135,8 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
     isRetrying: boolean;
   } | null>(null);
   const [truncationNote, setTruncationNote] = useState<string | null>(null);
+  const [piiWarning, setPiiWarning] = useState<PiiScanResult | null>(null);
+  const pendingDocumentsRef = useRef<PreparedDocument[] | null>(null);
   const [resumableJob, setResumableJob] = useState<{ jobId: string; generatedCount: number; questionCount: number; difficulty: 'easy' | 'moderate' | 'hard' } | null>(null);
   const mountedRef = useRef(true);
   const activeJobKey = user?.id ? `quorena_forge_job_${user.id}` : null;
@@ -236,6 +239,8 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
 
     if (validFiles.length > 0) {
       setFiles(prev => [...prev, ...validFiles]);
+      setPiiWarning(null);
+      pendingDocumentsRef.current = null;
     }
     e.target.value = '';
   };
@@ -243,6 +248,8 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
   const removeFile = (index: number) => {
     setFiles(prev => prev.filter((_, i) => i !== index));
     setError(null);
+    setPiiWarning(null);
+    pendingDocumentsRef.current = null;
   };
 
   const pollForgeJobTicks = async (
@@ -392,7 +399,7 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
     }
   };
 
-  const handleGenerate = async () => {
+  const runGeneration = async (skipPiiConfirm = false) => {
     if (!files.length || !difficulty) return;
 
     setIsGenerating(true);
@@ -400,9 +407,15 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
     setFailedStepInfo(null);
     setStepError(null);
     setResumableJob(null);
-    setStage('reading');
-    setActiveStep(0);
-    setFileStatuses(files.map(f => ({ name: f.name, status: 'pending' as const })));
+    if (!skipPiiConfirm) {
+      setPiiWarning(null);
+      pendingDocumentsRef.current = null;
+    }
+    setStage(skipPiiConfirm ? 'generating' : 'reading');
+    setActiveStep(skipPiiConfirm ? 1 : 0);
+    if (!skipPiiConfirm) {
+      setFileStatuses(files.map(f => ({ name: f.name, status: 'pending' as const })));
+    }
 
     let timedOut = false;
     const timerId = setTimeout(() => {
@@ -418,44 +431,72 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
     }, CLIENT_TIMEOUT_MS);
 
     try {
-      setStage('reading');
-      setActiveStep(0);
-      setExtractionDetail(null);
-      setExtractionProgress(null);
-      setGenProgress(null);
-      setTruncationNote(null);
+      let documents: PreparedDocument[];
+      if (skipPiiConfirm && pendingDocumentsRef.current) {
+        documents = pendingDocumentsRef.current;
+        pendingDocumentsRef.current = null;
+        setPiiWarning(null);
+      } else {
+        setStage('reading');
+        setActiveStep(0);
+        setExtractionDetail(null);
+        setExtractionProgress(null);
+        setGenProgress(null);
+        setTruncationNote(null);
 
-      // Step 0: Client-side document preparation with real time-throttled progress events.
-      const documents = await prepareDocuments(
-        files,
-        (msg) => {
-          if (mountedRef.current && !timedOut) setExtractionDetail(msg);
-        },
-        (evt) => {
-          if (!mountedRef.current || timedOut) return;
-          setExtractionProgress(evt);
-          setExtractionDetail(evt.message);
-          setFileStatuses((prev) =>
-            prev.map((entry, idx) => {
-              if (idx !== evt.fileIndex) return entry;
-              if (evt.phase === 'done') return { ...entry, status: 'done' as const };
-              if (evt.phase === 'skipped') return { ...entry, status: 'error' as const };
-              return { ...entry, status: 'reading' as const };
-            })
-          );
+        // Step 0: Client-side document preparation with real time-throttled progress events.
+        documents = await prepareDocuments(
+          files,
+          (msg) => {
+            if (mountedRef.current && !timedOut) setExtractionDetail(msg);
+          },
+          (evt) => {
+            if (!mountedRef.current || timedOut) return;
+            setExtractionProgress(evt);
+            setExtractionDetail(evt.message);
+            setFileStatuses((prev) =>
+              prev.map((entry, idx) => {
+                if (idx !== evt.fileIndex) return entry;
+                if (evt.phase === 'done') return { ...entry, status: 'done' as const };
+                if (evt.phase === 'skipped') return { ...entry, status: 'error' as const };
+                return { ...entry, status: 'reading' as const };
+              })
+            );
+          }
+        );
+        if (mountedRef.current && !timedOut) {
+          setFileStatuses((prev) => prev.map((entry) => (entry.status === 'error' ? entry : { ...entry, status: 'done' as const })));
         }
-      );
-      if (mountedRef.current && !timedOut) {
-        setFileStatuses((prev) => prev.map((entry) => (entry.status === 'error' ? entry : { ...entry, status: 'done' as const })));
       }
 
       const hasContent = documents.some(d => d.text.trim().length > 0 || d.imageDataUris.length > 0);
       if (!hasContent) throw new Error("PDF_CONTENT_TOO_SHORT");
 
-      const truncatedNotes = documents.map(d => d.truncatedNote).filter(Boolean) as string[];
-      const localTruncationNote = truncatedNotes.length > 0 ? truncatedNotes.join(' ') : null;
+      const notes = [
+        ...documents.map(d => d.truncatedNote).filter(Boolean),
+        ...documents.map(d => d.chunkWarning).filter(Boolean),
+      ] as string[];
+      const localTruncationNote = notes.length > 0 ? notes.join(' ') : null;
       if (localTruncationNote && mountedRef.current && !timedOut) {
         setTruncationNote(localTruncationNote);
+      }
+
+      // Privacy gate: scan extracted text for personal data (returns counts + redacted snippets only).
+      if (!skipPiiConfirm) {
+        const piiScan = scanTextForPii(documents.map((d) => d.text).filter(Boolean).join('\n\n'));
+        if (piiScan.hasPii) {
+          clearTimeout(timerId);
+          pendingDocumentsRef.current = documents;
+          if (mountedRef.current) {
+            setPiiWarning(piiScan);
+            setStage('idle');
+            setActiveStep(-1);
+            setExtractionProgress(null);
+            setExtractionDetail(null);
+            setIsGenerating(false);
+          }
+          return;
+        }
       }
 
       // Step 1: Sending to AI
@@ -626,7 +667,7 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
         } else {
           msg = `AI generation quota temporarily exhausted.${retryHint} Please wait a few minutes before retrying.`;
         }
-        failedStep = 2; guidance = 'Wait a few minutes — quota will reset. Adding multiple GEMINI_API_KEYS (one per Google account) increases capacity: each key has its own free-tier quota.';
+        failedStep = 2; guidance = 'Wait a few minutes for the Free Tier quota to reset, reduce question count, or configure a single paid-tier Gemini API key.';
       } else if (raw.includes("GEMINI_API_KEY_MISSING")) {
         setAiStatus('missing_key');
         msg = "AI is not configured — Gemini API key missing. Contact your administrator.";
@@ -682,6 +723,8 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
       setIsGenerating(false);
     }
   };
+
+  const handleGenerate = () => runGeneration(false);
 
   const isMissingKeyError = Boolean(error && /API key missing|Gemini API key missing|GEMINI_API_KEY_MISSING/i.test(error));
   const isAiDisabledError = Boolean(error && /AI_DISABLED|disabled by an administrator/i.test(error));
@@ -810,7 +853,63 @@ export function PDFQuizGenerator({ onQuestionsGenerated, onDirtyChange, initialC
               </label>
             </div>
           )}
+          <p className="text-[11px] text-muted-foreground">
+            Free Tier notice: Open-licensed / non-personal demo PDFs only.
+          </p>
         </div>
+
+        {piiWarning && piiWarning.hasPii && (
+          <div className="flex flex-col gap-3 rounded-lg border border-warning/40 bg-warning/10 p-4 animate-in" role="alert">
+            <div className="flex items-start gap-2.5">
+              <ShieldAlert className="w-5 h-5 text-warning shrink-0 mt-0.5" />
+              <div className="space-y-1 min-w-0">
+                <p className="text-sm font-semibold text-foreground">
+                  Potential personal data detected ({piiWarning.totalCount} match{piiWarning.totalCount === 1 ? '' : 'es'})
+                </p>
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  Extracted text appears to include personal identifiers. Free Tier API requests should use open-licensed / non-personal demo PDFs only. Raw matches are redacted below and are not saved locally.
+                </p>
+              </div>
+            </div>
+            <ul className="space-y-1.5 text-xs">
+              {piiWarning.findings.map((finding) => (
+                <li key={finding.category} className="rounded border border-border/30 bg-background/60 px-2.5 py-1.5">
+                  <span className="font-semibold uppercase tracking-wide text-[10px] text-foreground">
+                    {finding.category.replace('_', ' ')} ({finding.count})
+                  </span>
+                  {finding.redactedSnippets[0] && (
+                    <p className="font-mono text-[11px] text-muted-foreground truncate mt-0.5">
+                      {finding.redactedSnippets[0]}
+                    </p>
+                  )}
+                </li>
+              ))}
+            </ul>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setFiles([]);
+                  setPiiWarning(null);
+                  pendingDocumentsRef.current = null;
+                }}
+              >
+                Choose another file
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="default"
+                onClick={() => runGeneration(true)}
+                disabled={isGenerating}
+              >
+                Continue anyway
+              </Button>
+            </div>
+          </div>
+        )}
 
         {showCategorySelector && (
           <div className="space-y-4">

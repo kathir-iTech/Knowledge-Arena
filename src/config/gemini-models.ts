@@ -4,6 +4,17 @@
  * Central catalog and single source of truth for active Gemini models.
  */
 
+export type ModelPricingTier = 'free-eligible' | 'paid-doubles-2027' | 'legacy' | 'retired';
+
+export interface ModelCapabilities {
+  supportsTemperature: boolean;
+  supportsMinimalThinking: boolean;
+  supportsThinkingLevel: boolean;
+  pricingTier: ModelPricingTier;
+  eolDate?: string;
+  notes?: string;
+}
+
 export interface GeminiModel {
   id: string;
   displayName: string;
@@ -20,29 +31,121 @@ export interface GeminiModel {
 }
 
 /**
- * Single source of truth for runtime fallback order.
- * Empirically verified against live keys:
- * - gemini-3.1-flash-lite & gemini-3.5-flash-lite respond in ~2-5s (thought=0)
- * - gemini-flash-lite-latest serves as rolling flash-lite fallback (~4-8s)
- * - gemini-3.8-flash serves as deep-reasoning fallback (slower / occasional 503)
+ * Single source of truth for runtime fallback order (pinned, zero-cost Free Tier).
+ * - gemini-3.5-flash-lite is the primary pinned model.
+ * - gemini-3.1-flash-lite is the pinned fallback (EOL: May 7, 2027).
+ * - gemini-flash-lite-latest (rolling alias) and gemini-3.8-flash (pricing
+ *   doubles Jan 1, 2027 and rejects thinkingLevel: "minimal") are retired from
+ *   the default chain and kept in metadata/lookup maps for logs and UI labels.
  */
 export const ACTIVE_MODEL_CHAIN = [
-  'gemini-3.1-flash-lite',
   'gemini-3.5-flash-lite',
-  'gemini-flash-lite-latest',
-  'gemini-3.8-flash',
+  'gemini-3.1-flash-lite',
 ] as const;
 
 const ACTIVE_CHAIN_RANK = new Map<string, number>(
   ACTIVE_MODEL_CHAIN.map((id, idx) => [id, idx])
 );
 
+export const MODEL_CAPABILITIES: Record<string, ModelCapabilities> = {
+  'gemini-3.5-flash-lite': {
+    supportsTemperature: false,
+    supportsMinimalThinking: true,
+    supportsThinkingLevel: true,
+    pricingTier: 'free-eligible',
+    notes: 'Primary pinned zero-cost model. Sampling params stripped on Gemini 3/4.',
+  },
+  'gemini-3.1-flash-lite': {
+    supportsTemperature: false,
+    supportsMinimalThinking: true,
+    supportsThinkingLevel: true,
+    pricingTier: 'free-eligible',
+    eolDate: '2027-05-07',
+    notes: 'Pinned fallback model; EOL is May 7, 2027. Sampling params stripped on Gemini 3/4.',
+  },
+  'gemini-flash-lite-latest': {
+    supportsTemperature: false,
+    supportsMinimalThinking: true,
+    supportsThinkingLevel: true,
+    pricingTier: 'legacy',
+    notes: 'Retired from default chain: rolling alias lacks pinned reproducibility.',
+  },
+  'gemini-3.8-flash': {
+    supportsTemperature: false,
+    supportsMinimalThinking: false,
+    supportsThinkingLevel: true,
+    pricingTier: 'paid-doubles-2027',
+    notes: 'Retired from default chain: pricing doubles Jan 1, 2027 and rejects thinkingLevel: "minimal" (clamped to "LOW").',
+  },
+  'gemini-3.6-flash': {
+    supportsTemperature: false,
+    supportsMinimalThinking: false,
+    supportsThinkingLevel: true,
+    pricingTier: 'legacy',
+    notes: 'Legacy Flash model; manual opt-in only.',
+  },
+  'gemini-3.5-flash': {
+    supportsTemperature: false,
+    supportsMinimalThinking: false,
+    supportsThinkingLevel: true,
+    pricingTier: 'retired',
+    notes: 'Deprecated by Google.',
+  },
+  'gemini-2.5-flash-lite': {
+    supportsTemperature: true,
+    supportsMinimalThinking: false,
+    supportsThinkingLevel: false,
+    pricingTier: 'retired',
+    notes: 'Retired by Google (HTTP 404).',
+  },
+  'gemini-2.5-flash': {
+    supportsTemperature: true,
+    supportsMinimalThinking: false,
+    supportsThinkingLevel: false,
+    pricingTier: 'retired',
+    notes: 'Retired by Google (HTTP 404).',
+  },
+  'gemini-2.5-pro': {
+    supportsTemperature: true,
+    supportsMinimalThinking: false,
+    supportsThinkingLevel: false,
+    pricingTier: 'retired',
+    notes: 'Retired by Google (HTTP 404).',
+  },
+};
+
+export function isGemini3Or4Model(modelId: string): boolean {
+  const normalized = modelId.trim().toLowerCase();
+  if (normalized.includes('flash-lite-latest')) return true;
+  return /^gemini-[34](?:\.\d+)?(?:[.-]|$)/.test(normalized);
+}
+
+export function getModelCapabilities(modelId: string): ModelCapabilities {
+  const normalized = modelId.trim().toLowerCase();
+  const exact = MODEL_CAPABILITIES[normalized];
+  if (exact) return exact;
+  if (isGemini3Or4Model(normalized)) {
+    return {
+      supportsTemperature: false,
+      supportsMinimalThinking: !normalized.includes('3.8-flash'),
+      supportsThinkingLevel: true,
+      pricingTier: normalized.includes('3.8-flash') ? 'paid-doubles-2027' : 'legacy',
+    };
+  }
+  return {
+    supportsTemperature: true,
+    supportsMinimalThinking: false,
+    supportsThinkingLevel: false,
+    pricingTier: 'legacy',
+  };
+}
+
 const MODELS: GeminiModel[] = [
   {
-    id: 'gemini-3.1-flash-lite',
-    displayName: 'Gemini 3.1 Flash-Lite',
-    description: 'Fastest verified model for structured MCQ JSON with zero thinking overhead',
-    generation: 3.1,
+    id: 'gemini-3.5-flash-lite',
+    displayName: 'Gemini 3.5 Flash-Lite',
+    description: 'Primary pinned zero-cost model for structured MCQ JSON generation',
+    generation: 3.5,
     category: 'flash-lite',
     speed: 5,
     reasoning: 4,
@@ -50,13 +153,13 @@ const MODELS: GeminiModel[] = [
     deprecated: false,
     available: true,
     bestFor: 'AI PDF Forge, Copilot, Mind Maps & Explanations',
-    badges: ['Recommended', 'Fastest'],
+    badges: ['Recommended', 'Pinned Primary'],
   },
   {
-    id: 'gemini-3.5-flash-lite',
-    displayName: 'Gemini 3.5 Flash-Lite',
-    description: 'Low-latency verified fallback for high-throughput question generation',
-    generation: 3.5,
+    id: 'gemini-3.1-flash-lite',
+    displayName: 'Gemini 3.1 Flash-Lite',
+    description: 'Pinned low-latency fallback for structured MCQ JSON (EOL: May 7, 2027)',
+    generation: 3.1,
     category: 'flash-lite',
     speed: 5,
     reasoning: 4,
@@ -64,26 +167,26 @@ const MODELS: GeminiModel[] = [
     deprecated: false,
     available: true,
     bestFor: 'Fast fallback generation and structured JSON',
-    badges: ['Fast Fallback'],
+    badges: ['Pinned Fallback', 'EOL 2027-05-07'],
   },
   {
     id: 'gemini-flash-lite-latest',
     displayName: 'Gemini Flash-Lite Latest',
-    description: 'Rolling Google alias tracking the latest Flash-Lite release',
+    description: 'Retired from default chain — rolling alias kept for historical logs and labels',
     generation: 3.5,
     category: 'flash-lite',
     speed: 4,
     reasoning: 4,
     recommended: false,
-    deprecated: false,
-    available: true,
-    bestFor: 'Resilient Flash-Lite fallback',
-    badges: ['Rolling Alias'],
+    deprecated: true,
+    available: false,
+    bestFor: 'Legacy log label only',
+    badges: ['Retired Alias'],
   },
   {
     id: 'gemini-3.8-flash',
     displayName: 'Gemini 3.8 Flash',
-    description: 'Higher-reasoning model; slower and subject to occasional demand spikes',
+    description: 'Retired from default chain (pricing doubles Jan 1, 2027; rejects thinkingLevel: "minimal")',
     generation: 3.8,
     category: 'flash',
     speed: 3,
@@ -91,8 +194,8 @@ const MODELS: GeminiModel[] = [
     recommended: false,
     deprecated: false,
     available: true,
-    bestFor: 'Complex reasoning fallback when latency allows',
-    badges: ['Deep Reasoning'],
+    bestFor: 'Manual opt-in only (not in default chain)',
+    badges: ['Manual Opt-In', 'No Minimal Thinking'],
   },
   {
     id: 'gemini-3.6-flash',
@@ -111,7 +214,7 @@ const MODELS: GeminiModel[] = [
   {
     id: 'gemini-3.5-flash',
     displayName: 'Gemini 3.5 Flash',
-    description: 'Deprecated by Google (auto-routed to Gemini 3.6 Flash); use Gemini 3.1/3.5 Flash-Lite',
+    description: 'Deprecated by Google (auto-routed to Gemini 3.6 Flash); use Gemini 3.5/3.1 Flash-Lite',
     generation: 3.5,
     category: 'flash',
     speed: 2,
@@ -125,7 +228,7 @@ const MODELS: GeminiModel[] = [
   {
     id: 'gemini-2.5-flash-lite',
     displayName: 'Gemini 2.5 Flash-Lite',
-    description: 'Retired by Google for new users (HTTP 404); replaced by Gemini 3.1/3.5 Flash-Lite',
+    description: 'Retired by Google for new users (HTTP 404); replaced by Gemini 3.5/3.1 Flash-Lite',
     generation: 2.5,
     category: 'flash-lite',
     speed: 4,
@@ -153,7 +256,7 @@ const MODELS: GeminiModel[] = [
   {
     id: 'gemini-2.5-pro',
     displayName: 'Gemini 2.5 Pro',
-    description: 'Retired by Google for new users (HTTP 404); replaced by Gemini 3.8 Flash',
+    description: 'Retired by Google for new users (HTTP 404); replaced by Gemini 3.5 Flash-Lite',
     generation: 2.5,
     category: 'pro',
     speed: 2,

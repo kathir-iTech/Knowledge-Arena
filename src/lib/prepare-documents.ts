@@ -39,6 +39,8 @@ export interface PreparedDocument {
   pageCount: number;
   truncated: boolean;
   truncatedNote?: string;
+  chunkCount?: number;
+  chunkWarning?: string;
 }
 
 export type ProgressCallback = (msg: string) => void;
@@ -95,8 +97,15 @@ interface PdfPageViewport {
   width: number;
   height: number;
 }
+interface PdfTextItem {
+  str?: string;
+  hasEOL?: boolean;
+  transform?: number[];
+  width?: number;
+  height?: number;
+}
 interface PdfTextContent {
-  items: Array<{ str?: string }>;
+  items: PdfTextItem[];
 }
 interface PdfPage {
   getViewport(opts: { scale: number }): PdfPageViewport;
@@ -109,7 +118,8 @@ interface PdfDocument {
 }
 
 const MAX_TEXT_PAGES = 1000;
-const MAX_TEXT_CHARS = 450000;
+const RECOMMENDED_CHUNK_CHARS = 16000;
+const LARGE_DOC_WARN_CHARS = 450000;
 const MAX_SCANNED_PAGE_IMAGES = 6;
 const SCAN_TEXT_THRESHOLD = 20;
 const RENDER_LONG_SIDE = 1600;
@@ -205,15 +215,168 @@ function sliceTextByChars(text: string, maxChars: number): string {
 
 /**
  * Collapses Table-of-Contents dot-leaders (`....`, `. . . .`) and long rule
- * lines extracted from textbooks so multi-hundred-page PDFs do not exhaust
- * their character budget on layout punctuation before reaching body chapters.
+ * lines extracted from textbooks while preserving newlines and leading
+ * code indentation on each line.
  */
 export function cleanExtractedPageText(raw: string): string {
   return raw
-    .replace(/(?:\.\s*){4,}/g, ' ')
-    .replace(/_{4,}|-{6,}/g, ' ')
-    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => {
+      const leadingMatch = line.match(/^[ \t]*/);
+      const leading = leadingMatch ? leadingMatch[0] : '';
+      const body = line
+        .slice(leading.length)
+        .replace(/(?:\.\s*){4,}/g, ' ')
+        .replace(/_{4,}|-{6,}/g, ' ')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trimEnd();
+      return body ? `${leading}${body}` : '';
+    })
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+/**
+ * Reconstructs page text from pdfjs `getTextContent().items` preserving line
+ * breaks (`hasEOL` / `transform[5]`) and coordinate-based leading code
+ * indentation (`transform[4]`).
+ */
+export function reconstructPageTextWithLayout(items: PdfTextItem[]): string {
+  if (!Array.isArray(items) || items.length === 0) return '';
+
+  const hasCoords = items.some(
+    (item) =>
+      Array.isArray(item.transform) &&
+      item.transform.length >= 6 &&
+      Number.isFinite(item.transform[4]) &&
+      Number.isFinite(item.transform[5])
+  );
+
+  // Fast fallback when callers/tests supply plain `{ str, hasEOL? }` items without coordinates.
+  if (!hasCoords) {
+    const lines: string[] = [];
+    let current = '';
+    for (const item of items) {
+      const str = item.str ?? '';
+      if (str.length > 0) {
+        if (current.length > 0 && !/\s$/.test(current) && !/^\s/.test(str)) {
+          current += ' ';
+        }
+        current += str;
+      }
+      if (item.hasEOL) {
+        if (current.trim().length > 0) lines.push(current.trimEnd());
+        current = '';
+      }
+    }
+    if (current.trim().length > 0) lines.push(current.trimEnd());
+    return lines.join('\n');
+  }
+
+  type LineItem = { str: string; x: number; y: number; width: number; height: number; hasEOL: boolean };
+  const lines: LineItem[][] = [];
+  let currentLine: LineItem[] = [];
+  let prevY: number | null = null;
+  let prevHeight = 10;
+
+  // Estimate monospace/average char width across the page for indentation scaling.
+  const charWidths: number[] = [];
+  for (const item of items) {
+    const strLen = (item.str ?? '').trim().length;
+    if (strLen > 0 && typeof item.width === 'number' && item.width > 0) {
+      const cw = item.width / strLen;
+      if (cw >= 2 && cw <= 14) charWidths.push(cw);
+    }
+  }
+  const avgCharWidth =
+    charWidths.length > 0
+      ? Math.max(3, Math.min(10, charWidths.sort((a, b) => a - b)[Math.floor(charWidths.length / 2)]))
+      : 5.2;
+
+  for (const item of items) {
+    const rawStr = item.str ?? '';
+    const hasTransform =
+      Array.isArray(item.transform) &&
+      item.transform.length >= 6 &&
+      Number.isFinite(item.transform[4]) &&
+      Number.isFinite(item.transform[5]);
+    const x: number = hasTransform ? item.transform![4] : 0;
+    const y: number = hasTransform ? item.transform![5] : (prevY ?? 0);
+    const height =
+      typeof item.height === 'number' && item.height > 0
+        ? item.height
+        : hasTransform
+          ? Math.max(Math.abs(item.transform![3] || 0), Math.abs(item.transform![0] || 0), 10)
+          : prevHeight;
+    const width = typeof item.width === 'number' && item.width > 0 ? item.width : rawStr.length * avgCharWidth;
+
+    const yDelta = prevY !== null ? Math.abs(y - prevY) : 0;
+    const lineBreakThreshold = Math.max(2, Math.min(prevHeight, height) * 0.45);
+    if (currentLine.length > 0 && prevY !== null && yDelta > lineBreakThreshold) {
+      lines.push(currentLine);
+      currentLine = [];
+    }
+
+    if (rawStr.length > 0) {
+      currentLine.push({ str: rawStr, x, y, width, height, hasEOL: Boolean(item.hasEOL) });
+      prevY = y;
+      prevHeight = height;
+    }
+
+    if (item.hasEOL && currentLine.length > 0) {
+      lines.push(currentLine);
+      currentLine = [];
+      prevY = null;
+    }
+  }
+  if (currentLine.length > 0) lines.push(currentLine);
+
+  const nonEmptyLines = lines.filter((line) => line.some((it) => it.str.trim().length > 0));
+  if (nonEmptyLines.length === 0) return '';
+
+  // Compute left baseline margin across all non-empty lines.
+  const firstXs = nonEmptyLines.map((line) => {
+    const sorted = [...line].sort((a, b) => a.x - b.x);
+    return sorted[0].x;
+  });
+  const minX = Math.min(...firstXs);
+
+  const rendered: string[] = [];
+  for (const line of nonEmptyLines) {
+    const sorted = [...line].sort((a, b) => a.x - b.x);
+    const firstX = sorted[0].x;
+    const indentSpaces = Math.min(24, Math.max(0, Math.round((firstX - minX) / avgCharWidth)));
+    let out = indentSpaces >= 2 ? ' '.repeat(indentSpaces) : '';
+
+    for (let i = 0; i < sorted.length; i++) {
+      const part = sorted[i];
+      if (i > 0) {
+        const prev = sorted[i - 1];
+        const gap = part.x - (prev.x + prev.width);
+        if (gap > avgCharWidth * 0.25 && !/\s$/.test(out) && !/^\s/.test(part.str)) {
+          out += ' ';
+        }
+      }
+      out += part.str;
+    }
+
+    rendered.push(out.trimEnd());
+  }
+
+  return rendered.join('\n');
+}
+
+function buildChunkMetadata(textLength: number): { chunkCount: number; chunkWarning?: string } {
+  const chunkCount = Math.max(1, Math.ceil(textLength / RECOMMENDED_CHUNK_CHARS));
+  if (textLength > LARGE_DOC_WARN_CHARS) {
+    return {
+      chunkCount,
+      chunkWarning: `Large document (${formatCharCount(textLength)}) preserved without truncation; scheduled across ${chunkCount} chunk(s).`,
+    };
+  }
+  return { chunkCount };
 }
 
 /**
@@ -323,7 +486,7 @@ async function extractPdfFile(
 ): Promise<PreparedDocument> {
   const fileIndex = meta?.fileIndex ?? 0;
   const totalFiles = meta?.totalFiles ?? 1;
-  const charBudget = Math.max(1000, meta?.maxChars ?? MAX_TEXT_CHARS);
+  const charBudget = meta?.maxChars !== undefined ? Math.max(1000, meta.maxChars) : Infinity;
   const nowFn = meta?.now ?? Date.now;
 
   let pdfjs: PdfJsModule;
@@ -402,12 +565,7 @@ async function extractPdfFile(
     let pageText = '';
     try {
       const textContent = await page.getTextContent();
-      pageText = cleanExtractedPageText(
-        textContent.items
-          .map((item) => (item.str || '').trim())
-          .filter(Boolean)
-          .join(' ')
-      );
+      pageText = cleanExtractedPageText(reconstructPageTextWithLayout(textContent.items));
     } catch {
       // A page whose text layer fails to read is treated as scanned.
       pageText = '';
@@ -481,6 +639,7 @@ async function extractPdfFile(
   const { text, compacted, sampledPages } = compactFullDocumentPages(textByPage, charBudget);
   const pageCapHit = pageCount > MAX_TEXT_PAGES;
   const anyTruncated = compacted || pageCapHit || scannedTruncated;
+  const chunkMeta = buildChunkMetadata(text.length);
 
   let truncatedNote: string | undefined;
   if (compacted) {
@@ -514,6 +673,8 @@ async function extractPdfFile(
     pageCount,
     truncated: anyTruncated,
     truncatedNote,
+    chunkCount: chunkMeta.chunkCount,
+    ...(chunkMeta.chunkWarning ? { chunkWarning: chunkMeta.chunkWarning } : {}),
   };
 }
 
@@ -644,7 +805,7 @@ export async function prepareDocuments(
 ): Promise<PreparedDocument[]> {
   const prepared: PreparedDocument[] = [];
   const totalFiles = files.length;
-  const maxTotalChars = options?.maxTotalChars ?? MAX_TEXT_CHARS;
+  const explicitMaxTotalChars = options?.maxTotalChars;
   let totalImageCount = 0;
   let totalTextChars = 0;
 
@@ -665,10 +826,12 @@ export async function prepareDocuments(
     }
 
     const remainingFiles = Math.max(1, totalFiles - fileIndex);
-    const remainingCharBudget = Math.max(1000, maxTotalChars - totalTextChars);
-    const perFileCharBudget = totalFiles === 1
-      ? maxTotalChars
-      : Math.max(1000, Math.floor(remainingCharBudget / remainingFiles));
+    const perFileCharBudget =
+      explicitMaxTotalChars === undefined
+        ? undefined
+        : totalFiles === 1
+          ? explicitMaxTotalChars
+          : Math.max(1000, Math.floor(Math.max(1000, explicitMaxTotalChars - totalTextChars) / remainingFiles));
 
     switch (kind) {
       case 'pdf': {
@@ -688,11 +851,14 @@ export async function prepareDocuments(
         onProgress(msg);
         onProgressEvent?.({ fileName: file.name, fileIndex, totalFiles, phase: 'reading', message: msg });
         const doc = await extractDocxFile(file);
-        if (doc.text.length > perFileCharBudget) {
+        if (perFileCharBudget !== undefined && doc.text.length > perFileCharBudget) {
           doc.text = sliceTextByChars(doc.text, perFileCharBudget);
           doc.truncated = true;
           doc.truncatedNote = `Trimmed ${file.name} to fit the shared document text budget (~${Math.round(perFileCharBudget / 1000)}k chars).`;
         }
+        const chunkMeta = buildChunkMetadata(doc.text.length);
+        doc.chunkCount = chunkMeta.chunkCount;
+        if (chunkMeta.chunkWarning) doc.chunkWarning = chunkMeta.chunkWarning;
         prepared.push(doc);
         totalTextChars += doc.text.length;
         onProgressEvent?.({
@@ -712,11 +878,14 @@ export async function prepareDocuments(
         onProgress(msg);
         onProgressEvent?.({ fileName: file.name, fileIndex, totalFiles, phase: 'reading', message: msg });
         const doc = await extractTxtOrMd(file, kind);
-        if (doc.text.length > perFileCharBudget) {
+        if (perFileCharBudget !== undefined && doc.text.length > perFileCharBudget) {
           doc.text = sliceTextByChars(doc.text, perFileCharBudget);
           doc.truncated = true;
           doc.truncatedNote = `Trimmed ${file.name} to fit the shared document text budget (~${Math.round(perFileCharBudget / 1000)}k chars).`;
         }
+        const chunkMeta = buildChunkMetadata(doc.text.length);
+        doc.chunkCount = chunkMeta.chunkCount;
+        if (chunkMeta.chunkWarning) doc.chunkWarning = chunkMeta.chunkWarning;
         prepared.push(doc);
         totalTextChars += doc.text.length;
         onProgressEvent?.({

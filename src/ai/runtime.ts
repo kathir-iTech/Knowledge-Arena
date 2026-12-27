@@ -7,7 +7,13 @@ import {
   parseRetryDelayMs,
 } from '@/ai/key-resolver';
 import { repairJson } from '@/ai/json-repair';
-import { ACTIVE_MODEL_CHAIN, getRecommendedModel, resolveModel } from '@/config/gemini-models';
+import {
+  ACTIVE_MODEL_CHAIN,
+  getModelCapabilities,
+  getRecommendedModel,
+  isGemini3Or4Model,
+  resolveModel,
+} from '@/config/gemini-models';
 import { COLLECTIONS } from '@/lib/constants';
 import { z } from 'genkit';
 
@@ -22,6 +28,8 @@ export const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta
 
 const SETTINGS_CACHE_TTL_MS = 30_000;
 
+export type ThinkingLevel = 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
+
 export interface AiPlatformConfig {
   enabled: boolean;
   defaultModel: string;
@@ -35,10 +43,19 @@ export type GeminiRestPart =
   | { text: string }
   | { inlineData: { mimeType: string; data: string } };
 
+export interface GeminiUsageMetadata {
+  promptTokenCount: number;
+  candidatesTokenCount: number;
+  thoughtsTokenCount: number;
+  cachedContentTokenCount: number;
+}
+
 export interface GeminiRestResponse {
   text: string;
   thoughtsTokenCount: number;
   finishReason?: string;
+  modelVersion?: string;
+  usageMetadata: GeminiUsageMetadata;
 }
 
 export class GeminiHttpError extends Error {
@@ -163,12 +180,31 @@ function classifyHttpError(status: number, bodyText: string): GeminiErrorCategor
   return 'other';
 }
 
+/**
+ * Sampling params (`temperature`, `topP`, `topK`) are stripped globally from
+ * all Gemini 3 and Gemini 4 REST payloads (including rolling flash-lite aliases).
+ */
 export function omitsDeprecatedSamplingParams(model: string): boolean {
-  const normalized = model.trim().toLowerCase();
-  if (normalized === 'gemini-3.5-flash-lite' || normalized.includes('flash-lite-latest')) {
-    return true;
+  return isGemini3Or4Model(model) || !getModelCapabilities(model).supportsTemperature;
+}
+
+/**
+ * Normalizes thinkingLevel casing and clamps unsupported `MINIMAL` to `LOW`
+ * on models that reject it (such as `gemini-3.8-flash`).
+ */
+export function resolveThinkingLevel(
+  model: string,
+  requested: ThinkingLevel | Lowercase<ThinkingLevel>
+): ThinkingLevel {
+  const upper = requested.trim().toUpperCase() as ThinkingLevel;
+  const caps = getModelCapabilities(model);
+  if (upper === 'MINIMAL' && !caps.supportsMinimalThinking) {
+    return 'LOW';
   }
-  return /^gemini-(?:3\.(?:[6-9]|\d{2,})|[4-9]\d*)(?:[.-]|$)/.test(normalized);
+  if (upper === 'MINIMAL' || upper === 'LOW' || upper === 'MEDIUM' || upper === 'HIGH') {
+    return upper;
+  }
+  return 'LOW';
 }
 
 export async function callGeminiRest(opts: {
@@ -178,27 +214,39 @@ export async function callGeminiRest(opts: {
   timeoutMs: number;
   timeoutLabel?: string;
   jsonMode?: boolean;
+  responseJsonSchema?: Record<string, unknown>;
   responseSchema?: Record<string, unknown>;
   maxOutputTokens?: number;
+  thinkingLevel?: ThinkingLevel | Lowercase<ThinkingLevel>;
   temperature?: number;
+  topP?: number;
+  topK?: number;
 }): Promise<GeminiRestResponse> {
   const label = opts.timeoutLabel ?? `Gemini:${opts.model}`;
   const url = `${GEMINI_API_BASE}/${encodeURIComponent(opts.model)}:generateContent`;
 
   const generationConfig: Record<string, unknown> = {};
-  if (opts.jsonMode || opts.responseSchema) {
+  if (opts.jsonMode || opts.responseJsonSchema || opts.responseSchema) {
     generationConfig.responseMimeType = 'application/json';
   }
-  if (opts.responseSchema) {
+  if (opts.responseJsonSchema) {
+    generationConfig.responseJsonSchema = opts.responseJsonSchema;
+  } else if (opts.responseSchema) {
     generationConfig.responseSchema = opts.responseSchema;
   }
   if (typeof opts.maxOutputTokens === 'number') {
     generationConfig.maxOutputTokens = opts.maxOutputTokens;
   }
-  // Google deprecates temperature/top_p/top_k starting with gemini-3.5-flash-lite
-  // and gemini-3.6+ (including gemini-4* and rolling flash-lite-latest aliases).
-  if (typeof opts.temperature === 'number' && !omitsDeprecatedSamplingParams(opts.model)) {
-    generationConfig.temperature = opts.temperature;
+  if (opts.thinkingLevel && getModelCapabilities(opts.model).supportsThinkingLevel) {
+    generationConfig.thinkingConfig = {
+      thinkingLevel: resolveThinkingLevel(opts.model, opts.thinkingLevel),
+    };
+  }
+  // Never send temperature, topP, or topK on Gemini 3/4 REST payloads.
+  if (!omitsDeprecatedSamplingParams(opts.model)) {
+    if (typeof opts.temperature === 'number') generationConfig.temperature = opts.temperature;
+    if (typeof opts.topP === 'number') generationConfig.topP = opts.topP;
+    if (typeof opts.topK === 'number') generationConfig.topK = opts.topK;
   }
 
   const body: Record<string, unknown> = {
@@ -259,7 +307,13 @@ export async function callGeminiRest(opts: {
       finishReason?: string;
       content?: { parts?: Array<{ text?: string; thought?: boolean }> };
     }>;
-    usageMetadata?: { thoughtsTokenCount?: number };
+    modelVersion?: string;
+    usageMetadata?: {
+      promptTokenCount?: number;
+      candidatesTokenCount?: number;
+      thoughtsTokenCount?: number;
+      cachedContentTokenCount?: number;
+    };
   };
   try {
     data = JSON.parse(rawText);
@@ -274,10 +328,19 @@ export async function callGeminiRest(opts: {
     .map((p) => p.text ?? '')
     .join('');
 
+  const usageMetadata: GeminiUsageMetadata = {
+    promptTokenCount: data?.usageMetadata?.promptTokenCount ?? 0,
+    candidatesTokenCount: data?.usageMetadata?.candidatesTokenCount ?? 0,
+    thoughtsTokenCount: data?.usageMetadata?.thoughtsTokenCount ?? 0,
+    cachedContentTokenCount: data?.usageMetadata?.cachedContentTokenCount ?? 0,
+  };
+
   return {
     text,
-    thoughtsTokenCount: data?.usageMetadata?.thoughtsTokenCount ?? 0,
+    thoughtsTokenCount: usageMetadata.thoughtsTokenCount,
     finishReason: candidate?.finishReason,
+    modelVersion: typeof data?.modelVersion === 'string' ? data.modelVersion : undefined,
+    usageMetadata,
   };
 }
 
@@ -345,7 +408,16 @@ export async function runWithAiModelAndKeyRotation<TOutput>(opts: {
   timeoutMs: number;
   timeoutLabel: string;
   scope?: string;
-}): Promise<{ response: { output?: TOutput; text?: string }; model: string }> {
+  responseJsonSchema?: Record<string, unknown>;
+  maxOutputTokens?: number;
+  thinkingLevel?: ThinkingLevel | Lowercase<ThinkingLevel>;
+}): Promise<{
+  response: { output?: TOutput; text?: string };
+  model: string;
+  finishReason?: string;
+  modelVersion?: string;
+  usageMetadata?: GeminiUsageMetadata;
+}> {
   const cfg = await getAiPlatformConfig();
   if (!cfg.enabled) {
     throw new Error('AI_DISABLED: AI features are currently disabled by an administrator.');
@@ -377,10 +449,13 @@ export async function runWithAiModelAndKeyRotation<TOutput>(opts: {
           timeoutMs: opts.timeoutMs,
           timeoutLabel: opts.timeoutLabel,
           jsonMode: true,
+          responseJsonSchema: opts.responseJsonSchema,
+          maxOutputTokens: opts.maxOutputTokens,
+          thinkingLevel: opts.thinkingLevel,
         });
 
         let parsedOutput: TOutput | undefined;
-        if (restRes.text) {
+        if (restRes.text && restRes.finishReason !== 'MAX_TOKENS') {
           try {
             const candidate = JSON.parse(repairJson(restRes.text));
             const validated = opts.schema.safeParse(candidate);
@@ -395,6 +470,9 @@ export async function runWithAiModelAndKeyRotation<TOutput>(opts: {
         return {
           response: { output: parsedOutput, text: restRes.text },
           model: modelName,
+          finishReason: restRes.finishReason,
+          modelVersion: restRes.modelVersion,
+          usageMetadata: restRes.usageMetadata,
         };
       } catch (err) {
         lastError = err;

@@ -23,6 +23,7 @@ import { AdvancedScoringSection, DEFAULT_ADVANCED_SCORING, toScoringConfig } fro
 import { AdvancedGovernanceSection, DEFAULT_ADVANCED_GOVERNANCE, toGovernanceConfig } from '@/components/quiz/AdvancedGovernanceSection';
 import { MathText } from '@/components/quiz/MathFormula';
 import { QuestionTranslator } from '@/components/quiz/QuestionTranslator';
+import { shuffleMcqOptions } from '@/ai/mcq-validator';
 
 interface Question {
   id: string;
@@ -45,7 +46,7 @@ interface QuestionReviewPanelProps {
   difficulty: string;
   onRegenerate: () => void;
   onEditSettings: () => void;
-  onRegenerateQuestion?: (index: number) => void;
+  onRegenerateQuestion?: (index: number) => void | Promise<void>;
   onArenaCreated?: () => void;
 }
 
@@ -221,17 +222,7 @@ export function QuestionReviewPanel({ initialQuestions, difficulty, onRegenerate
   const handleShuffleOptions = (id: string) => {
     setQuestions(prevQ => prevQ.map(q => {
       if (q.id !== id) return q;
-      const items = q.options.map((text, i) => ({
-        text,
-        isCorrect: i === q.correctAnswerIndex,
-        originalIndex: i,
-      }));
-      for (let i = items.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [items[i], items[j]] = [items[j], items[i]];
-      }
-      const newCorrectIndex = items.findIndex(item => item.isCorrect);
-      return { ...q, options: items.map(item => item.text), correctAnswerIndex: newCorrectIndex };
+      return shuffleMcqOptions(q);
     }));
   };
 
@@ -561,9 +552,9 @@ export function QuestionReviewPanel({ initialQuestions, difficulty, onRegenerate
                     <Button variant="ghost" size="icon" onClick={() => startEditing(q)} aria-label={`Edit question ${index + 1}`}><Edit3 className="w-4 h-4" /></Button>
                     <Button variant="ghost" size="icon" onClick={() => handleShuffleOptions(q.id)} className="text-muted-foreground" title="Shuffle answer options" aria-label="Shuffle options"><RefreshCw className="w-4 h-4 rotate-90" /></Button>
                     {regeneratingIndex === index ? (
-                      <Button variant="ghost" size="icon" disabled className="text-primary" aria-label="Regenerating"><Loader2 className="w-4 h-4 animate-spin" /></Button>
+                      <Button variant="ghost" size="icon" disabled className="text-primary" aria-label={`Regenerating question ${index + 1} via Forge job`}><Loader2 className="w-4 h-4 animate-spin" /></Button>
                     ) : onRegenerateQuestion && (
-                      <Button variant="ghost" size="icon" onClick={() => handleRegenQuestion(index)} className="text-primary" aria-label={`Regenerate question ${index + 1}`}><RefreshCw className="w-4 h-4" /></Button>
+                      <Button variant="ghost" size="icon" onClick={() => handleRegenQuestion(index)} className="text-primary" title="Regenerate question via Forge job queue" aria-label={`Regenerate question ${index + 1}`}><RefreshCw className="w-4 h-4" /></Button>
                     )}
                     <Button variant="ghost" size="icon" onClick={() => handleDelete(q.id)} className="text-destructive" aria-label={`Delete question ${index + 1}`}><Trash2 className="w-4 h-4" /></Button>
                   </div>

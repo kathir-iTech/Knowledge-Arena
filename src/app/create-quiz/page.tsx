@@ -21,9 +21,45 @@ import { useFirebase } from '@/firebase';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '@/hooks/useAuth';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
-import { generateQuizFromPDF, generateQuizFromExtracted } from '@/ai/flows/generate-quiz-pdf-flow';
+import type { ForgeTickOutput } from '@/ai/flows/generate-quiz-pdf-flow';
 import type { PreparedDocument } from '@/lib/prepare-documents';
 import { ROLE_HOME } from '@/lib/auth-redirect';
+
+interface ForgeDraftDocMeta {
+  name: string;
+  kind: PreparedDocument['kind'];
+  pageCount: number;
+  charCount: number;
+  imageCount: number;
+  truncated: boolean;
+}
+
+interface ForgeDraftMetadata {
+  docMeta: ForgeDraftDocMeta[];
+  diff: 'easy' | 'moderate' | 'hard';
+  count: number;
+}
+
+function toForgeDraftMetadata(params: {
+  documents?: PreparedDocument[];
+  diff: 'easy' | 'moderate' | 'hard';
+  count: number;
+}): ForgeDraftMetadata {
+  return {
+    diff: params.diff,
+    count: params.count,
+    docMeta: (params.documents ?? [])
+      .filter((d) => !d.transportImageRef)
+      .map((d) => ({
+        name: d.name,
+        kind: d.kind,
+        pageCount: d.pageCount,
+        charCount: d.text.length,
+        imageCount: d.imageDataUris.length,
+        truncated: d.truncated,
+      })),
+  };
+}
 
 function CreateQuizContent() {
   const router = useRouter();
@@ -43,7 +79,9 @@ function CreateQuizContent() {
   const [generatedQuestions, setGeneratedQuestions] = useState<GeneratedQuestion[] | null>(null);
   const [difficulty, setDifficulty] = useState('');
   const [showForgeWithPreserved, setShowForgeWithPreserved] = useState(false);
-  const forgeParams = useRef<{ documents?: PreparedDocument[]; pdfDataUri?: string; diff: 'easy' | 'moderate' | 'hard'; count: number } | null>(null);
+  const forgeParams = useRef<{ documents?: PreparedDocument[]; meta?: ForgeDraftMetadata; diff: 'easy' | 'moderate' | 'hard'; count: number } | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => { return () => { mountedRef.current = false; }; }, []);
   const { toast } = useToast();
   const { auth } = useFirebase();
   const [showBackConfirm, setShowBackConfirm] = useState(false);
@@ -77,7 +115,32 @@ function CreateQuizContent() {
       if (draft.generatedQuestions) setGeneratedQuestions(draft.generatedQuestions);
       if (draft.difficulty) setDifficulty(draft.difficulty);
       if (draft.activeTab) setActiveTab(draft.activeTab);
-      if (draft.forgeParams) forgeParams.current = draft.forgeParams;
+      // Never rehydrate raw document text from localStorage; retain metadata only.
+      if (draft.forgeMeta && typeof draft.forgeMeta === 'object') {
+        const meta = draft.forgeMeta as ForgeDraftMetadata;
+        forgeParams.current = {
+          meta,
+          diff: meta.diff,
+          count: meta.count,
+        };
+      } else if (draft.forgeParams && typeof draft.forgeParams === 'object') {
+        const legacy = draft.forgeParams as { documents?: PreparedDocument[]; diff?: 'easy' | 'moderate' | 'hard'; count?: number };
+        const diff = legacy.diff === 'easy' || legacy.diff === 'hard' ? legacy.diff : 'moderate';
+        const count = typeof legacy.count === 'number' ? legacy.count : 10;
+        const meta = toForgeDraftMetadata({ documents: legacy.documents, diff, count });
+        forgeParams.current = { meta, diff, count };
+        // Scrub any legacy raw document text from localStorage immediately.
+        localStorage.setItem(
+          draftKey,
+          JSON.stringify({
+            timestamp: Date.now(),
+            activeTab: draft.activeTab,
+            generatedQuestions: draft.generatedQuestions,
+            difficulty: draft.difficulty,
+            forgeMeta: meta,
+          })
+        );
+      }
       setShowDraftRestore(false);
       toast({ title: 'Draft Restored', description: 'Your previous work has been restored.' });
     } catch {
@@ -102,7 +165,10 @@ function CreateQuizContent() {
       if (generatedQuestions) {
         draft.generatedQuestions = generatedQuestions;
         draft.difficulty = difficulty;
-        if (forgeParams.current) draft.forgeParams = forgeParams.current;
+        // Persist metadata only — never write full raw document text to localStorage.
+        if (forgeParams.current) {
+          draft.forgeMeta = forgeParams.current.meta ?? toForgeDraftMetadata(forgeParams.current);
+        }
       }
       localStorage.setItem(draftKey, JSON.stringify(draft));
     } catch {}
@@ -149,7 +215,13 @@ function CreateQuizContent() {
     setForgeDirty(true);
     setShowForgeWithPreserved(false);
     if (documents && documents.length > 0 && questionCount) {
-      forgeParams.current = { documents, diff: diff as 'easy' | 'moderate' | 'hard', count: questionCount };
+      const safeDiff = diff as 'easy' | 'moderate' | 'hard';
+      forgeParams.current = {
+        documents,
+        meta: toForgeDraftMetadata({ documents, diff: safeDiff, count: questionCount }),
+        diff: safeDiff,
+        count: questionCount,
+      };
     }
   };
 
@@ -176,26 +248,79 @@ function CreateQuizContent() {
   };
 
   const handleRegenerateQuestion = async (index: number) => {
-    if (!forgeParams.current || !generatedQuestions) return;
+    if (!forgeParams.current?.documents?.length || !generatedQuestions) return;
+    const deadlineMs = Date.now() + 120_000;
     try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : null;
-      if (!idToken) throw new Error('UNAUTHORIZED');
+      const initialToken = auth.currentUser ? await auth.currentUser.getIdToken() : null;
+      if (!initialToken) throw new Error('UNAUTHORIZED');
       const params = forgeParams.current;
-      const generate =
-        params.documents && params.documents.length > 0
-          ? generateQuizFromExtracted({ documents: params.documents, difficulty: params.diff, questionCount: 1, idToken })
-          : params.pdfDataUri
-            ? generateQuizFromPDF({ pdfDataUri: params.pdfDataUri, difficulty: params.diff, questionCount: 1, idToken })
-            : Promise.reject(new Error('No source document available for regeneration.'));
-      const result = await Promise.race([
-        generate,
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('TIMEOUT')), 120000)),
-      ]);
-      if (result.error) {
-        throw new Error(result.error);
+
+      const createRes = await fetch('/api/forge/jobs', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${initialToken}`,
+        },
+        body: JSON.stringify({
+          documents: params.documents,
+          difficulty: params.diff,
+          questionCount: 1,
+        }),
+      });
+      const created = (await createRes.json().catch(() => null)) as {
+        jobId?: string;
+        status?: 'queued' | 'done';
+        questions?: GeneratedQuestion[];
+        error?: string;
+      } | null;
+      if (!createRes.ok || !created) {
+        throw new Error(created?.error || `FORGE_HTTP_${createRes.status}`);
       }
-      if (result.questions && result.questions.length > 0) {
-        const q = result.questions[0];
+      if (created.error) {
+        throw new Error(created.error);
+      }
+
+      let regeneratedQuestions: GeneratedQuestion[] = [];
+      if (created.status === 'done' && Array.isArray(created.questions) && created.questions.length > 0) {
+        regeneratedQuestions = created.questions;
+      } else if (created.jobId) {
+        while (mountedRef.current && Date.now() < deadlineMs) {
+          const freshToken = auth.currentUser ? await auth.currentUser.getIdToken() : null;
+          if (!freshToken) throw new Error('UNAUTHORIZED');
+          const tickRes = await fetch(`/api/forge/jobs/${encodeURIComponent(created.jobId)}/tick`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${freshToken}`,
+            },
+          });
+          const tick = (await tickRes.json().catch(() => null)) as ForgeTickOutput | null;
+          if (!tick) {
+            throw new Error(`FORGE_HTTP_${tickRes.status}`);
+          }
+          if (!tickRes.ok && tickRes.status !== 404) {
+            throw new Error(tick.error || `FORGE_HTTP_${tickRes.status}`);
+          }
+          if (tick.status === 'done' && Array.isArray(tick.questions) && tick.questions.length > 0) {
+            regeneratedQuestions = tick.questions;
+            break;
+          }
+          if (tick.status === 'failed' || tick.status === 'not_found') {
+            throw new Error(tick.error || 'AI returned empty result');
+          }
+          const delay = Math.min(Math.max(tick.retryAfterMs ?? 1500, 1000), 15_000);
+          await new Promise((r) => setTimeout(r, delay));
+        }
+        if (regeneratedQuestions.length === 0 && Date.now() >= deadlineMs) {
+          throw new Error('TIMEOUT');
+        }
+      } else {
+        throw new Error('AI returned empty result');
+      }
+
+      if (!mountedRef.current) return;
+      if (regeneratedQuestions.length > 0) {
+        const q = regeneratedQuestions[0];
         if (!q.text || q.text.trim().length < 5) throw new Error('Generated question text is too short');
         if (!q.options || q.options.length < 2) throw new Error('Generated question has too few options');
         if (q.correctAnswerIndex < 0 || q.correctAnswerIndex >= q.options.length) throw new Error('Generated question has invalid correct answer');
@@ -280,7 +405,7 @@ function CreateQuizContent() {
               difficulty={difficulty}
               onRegenerate={handleRegenerate}
               onEditSettings={handleEditSettingsClick}
-              onRegenerateQuestion={forgeParams.current ? handleRegenerateQuestion : undefined}
+              onRegenerateQuestion={forgeParams.current?.documents?.length ? handleRegenerateQuestion : undefined}
               onArenaCreated={clearDraft}
           />
         </Suspense>

@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { forgeJobService } from '@/services/forge-job.service';
 import { runForgeTick } from '@/ai/flows/generate-quiz-pdf-flow';
@@ -23,10 +24,17 @@ const RUN_WINDOW_MS = 20000;
 // older than this is flagged (read-only) and surfaced to executives.
 const ORPHANED_LEASE_MS = 60 * 60 * 1000;
 
+function isAuthorizedCron(authHeader: string, secret: string | undefined): boolean {
+  if (!secret || !authHeader) return false;
+  const expected = Buffer.from(`Bearer ${secret}`, 'utf8');
+  const actual = Buffer.from(authHeader, 'utf8');
+  if (actual.length !== expected.length) return false;
+  return timingSafeEqual(actual, expected);
+}
+
 export async function GET(req: NextRequest) {
   const auth = req.headers.get('Authorization') ?? '';
-  const expected = `Bearer ${process.env.CRON_SECRET ?? ''}`;
-  if (!process.env.CRON_SECRET || auth !== expected) {
+  if (!isAuthorizedCron(auth, process.env.CRON_SECRET)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
