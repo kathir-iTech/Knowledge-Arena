@@ -9,6 +9,7 @@ import {
   QUIZ_FINISHED,
   PS_FINISHED,
 } from '@/lib/constants';
+import { updateUserStatsSummary, type UserStatsSummary } from '@/lib/battle-server';
 
 export const runtime = 'nodejs';
 
@@ -32,11 +33,8 @@ export async function GET(req: NextRequest) {
     if (_rl) return _rl;
 
     const db = getAdminDb();
-    const [participantsSnap, practiceSnap] = await Promise.all([
-      db.collectionGroup(COLLECTIONS.PARTICIPANTS)
-        .where('user_id', '==', auth.uid)
-        .select('user_id', 'score', 'status')
-        .get(),
+    const [summarySnap, practiceSnap] = await Promise.all([
+      db.collection(COLLECTIONS.USERS).doc(auth.uid).collection('stats').doc('summary').get().catch(() => null),
       db.collection(COLLECTIONS.QUIZZES)
         .where('target_uid', '==', auth.uid)
         .limit(100)
@@ -64,8 +62,52 @@ export async function GET(req: NextRequest) {
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, 3);
 
+    const USER_SUMMARY_TTL_MS = 2 * 60 * 1000;
+    const cachedSummary = summarySnap?.exists ? (summarySnap.data() as Partial<UserStatsSummary>) : null;
+    const cachedSummaryUpdatedAt = typeof cachedSummary?.updatedAt === 'number' ? cachedSummary.updatedAt : 0;
+    if (
+      cachedSummary &&
+      cachedSummary.version === 1 &&
+      Array.isArray(cachedSummary.recentBattles) &&
+      cachedSummaryUpdatedAt > 0 &&
+      Date.now() - cachedSummaryUpdatedAt >= 0 &&
+      Date.now() - cachedSummaryUpdatedAt < USER_SUMMARY_TTL_MS
+    ) {
+      return NextResponse.json({
+        stats: {
+          totalBattles: Number(cachedSummary.totalBattles ?? 0),
+          finishedCount: Number(cachedSummary.finishedCount ?? 0),
+          wins: Number(cachedSummary.wins ?? 0),
+          averageScore: Number(cachedSummary.averageScore ?? 0),
+          accuracy: Number(cachedSummary.accuracy ?? 0),
+          answersRecorded: Number(cachedSummary.answersRecorded ?? 0),
+        },
+        recentBattles: cachedSummary.recentBattles.slice(0, 10),
+        activeBattle: cachedSummary.activeBattle ?? null,
+        practiceArenas,
+      }, { headers: { 'Cache-Control': 'private, max-age=10, stale-while-revalidate=60' } });
+    }
+
+    const participantsSnap = await db.collectionGroup(COLLECTIONS.PARTICIPANTS)
+      .where('user_id', '==', auth.uid)
+      .select('user_id', 'score', 'status')
+      .get();
+
     const totalBattles = participantsSnap.docs.length;
     if (totalBattles === 0) {
+      const emptySummary: UserStatsSummary = {
+        version: 1,
+        totalBattles: 0,
+        finishedCount: 0,
+        wins: 0,
+        averageScore: 0,
+        accuracy: 0,
+        answersRecorded: 0,
+        recentBattles: [],
+        activeBattle: null,
+        updatedAt: Date.now(),
+      };
+      void updateUserStatsSummary(auth.uid, emptySummary);
       return NextResponse.json({
         stats: { totalBattles: 0, finishedCount: 0, wins: 0, averageScore: 0, accuracy: 0, answersRecorded: 0 },
         recentBattles: [],
@@ -199,17 +241,31 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    return NextResponse.json({
-      stats: {
-        totalBattles,
-        finishedCount,
-        wins,
-        averageScore: avgScore,
-        accuracy: totalAnswered > 0 ? Math.round((totalCorrect / totalAnswered) * 100) : 0,
-        answersRecorded: totalAnswered,
-      },
+    const summary: UserStatsSummary = {
+      version: 1,
+      totalBattles,
+      finishedCount,
+      wins,
+      averageScore: avgScore,
+      accuracy: totalAnswered > 0 ? Math.round((totalCorrect / totalAnswered) * 100) : 0,
+      answersRecorded: totalAnswered,
       recentBattles: recentBattles.slice(0, 10),
       activeBattle: activeBattleId ? { id: activeBattleId, title: activeBattleTitle } : null,
+      updatedAt: Date.now(),
+    };
+    void updateUserStatsSummary(auth.uid, summary);
+
+    return NextResponse.json({
+      stats: {
+        totalBattles: summary.totalBattles,
+        finishedCount: summary.finishedCount,
+        wins: summary.wins,
+        averageScore: summary.averageScore,
+        accuracy: summary.accuracy,
+        answersRecorded: summary.answersRecorded,
+      },
+      recentBattles: summary.recentBattles,
+      activeBattle: summary.activeBattle,
       practiceArenas,
     }, { headers: { 'Cache-Control': 'private, max-age=10, stale-while-revalidate=60' } });
   } catch (err) {

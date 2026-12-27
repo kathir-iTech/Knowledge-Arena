@@ -89,6 +89,140 @@ export async function GET(req: NextRequest) {
     weekStart.setDate(weekStart.getDate() - weekStart.getDay());
     const dayMs = 86400000;
 
+    const db = getAdminDb();
+    const platformStatsRef = db.collection('platform_stats').doc('global');
+    const [statsSnap, auditSnap, aiLogsSnap, securitySnap] = await Promise.all([
+      platformStatsRef.get().catch(() => null),
+      db.collection('auditLogs').orderBy('timestamp', 'desc').limit(50).get(),
+      db.collection('ai_logs').orderBy('createdAt', 'desc').limit(200).get(),
+      db.collection('security_logs').orderBy('createdAt', 'desc').limit(100).get(),
+    ]);
+
+    const recentActivity = auditSnap.docs.map(d => {
+      const data = d.data();
+      return {
+        id: d.id,
+        timestamp: data.timestamp,
+        actor: data.actor,
+        actorRole: data.actorRole,
+        action: data.action,
+        target: data.target,
+        metadata: data.metadata || {},
+      };
+    });
+
+    const lastBackupAt = auditSnap.docs
+      .map(d => ({ action: d.data().action, timestamp: d.data().timestamp || 0 }))
+      .find(a => a.action === 'backup_created')?.timestamp ?? null;
+
+    const aiLogs = aiLogsSnap.docs
+      .map(d => {
+        const data = d.data();
+        return {
+          id: d.id,
+          createdAt: data.createdAt?.toMillis?.() ?? data.createdAt ?? 0,
+          success: !!data.success,
+          model: data.model || 'unknown',
+          durationMs: data.durationMs || 0,
+          error: data.error || null,
+        };
+      })
+      .filter(l => l.createdAt >= now - 30 * dayMs);
+    const aiFailures = aiLogs.filter(l => !l.success);
+    const aiSummary = {
+      total: aiLogs.length,
+      failures: aiFailures.length,
+      successRate: aiLogs.length > 0 ? Math.round(((aiLogs.length - aiFailures.length) / aiLogs.length) * 100) : null,
+      avgDurationMs: aiLogs.length > 0 ? Math.round(aiLogs.reduce((s, l) => s + l.durationMs, 0) / aiLogs.length) : 0,
+      topModel: aiLogs.length > 0
+        ? Object.entries(aiLogs.reduce<Record<string, number>>((acc, l) => {
+            acc[l.model] = (acc[l.model] || 0) + 1;
+            return acc;
+          }, {})).sort(([, a], [, b]) => b - a)[0][0]
+        : null,
+    };
+
+    const securityEntries = securitySnap.docs.map(d => {
+      const data = d.data();
+      return {
+        id: d.id,
+        event: data.event,
+        actor: data.actor,
+        actorRole: data.actorRole || null,
+        target: data.target || null,
+        detail: data.detail || null,
+        metadata: data.metadata || {},
+        timestamp: data.createdAt?.toMillis?.() ?? data.timestamp ?? null,
+      };
+    });
+    const failedLogins24h = securityEntries.filter(s => s.event === 'login_failed' && s.timestamp && s.timestamp >= now - dayMs).length;
+    const recentSecurityEvents = securityEntries.slice(0, 5);
+
+    const PLATFORM_STATS_TTL_MS = 5 * 60 * 1000;
+    const cachedStats = statsSnap?.exists ? (statsSnap.data() as Record<string, unknown>) : null;
+    const cachedUpdatedAt = typeof cachedStats?.updatedAt === 'number' ? cachedStats.updatedAt : 0;
+    const isStatsFresh =
+      Boolean(cachedStats) &&
+      cachedStats?.version === 1 &&
+      cachedUpdatedAt > 0 &&
+      now - cachedUpdatedAt >= 0 &&
+      now - cachedUpdatedAt < PLATFORM_STATS_TTL_MS;
+    if (cachedStats && isStatsFresh) {
+      const systemHealth = await getSystemHealth();
+      return NextResponse.json({
+        executives: Number(cachedStats.executives ?? 0),
+        commanders: Number(cachedStats.commanders ?? 0),
+        activeCommanders: Number(cachedStats.activeCommanders ?? 0),
+        disabledCommanders: Number(cachedStats.disabledCommanders ?? 0),
+        gladiators: Number(cachedStats.gladiators ?? 0),
+        activeGladiators: Number(cachedStats.activeGladiators ?? 0),
+        disabledGladiators: Number(cachedStats.disabledGladiators ?? 0),
+        totalUsers: Number(cachedStats.totalUsers ?? 0),
+        questionBank: Number(cachedStats.questionBank ?? 0),
+        questionsImported: Number(cachedStats.questionsImported ?? 0),
+        questionsAddedThisWeek: Number(cachedStats.questionsAddedThisWeek ?? 0),
+        battles: Number(cachedStats.battles ?? 0),
+        completedBattles: Number(cachedStats.completedBattles ?? 0),
+        activeBattles: Number(cachedStats.activeBattles ?? 0),
+        waitingBattles: Number(cachedStats.waitingBattles ?? 0),
+        pausedBattles: Number(cachedStats.pausedBattles ?? 0),
+        battlesToday: Number(cachedStats.battlesToday ?? 0),
+        battlesThisWeek: Number(cachedStats.battlesThisWeek ?? 0),
+        newUsersToday: Number(cachedStats.newUsersToday ?? 0),
+        newUsersThisWeek: Number(cachedStats.newUsersThisWeek ?? 0),
+        mostActiveCommander: cachedStats.mostActiveCommander ?? null,
+        averageBattleScore: Number(cachedStats.averageBattleScore ?? 0),
+        averageBattleDuration: Number(cachedStats.averageBattleDuration ?? 0),
+        messages: Number(cachedStats.messages ?? 0),
+        conversations: Number(cachedStats.conversations ?? 0),
+        announcements: Number(cachedStats.announcements ?? 0),
+        unreadRequests: Number(cachedStats.unreadRequests ?? 0),
+        recentBattles: Array.isArray(cachedStats.recentBattles) ? cachedStats.recentBattles : [],
+        activeCommandersList: Array.isArray(cachedStats.activeCommandersList) ? cachedStats.activeCommandersList : [],
+        recentRequests: Array.isArray(cachedStats.recentRequests) ? cachedStats.recentRequests : [],
+        recentActivity,
+        latestAiFailures: aiFailures.slice(0, 5).map(f => ({
+          id: f.id,
+          model: f.model,
+          error: f.error,
+          createdAt: f.createdAt,
+        })),
+        aiSummary,
+        failedLogins24h,
+        recentSecurityEvents,
+        lastBackupAt,
+        realtime: {
+          liveBattles: Number(cachedStats.activeBattles ?? 0),
+          connections: Number(cachedStats.realtimeConnections ?? 0),
+        },
+        storage: {
+          configured: !!process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET,
+          bucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET || null,
+        },
+        systemHealth,
+      });
+    }
+
     const [
       executivesSnap,
       commandersSnap,
@@ -97,22 +231,16 @@ export async function GET(req: NextRequest) {
       quizzesSnap,
       conversationsSnap,
       announcementsSnap,
-      auditSnap,
       requestsSnap,
-      aiLogsSnap,
-      securitySnap,
     ] = await Promise.all([
-      getAdminDb().collection('users').where('role', '==', 'executive').select('createdAt').get(),
-      getAdminDb().collection('users').where('role', '==', 'commander').select('displayName', 'name', 'disabled', 'deleted', 'createdAt', 'lastActive').get(),
-      getAdminDb().collection('users').where('role', '==', 'gladiator').select('displayName', 'name', 'disabled', 'createdAt', 'lastActive').get(),
-      getAdminDb().collection('question_bank').select('createdBy', 'source', 'category', 'createdAt').limit(5000).get(),
-      getAdminDb().collection('quizzes').select('title', 'status', 'created_by', 'created_at', 'finished_at', 'participantCount', 'question_count', 'difficulty').limit(2000).get(),
-      getAdminDb().collection('conversations').select('messageCount').get(),
-      getAdminDb().collection('announcements').get(),
-      getAdminDb().collection('auditLogs').orderBy('timestamp', 'desc').limit(50).get(),
-      getAdminDb().collection('executive_requests').select('status', 'createdAt', 'title', 'commanderId', 'commanderEmail', 'type').get(),
-      getAdminDb().collection('ai_logs').orderBy('createdAt', 'desc').limit(200).get(),
-      getAdminDb().collection('security_logs').orderBy('createdAt', 'desc').limit(100).get(),
+      db.collection('users').where('role', '==', 'executive').select('createdAt').get(),
+      db.collection('users').where('role', '==', 'commander').select('displayName', 'name', 'disabled', 'deleted', 'createdAt', 'lastActive').get(),
+      db.collection('users').where('role', '==', 'gladiator').select('displayName', 'name', 'disabled', 'createdAt', 'lastActive').get(),
+      db.collection('question_bank').select('createdBy', 'source', 'category', 'createdAt').limit(5000).get(),
+      db.collection('quizzes').select('title', 'status', 'created_by', 'created_at', 'finished_at', 'participantCount', 'question_count', 'difficulty').limit(2000).get(),
+      db.collection('conversations').select('messageCount').get(),
+      db.collection('announcements').get(),
+      db.collection('executive_requests').select('status', 'createdAt', 'title', 'commanderId', 'commanderEmail', 'type').get(),
     ]);
 
     const totalCommanders = commandersSnap.docs.length;
@@ -270,76 +398,12 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    const recentActivity = auditSnap.docs.map(d => {
-      const data = d.data();
-      return {
-        id: d.id,
-        timestamp: data.timestamp,
-        actor: data.actor,
-        actorRole: data.actorRole,
-        action: data.action,
-        target: data.target,
-        metadata: data.metadata || {},
-      };
-    });
-
-    // Last backup (from audit trail)
-    const lastBackupAt = auditSnap.docs
-      .map(d => ({ action: d.data().action, timestamp: d.data().timestamp || 0 }))
-      .find(a => a.action === 'backup_created')?.timestamp ?? null;
-
-    // AI summary (30-day window from last 200 logs)
-    const aiLogs = aiLogsSnap.docs
-      .map(d => {
-        const data = d.data();
-        return {
-          id: d.id,
-          createdAt: data.createdAt?.toMillis?.() ?? data.createdAt ?? 0,
-          success: !!data.success,
-          model: data.model || 'unknown',
-          durationMs: data.durationMs || 0,
-          error: data.error || null,
-        };
-      })
-      .filter(l => l.createdAt >= now - 30 * dayMs);
-    const aiFailures = aiLogs.filter(l => !l.success);
-    const aiSummary = {
-      total: aiLogs.length,
-      failures: aiFailures.length,
-      successRate: aiLogs.length > 0 ? Math.round(((aiLogs.length - aiFailures.length) / aiLogs.length) * 100) : null,
-      avgDurationMs: aiLogs.length > 0 ? Math.round(aiLogs.reduce((s, l) => s + l.durationMs, 0) / aiLogs.length) : 0,
-      topModel: aiLogs.length > 0
-        ? Object.entries(aiLogs.reduce<Record<string, number>>((acc, l) => {
-            acc[l.model] = (acc[l.model] || 0) + 1;
-            return acc;
-          }, {})).sort(([, a], [, b]) => b - a)[0][0]
-        : null,
-    };
-
-    // Security summary (last 100 entries)
-    const securityEntries = securitySnap.docs.map(d => {
-      const data = d.data();
-      return {
-        id: d.id,
-        event: data.event,
-        actor: data.actor,
-        actorRole: data.actorRole || null,
-        target: data.target || null,
-        detail: data.detail || null,
-        metadata: data.metadata || {},
-        timestamp: data.createdAt?.toMillis?.() ?? data.timestamp ?? null,
-      };
-    });
-    const failedLogins24h = securityEntries.filter(s => s.event === 'login_failed' && s.timestamp && s.timestamp >= now - dayMs).length;
-    const recentSecurityEvents = securityEntries.slice(0, 5);
-
     // Realtime: playing participants across live quizzes
     const liveQuizIds = quizzesSnap.docs
       .filter(d => d.data().status === QUIZ_LIVE)
       .map(d => d.id);
     let realtimeConnections = 0;
     if (liveQuizIds.length > 0) {
-      const db = getAdminDb();
       const partResults = await Promise.allSettled(
         liveQuizIds.map(quizId =>
           db.collection('quizzes').doc(quizId).collection('participants').select('status').get()
@@ -352,7 +416,50 @@ export async function GET(req: NextRequest) {
       });
     }
 
+    // Backfill platform_stats/global non-blockingly so subsequent workspace loads avoid full scans.
     const totalUsers = totalCommanders + totalGladiators + executivesSnap.docs.length;
+    const statsSnapshot = {
+      version: 1,
+      executives: executivesSnap.docs.length,
+      commanders: totalCommanders,
+      activeCommanders,
+      disabledCommanders,
+      gladiators: totalGladiators,
+      activeGladiators,
+      disabledGladiators,
+      totalUsers,
+      questionBank: questionsSnap.docs.length,
+      questionsImported: aiImportedCount,
+      questionsAddedThisWeek,
+      battles: totalBattles,
+      completedBattles,
+      activeBattles,
+      waitingBattles,
+      pausedBattles,
+      battlesToday,
+      battlesThisWeek,
+      newUsersToday,
+      newUsersThisWeek,
+      mostActiveCommander,
+      totalScoreSum: totalScore,
+      totalScoredParticipants: scoredParticipants,
+      averageBattleScore,
+      totalDurationMs: totalDuration,
+      durationCount,
+      averageBattleDuration: avgDurationMinutes,
+      messages: messagesCount,
+      conversations: conversationsSnap.docs.length,
+      announcements: announcementsSnap.docs.length,
+      unreadRequests,
+      recentBattles,
+      activeCommandersList,
+      recentRequests,
+      realtimeConnections,
+      updatedAt: now,
+    };
+    void platformStatsRef.set(statsSnapshot, { merge: true }).catch((err) => {
+      console.warn('[Workspace] platform_stats backfill failed:', err instanceof Error ? err.message : String(err));
+    });
 
     const systemHealth = await getSystemHealth();
 

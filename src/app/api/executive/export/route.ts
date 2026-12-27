@@ -2,40 +2,44 @@ import { NextRequest, NextResponse } from 'next/server';
 import { verifyFirebaseTokenWithRole } from '@/lib/verify-auth';
 import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { getAdminDb } from '@/lib/firebase-admin';
+import {
+  formatCsvCell,
+  sanitizeAnalyticsExportPayload,
+  sanitizeUserExportRow,
+  type UserExportMode,
+} from '@/lib/exporters/gradebook-csv';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
 
 function toCSV(data: Record<string, unknown>[]): string {
   if (!data.length) return '';
-  const headers = Object.keys(data[0]);
-  const lines = [headers.join(',')];
+  const headerSet = new Set<string>();
   for (const row of data) {
-    const vals = headers.map(h => {
-      const v = row[h];
-      if (v === null || v === undefined) return '';
-      let s = String(v);
-      if (s.startsWith('=') || s.startsWith('+') || s.startsWith('-') || s.startsWith('@') || s.startsWith('\t')) {
-        s = `'${s}`;
-      }
-      if (s.includes(',') || s.includes('"') || s.includes('\n')) {
-        return `"${s.replace(/"/g, '""')}"`;
-      }
-      return s;
-    });
-    lines.push(vals.join(','));
+    for (const key of Object.keys(row)) headerSet.add(key);
   }
-  return lines.join('\n');
+  const headers = Array.from(headerSet);
+  const lines = [headers.map((h) => formatCsvCell(h)).join(',')];
+  for (const row of data) {
+    lines.push(headers.map((h) => formatCsvCell(row[h])).join(','));
+  }
+  return lines.join('\r\n');
 }
 
 function toJSON(data: Record<string, unknown>[]): string {
   return JSON.stringify(data, null, 2);
 }
 
-const exportHandlers: Record<string, (db: FirebaseFirestore.Firestore) => Promise<Record<string, unknown>[]>> = {
-  users: async (db) => {
+const exportHandlers: Record<
+  string,
+  (db: FirebaseFirestore.Firestore, mode: UserExportMode) => Promise<Record<string, unknown>[]>
+> = {
+  users: async (db, mode) => {
     const snap = await db.collection('users').get();
-    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const total = snap.docs.length;
+    return snap.docs.map((d, index) =>
+      sanitizeUserExportRow(d.id, d.data() as Record<string, unknown>, { mode, index, total }),
+    );
   },
   questions: async (db) => {
     const snap = await db.collection('question_bank').get();
@@ -49,14 +53,17 @@ const exportHandlers: Record<string, (db: FirebaseFirestore.Firestore) => Promis
     const snap = await db.collection('auditLogs').orderBy('timestamp', 'desc').limit(10000).get();
     return snap.docs.map(d => ({ id: d.id, ...d.data() }));
   },
-  analytics: async (db) => {
+  analytics: async (db, mode) => {
     const [usersSnap, quizzesSnap] = await Promise.all([
       db.collection('users').get(),
       db.collection('quizzes').get(),
     ]);
-    const users = usersSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-    const battles = quizzesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-    return [{ users: JSON.stringify(users), battles: JSON.stringify(battles), exportedAt: new Date().toISOString() }];
+    return sanitizeAnalyticsExportPayload(
+      usersSnap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, unknown> })),
+      quizzesSnap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, unknown> })),
+      new Date().toISOString(),
+      { mode },
+    );
   },
 };
 
@@ -73,6 +80,8 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const type = searchParams.get('type') || '';
     const format = searchParams.get('format') || 'json';
+    const modeParam = (searchParams.get('mode') || 'standard').trim().toLowerCase();
+    const mode: UserExportMode = modeParam === 'deidentified' ? 'deidentified' : 'standard';
 
     if (!type || !exportHandlers[type]) {
       return NextResponse.json({ error: `Invalid export type: ${type}. Valid: ${Object.keys(exportHandlers).join(', ')}` }, { status: 400 });
@@ -82,14 +91,20 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: 'Format must be csv or json' }, { status: 400 });
     }
     const db = getAdminDb();
-    const data = await exportHandlers[type](db);
+    const data = await exportHandlers[type](db, mode);
 
-    const filename = `${type}-export-${new Date().toISOString().split('T')[0]}.${format}`;
+    const modeSuffix = mode === 'deidentified' && (type === 'users' || type === 'analytics') ? '-deidentified' : '';
+    const filename = `${type}${modeSuffix}-export-${new Date().toISOString().split('T')[0]}.${format}`;
+    const commonHeaders = {
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    };
 
     if (format === 'csv') {
       const csv = toCSV(data);
       return new NextResponse(csv, {
         headers: {
+          ...commonHeaders,
           'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': `attachment; filename="${filename}"`,
         },
@@ -99,6 +114,7 @@ export async function GET(req: NextRequest) {
     const json = toJSON(data);
     return new NextResponse(json, {
       headers: {
+        ...commonHeaders,
         'Content-Type': 'application/json; charset=utf-8',
         'Content-Disposition': `attachment; filename="${filename}"`,
       },

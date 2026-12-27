@@ -26,8 +26,18 @@ function validateUsername(input: string): string | null {
 }
 function generatePassword(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$';
+  const length = 12;
+  const maxUnbiased = Math.floor(256 / chars.length) * chars.length;
+  const buf = new Uint8Array(16);
   let pwd = '';
-  for (let i = 0; i < 12; i++) pwd += chars.charAt(Math.floor(Math.random() * chars.length));
+  while (pwd.length < length) {
+    crypto.getRandomValues(buf);
+    for (let i = 0; i < buf.length && pwd.length < length; i++) {
+      if (buf[i] < maxUnbiased) {
+        pwd += chars.charAt(buf[i] % chars.length);
+      }
+    }
+  }
   return pwd;
 }
 
@@ -38,7 +48,7 @@ export function ExecutiveOnboarding() {
   const [step, setStep] = useState<0 | 1 | 2 | 3>(0);
   const [checked, setChecked] = useState(false);
   const [usernameInput, setUsernameInput] = useState('');
-  const [createPassword, setCreatePassword] = useState(generatePassword());
+  const [createPassword, setCreatePassword] = useState(() => generatePassword());
   const [createDisplayName, setCreateDisplayName] = useState('');
   const [creating, setCreating] = useState(false);
   const [createErrors, setCreateErrors] = useState<{ username?: string; password?: string }>({});

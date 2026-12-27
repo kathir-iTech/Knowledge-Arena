@@ -27,7 +27,7 @@ import {
   computeStreakBonus,
   type ScoringConfig,
 } from '@/lib/battle-machine';
-import { estimateAbility, selectNextQuestion, type CatItem } from '@/lib/cat-engine';
+import { estimateAbility, selectNextQuestion, IRT_MIN_N, type CatItem } from '@/lib/cat-engine';
 
 export type BattleLogEvent =
   | 'battle_started'
@@ -294,6 +294,385 @@ function resolveSubmissionTiming(
   return { elapsed, lateBy, clockSkewed };
 }
 
+export interface ItemPsychometricsInput {
+  userCorrect: Readonly<Record<string, boolean>>;
+  participantTotalScores?: Readonly<Record<string, number>>;
+  submittedCount: number;
+  correctCount: number;
+}
+
+export interface ItemPsychometrics {
+  pValue: number;
+  discrimination: number | null;
+  irtDifficulty: number | null;
+  irtDiscrimination: number | null;
+}
+
+const DISCRIMINATION_MIN_N = 10;
+
+function round4(value: number): number {
+  return Math.round(value * 10000) / 10000;
+}
+
+function clamp(min: number, max: number, value: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+/**
+ * Pure psychometric estimator for a single quiz item:
+ * - Classical `pValue` (always computed; 0 when no submissions).
+ * - Point-biserial `discrimination` gated at N >= 10 paired observations.
+ * - 2PL IRT parameters `irtDifficulty` (b in [-3, 3]) and `irtDiscrimination`
+ *   (a in [0.2, 2.5]) gated at N >= IRT_MIN_N (30); null below threshold so
+ *   `cat-engine.ts` activates calibration cleanly once N >= 30.
+ */
+export function computeItemPsychometrics(input: ItemPsychometricsInput): ItemPsychometrics {
+  const submittedCount = Number.isFinite(input.submittedCount) ? Math.max(0, Math.floor(input.submittedCount)) : 0;
+  const correctCount = Number.isFinite(input.correctCount)
+    ? clamp(0, submittedCount, Math.floor(input.correctCount))
+    : 0;
+  const pValue = submittedCount > 0 ? round4(correctCount / submittedCount) : 0;
+
+  let discrimination: number | null = null;
+  if (submittedCount >= DISCRIMINATION_MIN_N && input.participantTotalScores) {
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (const [uid, isCorrect] of Object.entries(input.userCorrect)) {
+      const totalScore = input.participantTotalScores[uid];
+      if (typeof totalScore !== 'number' || !Number.isFinite(totalScore)) continue;
+      xs.push(isCorrect ? 1 : 0);
+      ys.push(totalScore);
+    }
+
+    if (xs.length >= DISCRIMINATION_MIN_N) {
+      const n = xs.length;
+      const meanX = xs.reduce((acc, v) => acc + v, 0) / n;
+      const meanY = ys.reduce((acc, v) => acc + v, 0) / n;
+      let cov = 0;
+      let varX = 0;
+      let varY = 0;
+      for (let i = 0; i < n; i++) {
+        const dx = xs[i] - meanX;
+        const dy = ys[i] - meanY;
+        cov += dx * dy;
+        varX += dx * dx;
+        varY += dy * dy;
+      }
+      const denom = Math.sqrt(varX * varY);
+      if (denom > 0 && Number.isFinite(denom)) {
+        discrimination = round4(clamp(-1, 1, cov / denom));
+      }
+    }
+  }
+
+  if (submittedCount < IRT_MIN_N) {
+    return {
+      pValue,
+      discrimination,
+      irtDifficulty: null,
+      irtDiscrimination: null,
+    };
+  }
+
+  const pClamped = clamp(0.01, 0.99, correctCount / submittedCount);
+  const irtDifficulty = round4(clamp(-3, 3, Math.log((1 - pClamped) / pClamped) / 1.7));
+
+  let irtDiscrimination = 1.0;
+  if (discrimination !== null) {
+    if (discrimination <= 0) {
+      irtDiscrimination = 0.2;
+    } else {
+      const scaled = (1.7 * discrimination) / Math.sqrt(Math.max(0.05, 1 - discrimination * discrimination));
+      irtDiscrimination = round4(clamp(0.2, 2.5, scaled));
+    }
+  }
+
+  return {
+    pValue,
+    discrimination,
+    irtDifficulty,
+    irtDiscrimination,
+  };
+}
+
+export interface UserStatsSummary {
+  version: 1;
+  totalBattles: number;
+  finishedCount: number;
+  wins: number;
+  averageScore: number;
+  accuracy: number;
+  answersRecorded: number;
+  recentBattles: Array<{
+    quizId: string;
+    title: string;
+    score: number;
+    status: string;
+    created_at: number;
+  }>;
+  activeBattle: { id: string; title: string | null } | null;
+  updatedAt: number;
+}
+
+export async function updatePlatformStatsOnFinish(quizId: string): Promise<void> {
+  const db = getAdminDb();
+  try {
+    const statsRef = db.collection('platform_stats').doc('global');
+    const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
+
+    const [statsSnap, quizSnap, partsSnap] = await Promise.all([
+      statsRef.get(),
+      quizRef.get(),
+      quizRef.collection(COLLECTIONS.PARTICIPANTS).select('score', 'status').get(),
+    ]);
+
+    if (!statsSnap.exists || statsSnap.data()?.version !== 1) return;
+    if (!quizSnap.exists) return;
+
+    const quizData = quizSnap.data() as DocumentData;
+    if (quizData.stats_aggregated === true) return;
+
+    const creatorId = typeof quizData.created_by === 'string' ? quizData.created_by : '';
+    let quizScoreSum = 0;
+    let quizScoredParticipants = 0;
+    for (const pDoc of partsSnap.docs) {
+      if (creatorId && pDoc.id === creatorId) continue;
+      if (pDoc.data()?.status === PS_BLOCKED) continue;
+      const score = Number(pDoc.data()?.score || 0);
+      quizScoreSum += Number.isFinite(score) ? score : 0;
+      quizScoredParticipants++;
+    }
+
+    const createdAt = getMsOrNull(quizData.created_at);
+    const finishedAt = getMsOrNull(quizData.finished_at ?? quizData.ended_at);
+    const durationMs =
+      createdAt !== null && finishedAt !== null && finishedAt >= createdAt
+        ? finishedAt - createdAt
+        : 0;
+
+    await db.runTransaction(async (tx) => {
+      const [freshStatsSnap, freshQuizSnap] = await Promise.all([
+        tx.get(statsRef),
+        tx.get(quizRef),
+      ]);
+      if (!freshStatsSnap.exists || freshStatsSnap.data()?.version !== 1) return;
+      if (!freshQuizSnap.exists || freshQuizSnap.data()?.stats_aggregated === true) return;
+
+      const s = freshStatsSnap.data() as DocumentData;
+      const nextCompleted = (Number(s.completedBattles) || 0) + 1;
+      const nextScoreSum = (Number(s.totalScoreSum) || 0) + quizScoreSum;
+      const nextScoredParticipants = (Number(s.totalScoredParticipants) || 0) + quizScoredParticipants;
+      const nextDurationMs = (Number(s.totalDurationMs) || 0) + durationMs;
+      const nextDurationCount = (Number(s.durationCount) || 0) + (durationMs > 0 ? 1 : 0);
+
+      tx.update(statsRef, {
+        completedBattles: nextCompleted,
+        totalScoreSum: nextScoreSum,
+        totalScoredParticipants: nextScoredParticipants,
+        averageBattleScore:
+          nextScoredParticipants > 0 ? Math.round(nextScoreSum / nextScoredParticipants) : 0,
+        totalDurationMs: nextDurationMs,
+        durationCount: nextDurationCount,
+        averageBattleDuration:
+          nextDurationCount > 0 ? Math.round(nextDurationMs / nextDurationCount / 60000) : 0,
+        // Mark cache dirty (0) so next executive workspace read refreshes live/active/recent counters cleanly.
+        updatedAt: 0,
+      });
+      tx.update(quizRef, { stats_aggregated: true });
+    });
+  } catch (err) {
+    console.error('[battle-server] updatePlatformStatsOnFinish failed:', err);
+  }
+}
+
+export async function updateUserStatsSummary(
+  uid: string,
+  precomputed?: UserStatsSummary,
+): Promise<void> {
+  if (!uid) return;
+  const db = getAdminDb();
+  const summaryRef = db.collection(COLLECTIONS.USERS).doc(uid).collection('stats').doc('summary');
+  try {
+    if (precomputed) {
+      await summaryRef.set(precomputed, { merge: true });
+      return;
+    }
+
+    const participantsSnap = await db
+      .collectionGroup(COLLECTIONS.PARTICIPANTS)
+      .where('user_id', '==', uid)
+      .select('user_id', 'score', 'status')
+      .get();
+
+    const totalBattles = participantsSnap.docs.length;
+    if (totalBattles === 0) {
+      await summaryRef.set({
+        version: 1,
+        totalBattles: 0,
+        finishedCount: 0,
+        wins: 0,
+        averageScore: 0,
+        accuracy: 0,
+        answersRecorded: 0,
+        recentBattles: [],
+        activeBattle: null,
+        updatedAt: Date.now(),
+      } satisfies UserStatsSummary);
+      return;
+    }
+
+    const participantData = participantsSnap.docs.map((d) => ({
+      id: d.id,
+      data: d.data(),
+      ref: d.ref,
+    }));
+    const quizIds = [
+      ...new Set(participantData.map((p) => p.ref.parent.parent?.id).filter(Boolean) as string[]),
+    ];
+
+    const quizMap = new Map<string, Record<string, unknown>>();
+    for (let i = 0; i < quizIds.length; i += 30) {
+      const chunk = quizIds.slice(i, i + 30);
+      const snap = await db.getAll(...chunk.map((id) => db.collection(COLLECTIONS.QUIZZES).doc(id)));
+      for (const d of snap) {
+        if (d.exists) quizMap.set(d.id, d.data()!);
+      }
+    }
+
+    let totalScore = 0;
+    let finishedCount = 0;
+    let activeBattle: { id: string; title: string | null } | null = null;
+    const recentBattles: UserStatsSummary['recentBattles'] = [];
+
+    for (const p of participantData) {
+      const quizId = p.ref.parent.parent?.id;
+      if (!quizId) continue;
+      const quizData = quizMap.get(quizId);
+      if (!quizData) continue;
+
+      const isFinished = p.data.status === PS_FINISHED || quizData.status === QUIZ_FINISHED;
+      if (isFinished) {
+        totalScore += (p.data.score as number) || 0;
+        finishedCount++;
+      }
+      recentBattles.push({
+        quizId,
+        title: (quizData.title as string) || 'Untitled',
+        score: (p.data.score as number) || 0,
+        status: (quizData.status as string) || 'unknown',
+        created_at: (quizData.created_at as number) || 0,
+      });
+      if (!activeBattle && quizData.status === QUIZ_LIVE) {
+        activeBattle = {
+          id: quizId,
+          title: (quizData.title as string) || 'Active Battle',
+        };
+      }
+    }
+
+    recentBattles.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+    const avgScore = finishedCount > 0 ? Math.round(totalScore / finishedCount) : 0;
+
+    const finishedBattles = recentBattles.filter((b) => b.status === QUIZ_FINISHED).slice(0, 10);
+    let wins = 0;
+    let totalAnswered = 0;
+    let totalCorrect = 0;
+
+    if (finishedBattles.length > 0) {
+      const [participantSnaps, answerKeySnaps] = await Promise.all([
+        Promise.allSettled(
+          finishedBattles.map((b) =>
+            db
+              .collection(COLLECTIONS.QUIZZES)
+              .doc(b.quizId)
+              .collection(COLLECTIONS.PARTICIPANTS)
+              .select('user_id', 'score')
+              .get(),
+          ),
+        ),
+        Promise.allSettled(
+          finishedBattles.map((b) =>
+            db
+              .collection(COLLECTIONS.QUIZZES)
+              .doc(b.quizId)
+              .collection(COLLECTIONS.ANSWER_KEYS)
+              .get(),
+          ),
+        ),
+      ]);
+
+      const submissionRefs: Array<{ ref: DocumentReference; correctIdx: number }> = [];
+
+      finishedBattles.forEach((battle, idx) => {
+        const quizData = quizMap.get(battle.quizId);
+        const creatorId = typeof quizData?.created_by === 'string' ? quizData.created_by : '';
+
+        const pSnap = participantSnaps[idx];
+        if (pSnap?.status === 'fulfilled' && !pSnap.value.empty) {
+          let maxScore = 0;
+          let myScore = 0;
+          for (const doc of pSnap.value.docs) {
+            const pData = doc.data();
+            const pUid = typeof pData.user_id === 'string' && pData.user_id ? pData.user_id : doc.id;
+            if (creatorId && pUid === creatorId) continue;
+            const score = typeof pData.score === 'number' && Number.isFinite(pData.score) ? pData.score : 0;
+            if (score > maxScore) maxScore = score;
+            if (pUid === uid) myScore = score;
+          }
+          if (myScore > 0 && myScore >= maxScore) {
+            wins++;
+          }
+        }
+
+        const kSnap = answerKeySnaps[idx];
+        if (kSnap?.status === 'fulfilled' && !kSnap.value.empty) {
+          for (const kDoc of kSnap.value.docs) {
+            const correctIdx = kDoc.data()?.correct_option_index;
+            if (typeof correctIdx !== 'number') continue;
+            submissionRefs.push({
+              ref: db
+                .collection(COLLECTIONS.QUIZZES)
+                .doc(battle.quizId)
+                .collection(COLLECTIONS.QUESTIONS)
+                .doc(kDoc.id)
+                .collection(COLLECTIONS.SUBMISSIONS)
+                .doc(uid),
+              correctIdx,
+            });
+          }
+        }
+      });
+
+      for (let i = 0; i < submissionRefs.length; i += 100) {
+        const chunk = submissionRefs.slice(i, i + 100);
+        const snaps = await db.getAll(...chunk.map((item) => item.ref)).catch(() => []);
+        snaps.forEach((snap, idx) => {
+          if (!snap.exists) return;
+          const selected = snap.data()?.selected_option;
+          if (typeof selected !== 'number') return;
+          totalAnswered++;
+          if (selected === chunk[idx].correctIdx) totalCorrect++;
+        });
+      }
+    }
+
+    await summaryRef.set({
+      version: 1,
+      totalBattles,
+      finishedCount,
+      wins,
+      averageScore: avgScore,
+      accuracy: totalAnswered > 0 ? Math.round((totalCorrect / totalAnswered) * 100) : 0,
+      answersRecorded: totalAnswered,
+      recentBattles: recentBattles.slice(0, 10),
+      activeBattle,
+      updatedAt: Date.now(),
+    } satisfies UserStatsSummary);
+  } catch (err) {
+    console.error('[battle-server] updateUserStatsSummary failed:', err);
+  }
+}
+
 export async function writeQuestionStats(quizId: string, questionId: string): Promise<void> {
   const db = getAdminDb();
   try {
@@ -301,9 +680,16 @@ export async function writeQuestionStats(quizId: string, questionId: string): Pr
       .collection(COLLECTIONS.QUIZZES).doc(quizId)
       .collection(COLLECTIONS.ANSWER_KEYS).doc(questionId)
       .get();
-    const correctIndex = typeof akSnap.data()?.correct_option_index === 'number'
-      ? akSnap.data()!.correct_option_index
+    const akData = akSnap.data() ?? {};
+    const correctIndex = typeof akData.correct_option_index === 'number'
+      ? akData.correct_option_index
       : null;
+    const correctIndices = Array.isArray(akData.correct_option_indices)
+      ? (akData.correct_option_indices as unknown[]).filter((v): v is number => typeof v === 'number' && Number.isInteger(v))
+      : correctIndex !== null
+        ? [correctIndex]
+        : [];
+    const correctKeySorted = [...new Set(correctIndices)].sort((a, b) => a - b);
 
     const subsSnap = await db
       .collection(COLLECTIONS.QUIZZES).doc(quizId)
@@ -316,18 +702,66 @@ export async function writeQuestionStats(quizId: string, questionId: string): Pr
     let correctCount = 0;
     const timestamps: number[] = [];
     const userTimes: Record<string, number> = {};
+    const userCorrect: Record<string, boolean> = {};
     for (const d of subsSnap.docs) {
       const data = d.data();
-      if (typeof data.selected_option !== 'number' || data.selected_option < 0) continue;
+      const rawMulti = Array.isArray(data.selected_option_indices)
+        ? (data.selected_option_indices as unknown[]).filter((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0)
+        : null;
+      const hasSingle = typeof data.selected_option === 'number' && data.selected_option >= 0;
+      if (!hasSingle && (!rawMulti || rawMulti.length === 0)) continue;
+
       submittedCount++;
-      const idx = data.selected_option;
-      while (optionCounts.length <= idx) optionCounts.push(0);
-      optionCounts[idx]++;
-      if (correctIndex !== null && idx === correctIndex) correctCount++;
+      let isCorrect = false;
+      if (rawMulti && rawMulti.length > 0) {
+        const picked = [...new Set(rawMulti)].sort((a, b) => a - b);
+        for (const idx of picked) {
+          while (optionCounts.length <= idx) optionCounts.push(0);
+          optionCounts[idx]++;
+        }
+        isCorrect =
+          correctKeySorted.length > 0 &&
+          picked.length === correctKeySorted.length &&
+          picked.every((v, i) => v === correctKeySorted[i]);
+      } else if (hasSingle) {
+        const idx = data.selected_option as number;
+        while (optionCounts.length <= idx) optionCounts.push(0);
+        optionCounts[idx]++;
+        isCorrect = correctKeySorted.length === 1 && idx === correctKeySorted[0];
+      }
+
+      if (isCorrect) correctCount++;
+      userCorrect[d.id] = isCorrect;
       const ts = getMs(data.submittedAt);
       timestamps.push(ts);
       userTimes[d.id] = typeof data.clientTime === 'number' ? data.clientTime : ts;
     }
+
+    let participantTotalScores: Record<string, number> | undefined;
+    if (submittedCount >= DISCRIMINATION_MIN_N) {
+      const partsSnap = await db
+        .collection(COLLECTIONS.QUIZZES).doc(quizId)
+        .collection(COLLECTIONS.PARTICIPANTS)
+        .select('score')
+        .get()
+        .catch(() => null);
+      if (partsSnap) {
+        participantTotalScores = {};
+        for (const pDoc of partsSnap.docs) {
+          const score = pDoc.data()?.score;
+          if (typeof score === 'number' && Number.isFinite(score)) {
+            participantTotalScores[pDoc.id] = score;
+          }
+        }
+      }
+    }
+
+    const psychometrics = computeItemPsychometrics({
+      userCorrect,
+      participantTotalScores,
+      submittedCount,
+      correctCount,
+    });
 
     await db
       .collection(COLLECTIONS.QUIZZES).doc(quizId)
@@ -341,6 +775,11 @@ export async function writeQuestionStats(quizId: string, questionId: string): Pr
             correctOptionIndex: correctIndex,
             timestamps: timestamps.slice(0, 500),
             userTimes,
+            userCorrect,
+            pValue: psychometrics.pValue,
+            discrimination: psychometrics.discrimination,
+            irtDifficulty: psychometrics.irtDifficulty,
+            irtDiscrimination: psychometrics.irtDiscrimination,
           },
         },
         { merge: true }
@@ -477,10 +916,35 @@ async function runPostFinishSideEffects(quizId: string): Promise<void> {
     console.error('[finishBattle] question stats collection failed:', err);
   }
 
+  let participantUids: string[] = [];
+  try {
+    const quizSnap = await getAdminDb().collection(COLLECTIONS.QUIZZES).doc(quizId).get();
+    const creatorId = typeof quizSnap.data()?.created_by === 'string' ? quizSnap.data()!.created_by : undefined;
+    const partsSnap = await getAdminDb()
+      .collection(COLLECTIONS.QUIZZES).doc(quizId)
+      .collection(COLLECTIONS.PARTICIPANTS)
+      .select('status')
+      .get();
+    participantUids = partsSnap.docs
+      .filter((d) => d.id !== creatorId && d.data()?.status !== PS_BLOCKED)
+      .map((d) => d.id);
+  } catch (err) {
+    console.error('[finishBattle] participants lookup for summaries failed:', err);
+  }
+
   await Promise.allSettled([
     notifyBattleCompleted(quizId),
     awardBattleAchievements(quizId),
+    updatePlatformStatsOnFinish(quizId),
   ]);
+
+  if (participantUids.length > 0) {
+    const CHUNK = 10;
+    for (let i = 0; i < participantUids.length; i += CHUNK) {
+      const slice = participantUids.slice(i, i + CHUNK);
+      await Promise.allSettled(slice.map((uid) => updateUserStatsSummary(uid)));
+    }
+  }
 }
 
 export async function finishBattle(

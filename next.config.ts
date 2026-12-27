@@ -3,24 +3,27 @@ import path from 'path';
 
 const FIREBASE_AUTH_BACKEND = 'studio-4092189688-c74a7.firebaseapp.com';
 
+const PDF_RUNTIME_INCLUDES = [
+  './node_modules/pdfjs-dist/**/*',
+  './node_modules/@napi-rs/**/*',
+  './node_modules/pdfjs-dist/cmaps/**/*',
+  './node_modules/pdfjs-dist/standard_fonts/**/*',
+  './node_modules/pdfjs-dist/wasm/**/*',
+];
+
 const nextConfig: NextConfig = {
   output: 'standalone',
   outputFileTracingRoot: __dirname,
   allowedDevOrigins: ['127.0.0.1', 'localhost'],
   turbopack: {},
-  // Ensure Vercel standalone trace includes pdfjs worker & resources
-  // which are loaded via `new URL('pdf.worker.mjs', import.meta.url)` and
-  // `require('@napi-rs/canvas')` at runtime (not static imports).
-  // Without this, standalone trace omits pdf.worker.mjs → runtime
-  // "Cannot find module pdf.worker.mjs" and canvas .node binaries.
+  // Ensure Vercel standalone trace includes pdfjs worker & resources only on
+  // the server routes and server-action pages that invoke generate-quiz-pdf-flow.
   outputFileTracingIncludes: {
-    '/*': [
-      './node_modules/pdfjs-dist/**/*',
-      './node_modules/@napi-rs/**/*',
-      './node_modules/pdfjs-dist/cmaps/**/*',
-      './node_modules/pdfjs-dist/standard_fonts/**/*',
-      './node_modules/pdfjs-dist/wasm/**/*',
-    ],
+    '/api/cron/forge-worker': PDF_RUNTIME_INCLUDES,
+    '/api/forge/jobs': PDF_RUNTIME_INCLUDES,
+    '/api/forge/jobs/**': PDF_RUNTIME_INCLUDES,
+    '/create-quiz': PDF_RUNTIME_INCLUDES,
+    '/executive/question-bank': PDF_RUNTIME_INCLUDES,
   },
   typescript: {
     ignoreBuildErrors: false,
