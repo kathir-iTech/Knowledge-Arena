@@ -30,6 +30,17 @@ function buildCspHeader(nonce: string): string {
     'https://securetoken.googleapis.com',
     'wss://*.firebaseio.com',
   ];
+  const realtimeWsUrl = process.env.NEXT_PUBLIC_REALTIME_WS_URL?.trim();
+  if (realtimeWsUrl) {
+    try {
+      const parsedWs = new URL(realtimeWsUrl);
+      if (parsedWs.protocol === 'wss:' || ((isDev || isEmulator) && parsedWs.protocol === 'ws:')) {
+        connectSources.push(`${parsedWs.protocol}//${parsedWs.host}`);
+      }
+    } catch {
+      // Ignore malformed NEXT_PUBLIC_REALTIME_WS_URL.
+    }
+  }
   if (isDev || isEmulator) {
     connectSources.push(
       'http://localhost:*',

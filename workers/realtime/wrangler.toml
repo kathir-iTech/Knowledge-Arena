@@ -1,0 +1,22 @@
+name = "quorena-realtime"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Free-tier SQLite-backed Durable Objects (no credit card required).
+[[durable_objects.bindings]]
+name = "BATTLE_ROOM"
+class_name = "BattleRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BattleRoom"]
+
+[vars]
+FIREBASE_PROJECT_ID = "studio-4092189688-c74a7"
+ALLOWED_ORIGINS = "https://knowledge-arena.vercel.app"
+
+# Bind secrets via `npx wrangler secret put <NAME>` (never commit secrets):
+# - INTERNAL_SYNC_SECRET (shared with Next.js backend for POST /api/room/:id/init)
+# - FIREBASE_CLIENT_EMAIL (optional: enables single-batch Firestore REST archive flush)
+# - FIREBASE_PRIVATE_KEY  (optional: PEM private key matching FIREBASE_CLIENT_EMAIL)
