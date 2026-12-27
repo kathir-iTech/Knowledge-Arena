@@ -25,6 +25,7 @@ import {
   findQuestionDocByIndex,
 } from '@/lib/battle-server';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
+import { dispatchRealtimeSync, syncRoomInitFromFirestore } from '@/lib/realtime-sync';
 
 export const runtime = 'nodejs';
 
@@ -139,6 +140,7 @@ export async function POST(req: NextRequest) {
 
     if (didActivate) {
       await writeBattleLog({ quizId, event: 'battle_activated', actor: auth.uid, actorRole: auth.role });
+      dispatchRealtimeSync(syncRoomInitFromFirestore(quizId));
     }
     return NextResponse.json({ ok: true, alreadyLive: !didActivate });
   } catch (err: unknown) {

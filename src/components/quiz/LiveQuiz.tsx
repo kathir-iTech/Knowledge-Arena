@@ -17,6 +17,7 @@ import { participantService } from '@/services/participant.service';
 import { presenceService, type PresenceMap } from '@/services/presence.service';
 import { battleService, getSessionToken } from '@/services/battle.service';
 import { useBattleIntegrity } from '@/hooks/useBattleIntegrity';
+import { useBattleSocket } from '@/hooks/useBattleSocket';
 import {
   canonicalSubmissionPayload,
   generateSubmissionNonce,
@@ -1038,7 +1039,27 @@ const tryAutoAdvance = useCallback(() => {
       setSessionSupersededByApi(true);
     },
   });
-  const isSessionSuperseded = sessionSupersededByHook || sessionSupersededByApi;
+
+  // Dark-wired Cloudflare DO WebSocket transport (strictly inactive when NEXT_PUBLIC_REALTIME_WS_URL is unset).
+  const getRealtimeIdToken = useCallback(
+    () => auth.currentUser?.getIdToken() ?? Promise.resolve(null),
+    [auth],
+  );
+  const realtimeSocket = useBattleSocket({
+    battleId: quiz.id,
+    enabled:
+      !independent &&
+      (quiz.status === 'live' || quiz.status === 'paused') &&
+      Boolean(user) &&
+      Boolean(isTeacher || (participant && participant.status !== 'blocked' && participant.status !== 'finished')) &&
+      Boolean(isTeacher ? user?.id : sessionNonce),
+    sessionNonce: isTeacher ? `cmd-${user?.id ?? 'host'}` : sessionNonce,
+    getIdToken: getRealtimeIdToken,
+  });
+  const isSessionSuperseded =
+    sessionSupersededByHook ||
+    sessionSupersededByApi ||
+    (realtimeSocket.wsConfigured && !realtimeSocket.fallbackToFirestore && realtimeSocket.sessionSuperseded);
 
   const submitSignedAnswer = useCallback(
     async (questionId: string, canonicalOption: number): Promise<'ok' | 'superseded'> => {
@@ -1549,7 +1570,10 @@ const tryAutoAdvance = useCallback(() => {
   const isGladiatorFinished = !isTeacher && independent && participant?.status === 'finished';
 
   return (
-    <div className="flex flex-col items-center justify-center min-h-screen px-3 md:p-4 bg-background overflow-x-hidden animate-in safe-top safe-bottom">
+    <div
+      className="flex flex-col items-center justify-center min-h-screen px-3 md:p-4 bg-background overflow-x-hidden animate-in safe-top safe-bottom"
+      data-realtime-transport={realtimeSocket.connected && !realtimeSocket.fallbackToFirestore ? 'ws' : 'firestore'}
+    >
       <DialogPrimitive.Root open={quiz.status === 'paused'}>
         <DialogPrimitive.Portal>
           <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-background/70 backdrop-blur-sm" />

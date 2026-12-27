@@ -4,6 +4,7 @@ import { enforceRateLimit, Limits } from '@/lib/rate-limiter';
 import { BATTLE_MODE_INDEPENDENT } from '@/lib/constants';
 import { writeBattleLog, isCreator, battleErrorResponse, advanceQuestion, loadQuizDoc, sweepStaleLiveArena } from '@/lib/battle-server';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
+import { dispatchRealtimeSync, syncRoomAdvance, syncRoomEnd } from '@/lib/realtime-sync';
 
 export const runtime = 'nodejs';
 
@@ -36,7 +37,7 @@ export async function POST(req: NextRequest) {
     }
 
     const expectedFromIndex = quiz.current_question_index ?? 0;
-    const { nextIndex, ended, alreadyAdvanced } = await advanceQuestion(quizId, expectedFromIndex);
+    const { nextIndex, ended, alreadyAdvanced, questionStartAtMs, status } = await advanceQuestion(quizId, expectedFromIndex);
     if (alreadyAdvanced) {
       return NextResponse.json({ ok: true, ended: false, nextIndex, alreadyAdvanced: true });
     }
@@ -56,6 +57,15 @@ export async function POST(req: NextRequest) {
         actorRole: 'commander',
         metadata: { reason: 'last_question_advanced' },
       });
+      dispatchRealtimeSync(syncRoomEnd(quizId, { reason: 'last_question_advanced', actorUid: auth.uid, actorRole: 'commander' }));
+    } else {
+      dispatchRealtimeSync(syncRoomAdvance(quizId, {
+        questionIndex: nextIndex,
+        ...(typeof questionStartAtMs === 'number' ? { questionStartAtMs } : {}),
+        ...(status ? { status } : {}),
+        actorUid: auth.uid,
+        actorRole: 'commander',
+      }));
     }
     return NextResponse.json({ ok: true, ended, nextIndex });
   } catch (err: unknown) {

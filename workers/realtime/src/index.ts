@@ -4,6 +4,11 @@ import type { RoomInitPayload, WorkerEnv } from './types';
 
 export { BattleRoom };
 
+export const WS_APP_SUBPROTOCOL = 'quorena-v1';
+export const WS_AUTH_SUBPROTOCOL_PREFIX = 'quorena-auth.';
+const SYNC_TIMESTAMP_TOLERANCE_MS = 5 * 60 * 1000;
+const SAFE_SUBPROTOCOL_TOKEN_RE = /^[A-Za-z0-9\-_.]+$/;
+
 function isOriginAllowed(origin: string | null, env: WorkerEnv): boolean {
   if (!origin) return false;
   const allowed = (env.ALLOWED_ORIGINS ?? '')
@@ -17,34 +22,107 @@ function isOriginAllowed(origin: string | null, env: WorkerEnv): boolean {
   return false;
 }
 
-function timingSafeEqualStr(a: string, b: string): boolean {
+function sanitizeHeaderValue(value: string, maxLen: number): string {
+  return value.replace(/[\r\n\0]+/g, ' ').trim().slice(0, maxLen);
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+export async function timingSafeEqualStr(a: string, b: string): Promise<boolean> {
+  if (!a || !b) return false;
   const enc = new TextEncoder();
-  const ab = enc.encode(a);
-  const bb = enc.encode(b);
-  if (ab.length === 0 || ab.length !== bb.length) return false;
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(a)),
+    crypto.subtle.digest('SHA-256', enc.encode(b)),
+  ]);
+  const ab = new Uint8Array(ha);
+  const bb = new Uint8Array(hb);
   let diff = 0;
   for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
   return diff === 0;
 }
 
-function extractUpgradeToken(request: Request, url: URL): string | null {
-  const authHeader = request.headers.get('Authorization') ?? '';
-  if (authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    if (token) return token;
+function extractBearerToken(header: string | null): string {
+  if (!header) return '';
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  return match ? match[1].trim() : '';
+}
+
+async function verifyInternalRequestAuth(
+  request: Request,
+  rawBody: string,
+  secret: string,
+  nowMs = Date.now(),
+): Promise<boolean> {
+  if (!secret) return false;
+  const provided = extractBearerToken(request.headers.get('Authorization'));
+  if (!(await timingSafeEqualStr(provided, secret))) {
+    return false;
   }
-  const proto = request.headers.get('Sec-WebSocket-Protocol') ?? '';
-  const bearerProto = proto
+
+  const sigHeader = request.headers.get('x-quorena-sync-signature');
+  const tsHeader = request.headers.get('x-quorena-sync-timestamp');
+  if (sigHeader !== null || tsHeader !== null) {
+    if (!sigHeader || !tsHeader) return false;
+    const ts = Number(tsHeader);
+    if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > SYNC_TIMESTAMP_TOLERANCE_MS) {
+      return false;
+    }
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    );
+    const mac = await crypto.subtle.sign('HMAC', key, enc.encode(`${tsHeader.trim()}.${rawBody}`));
+    const expectedHex = bytesToHex(new Uint8Array(mac));
+    return timingSafeEqualStr(sigHeader.trim().toLowerCase(), expectedHex);
+  }
+
+  return true;
+}
+
+export function extractUpgradeAuth(request: Request): {
+  token: string | null;
+  selectedProtocol: string | null;
+} {
+  const protoHeader = request.headers.get('Sec-WebSocket-Protocol') ?? '';
+  const protocols = protoHeader
     .split(',')
     .map((s) => s.trim())
-    .find((s) => s.startsWith('quorena-auth.'));
-  if (bearerProto) {
-    const token = bearerProto.slice('quorena-auth.'.length).trim();
-    if (token) return token;
+    .filter(Boolean);
+
+  const hasAppProto = protocols.includes(WS_APP_SUBPROTOCOL);
+  const bearerProto = protocols.find((s) => s.startsWith(WS_AUTH_SUBPROTOCOL_PREFIX));
+
+  const authHeaderToken = extractBearerToken(request.headers.get('Authorization'));
+  if (authHeaderToken) {
+    return {
+      token: authHeaderToken,
+      selectedProtocol: hasAppProto ? WS_APP_SUBPROTOCOL : null,
+    };
   }
-  // Browser WebSocket fallback (never log url.search!).
-  const queryToken = url.searchParams.get('token')?.trim();
-  return queryToken || null;
+
+  if (bearerProto) {
+    const token = bearerProto.slice(WS_AUTH_SUBPROTOCOL_PREFIX.length).trim();
+    if (token && SAFE_SUBPROTOCOL_TOKEN_RE.test(token)) {
+      return {
+        token,
+        // Prefer echoing the non-secret app subprotocol when offered so JWT is not echoed back in 101 headers.
+        selectedProtocol: hasAppProto ? WS_APP_SUBPROTOCOL : bearerProto,
+      };
+    }
+  }
+
+  return { token: null, selectedProtocol: null };
 }
 
 const worker = {
@@ -55,24 +133,45 @@ const worker = {
       return Response.json({ ok: true, service: 'quorena-realtime' });
     }
 
-    const initMatch = /^\/api\/room\/([A-Za-z0-9_-]{4,64})\/init$/.exec(url.pathname);
-    if (initMatch && request.method === 'POST') {
+    const roomActionMatch =
+      /^\/api\/room\/([A-Za-z0-9_-]{4,64})\/(init|advance|pause|resume|end|block)$/.exec(url.pathname);
+    if (roomActionMatch && request.method === 'POST') {
       const secret = env.INTERNAL_SYNC_SECRET ?? '';
-      const provided = (request.headers.get('Authorization') ?? '').replace(/^Bearer\s+/i, '');
-      if (!secret || !timingSafeEqualStr(provided, secret)) {
+      const rawBody = await request.text();
+      if (!(await verifyInternalRequestAuth(request, rawBody, secret))) {
         return Response.json({ error: 'Unauthorized' }, { status: 401 });
       }
-      const battleId = initMatch[1];
-      const payload = (await request.json().catch(() => null)) as RoomInitPayload | null;
-      if (!payload || !Array.isArray(payload.questions) || !payload.creatorUid) {
-        return Response.json({ error: 'Invalid room payload' }, { status: 400 });
+
+      const battleId = roomActionMatch[1];
+      const action = roomActionMatch[2];
+      let parsedBody: Record<string, unknown> = {};
+      if (rawBody.trim().length > 0) {
+        let json: unknown;
+        try {
+          json = JSON.parse(rawBody);
+        } catch {
+          return Response.json({ error: 'Invalid JSON payload' }, { status: 400 });
+        }
+        if (!json || typeof json !== 'object' || Array.isArray(json)) {
+          return Response.json({ error: 'Invalid room payload' }, { status: 400 });
+        }
+        parsedBody = json as Record<string, unknown>;
       }
+
+      if (action === 'init') {
+        const payload = parsedBody as unknown as RoomInitPayload;
+        if (!Array.isArray(payload.questions) || typeof payload.creatorUid !== 'string' || !payload.creatorUid.trim()) {
+          return Response.json({ error: 'Invalid room payload' }, { status: 400 });
+        }
+        parsedBody = { ...parsedBody, battleId };
+      }
+
       const id = env.BATTLE_ROOM.idFromName(battleId);
       const stub = env.BATTLE_ROOM.get(id);
-      return stub.fetch('https://internal/init', {
+      return stub.fetch(`https://internal/${action}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...payload, battleId }),
+        body: JSON.stringify(parsedBody),
       });
     }
 
@@ -85,7 +184,11 @@ const worker = {
       if (!isOriginAllowed(origin, env)) {
         return new Response('Forbidden origin', { status: 403 });
       }
-      const token = extractUpgradeToken(request, url);
+      if (url.searchParams.has('token')) {
+        return new Response('Token in query string is not accepted', { status: 401 });
+      }
+
+      const { token, selectedProtocol } = extractUpgradeAuth(request);
       if (!token) {
         return new Response('Unauthorized', { status: 401 });
       }
@@ -102,10 +205,14 @@ const worker = {
       const stub = env.BATTLE_ROOM.get(id);
       const forwardHeaders = new Headers();
       forwardHeaders.set('Upgrade', 'websocket');
-      forwardHeaders.set('x-quorena-uid', claims.uid);
-      forwardHeaders.set('x-quorena-name', claims.name);
+      forwardHeaders.set('x-quorena-uid', sanitizeHeaderValue(claims.uid, 128));
+      forwardHeaders.set('x-quorena-name', sanitizeHeaderValue(claims.name, 80));
       forwardHeaders.set('x-quorena-role', claims.role);
-      forwardHeaders.set('x-quorena-nonce', nonce);
+      forwardHeaders.set('x-quorena-email', sanitizeHeaderValue(claims.email ?? '', 254));
+      forwardHeaders.set('x-quorena-nonce', sanitizeHeaderValue(nonce, 128));
+      if (selectedProtocol) {
+        forwardHeaders.set('x-quorena-ws-protocol', selectedProtocol);
+      }
 
       return stub.fetch(`https://internal/ws/${battleId}`, {
         method: 'GET',

@@ -20,6 +20,7 @@ export type ServerMessage =
       participantCount: number;
       yourScore: number;
       yourStreak: number;
+      yourRank: number | null;
       leaderboard: LeaderboardEntry[];
       serverTs: number;
     }
@@ -28,6 +29,7 @@ export type ServerMessage =
       battleId: string;
       participantCount: number;
       entries: LeaderboardEntry[];
+      yourRank: number | null;
       serverTs: number;
     }
   | {
@@ -35,11 +37,29 @@ export type ServerMessage =
       questionId: string;
       accepted: boolean;
       duplicate?: boolean;
+      reason?: string;
       scoreDelta?: number;
       totalScore?: number;
       streak?: number;
+      yourRank?: number | null;
     }
-  | { type: 'QUESTION_ADVANCED'; currentQuestionIndex: number; currentQuestionId: string | null; questionStartAtMs: number }
+  | {
+      type: 'QUESTION_ADVANCED';
+      currentQuestionIndex: number;
+      currentQuestionId: string | null;
+      questionStartAtMs: number;
+      status?: 'live' | 'paused';
+    }
+  | { type: 'BATTLE_PAUSED'; battleId: string; pausedAtMs: number; serverTs: number }
+  | {
+      type: 'BATTLE_RESUMED';
+      battleId: string;
+      currentQuestionIndex: number;
+      currentQuestionId: string | null;
+      questionStartAtMs: number | null;
+      pausedMs: number;
+      serverTs: number;
+    }
   | { type: 'BATTLE_ENDED'; battleId: string; flushed: boolean; serverTs: number }
   | { type: 'SESSION_SUPERSEDED'; reason: string }
   | { type: 'ERROR'; code: string; message: string };

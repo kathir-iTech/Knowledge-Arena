@@ -30,6 +30,7 @@ import {
   updatePlatformStatsOnFinish,
 } from '@/lib/battle-server';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
+import { dispatchRealtimeSync, syncRoomAdvance, syncRoomEnd } from '@/lib/realtime-sync';
 
 export const runtime = 'nodejs';
 
@@ -86,6 +87,9 @@ export async function POST(req: NextRequest) {
     let skippedQuestionId = '';
     let ended = false;
     let alreadySkipped = false;
+    let nextQuestionIndex = 0;
+    let nextQuestionStartAtMs: number | undefined;
+    let nextQuizStatus: 'live' | 'paused' = 'live';
 
     await db.runTransaction(async (tx) => {
       const snap = await tx.get(quizRef);
@@ -121,7 +125,10 @@ export async function POST(req: NextRequest) {
       }
       const now = Date.now();
       const nextIndex = index + 1;
+      nextQuestionIndex = nextIndex;
       ended = nextIndex >= questionCount;
+      nextQuestionStartAtMs = ended ? undefined : now;
+      nextQuizStatus = quiz.status === QUIZ_PAUSED ? 'paused' : 'live';
       let nextQuestionRef: DocumentReference | null = null;
       if (!ended) {
         const nextQuestion = await findQuestionDocByIndex(quizRef, nextIndex, tx);
@@ -218,6 +225,15 @@ export async function POST(req: NextRequest) {
         awardBattleAchievements(quizId),
         updatePlatformStatsOnFinish(quizId),
       ]);
+      dispatchRealtimeSync(syncRoomEnd(quizId, { reason: 'question_skipped_last', actorUid: auth.uid, actorRole: 'commander' }));
+    } else {
+      dispatchRealtimeSync(syncRoomAdvance(quizId, {
+        questionIndex: nextQuestionIndex,
+        ...(nextQuestionStartAtMs !== undefined ? { questionStartAtMs: nextQuestionStartAtMs } : {}),
+        status: nextQuizStatus,
+        actorUid: auth.uid,
+        actorRole: 'commander',
+      }));
     }
     return NextResponse.json({ ok: true, ended });
   } catch (err: unknown) {

@@ -1265,6 +1265,8 @@ export interface AdvanceOutcome {
   nextIndex: number;
   ended: boolean;
   alreadyAdvanced: boolean;
+  questionStartAtMs?: number | null;
+  status?: 'live' | 'paused';
 }
 
 export async function advanceQuestion(quizId: string, expectedFromIndex: number): Promise<AdvanceOutcome> {
@@ -1272,6 +1274,8 @@ export async function advanceQuestion(quizId: string, expectedFromIndex: number)
   let nextIndex = 0;
   let ended = false;
   let alreadyAdvanced = false;
+  let questionStartAtMs: number | null = null;
+  let nextStatus: 'live' | 'paused' = 'live';
 
   await db.runTransaction(async (tx) => {
     const quizRef = db.collection(COLLECTIONS.QUIZZES).doc(quizId);
@@ -1327,6 +1331,8 @@ export async function advanceQuestion(quizId: string, expectedFromIndex: number)
       question_paused_ms: 0,
       commander_absent_since: null,
     };
+    questionStartAtMs = ended ? null : now;
+    nextStatus = quiz.status === QUIZ_PAUSED ? 'paused' : 'live';
     if (quiz.status === QUIZ_PAUSED && !ended) {
       quizUpdate.paused_at = now;
     }
@@ -1348,7 +1354,7 @@ export async function advanceQuestion(quizId: string, expectedFromIndex: number)
     await runPostFinishSideEffects(quizId);
   }
 
-  return { nextIndex, ended, alreadyAdvanced };
+  return { nextIndex, ended, alreadyAdvanced, questionStartAtMs, status: nextStatus };
 }
 
 export async function evaluateQuestionForUser(

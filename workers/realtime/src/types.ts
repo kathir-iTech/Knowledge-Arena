@@ -50,6 +50,7 @@ export interface WorkerEnv {
 export interface SocketAttachment {
   uid: string;
   displayName: string;
+  email?: string | null;
   role: 'commander' | 'gladiator' | 'executive';
   sessionNonce: string;
   connectedAtMs: number;
@@ -77,7 +78,48 @@ export interface RoomInitPayload {
   questions: RoomQuestion[];
   scoring: RoomScoringConfig;
   currentQuestionIndex?: number;
+  questionStartAtMs?: number | null;
   status?: 'waiting' | 'live' | 'paused' | 'finished';
+  allowedDomains?: string[];
+  targetUid?: string | null;
+  blockedUids?: string[];
+  allowLateJoin?: boolean;
+  maxParticipants?: number | null;
+}
+
+export interface RoomAdvancePayload {
+  questionIndex?: number;
+  questionStartAtMs?: number;
+  status?: 'live' | 'paused';
+  actorUid?: string;
+  actorRole?: 'commander' | 'gladiator' | 'executive';
+}
+
+export interface RoomPausePayload {
+  pausedAtMs?: number;
+  actorUid?: string;
+  actorRole?: 'commander' | 'gladiator' | 'executive';
+}
+
+export interface RoomResumePayload {
+  pausedMs?: number;
+  questionStartAtMs?: number;
+  actorUid?: string;
+  actorRole?: 'commander' | 'gladiator' | 'executive';
+}
+
+export interface RoomEndPayload {
+  reason?: string;
+  actorUid?: string;
+  actorRole?: 'commander' | 'gladiator' | 'executive';
+}
+
+export interface RoomBlockPayload {
+  uid: string;
+  blocked?: boolean;
+  reason?: string;
+  actorUid?: string;
+  actorRole?: 'commander' | 'gladiator' | 'executive';
 }
 
 export interface LeaderboardEntry {

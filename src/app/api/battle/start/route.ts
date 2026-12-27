@@ -7,6 +7,7 @@ import { COLLECTIONS, QUIZ_STARTING, PS_BLOCKED } from '@/lib/constants';
 import { assertQuizTransition } from '@/lib/battle-machine';
 import { writeBattleLog, isCreator, battleErrorResponse } from '@/lib/battle-server';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
+import { dispatchRealtimeSync, syncRoomInitFromFirestore } from '@/lib/realtime-sync';
 
 export const runtime = 'nodejs';
 
@@ -65,6 +66,7 @@ export async function POST(req: NextRequest) {
     });
 
     await writeBattleLog({ quizId, event: 'battle_started', actor: auth.uid, actorRole: 'commander' });
+    dispatchRealtimeSync(syncRoomInitFromFirestore(quizId));
     return NextResponse.json({ ok: true });
   } catch (err: unknown) {
     return battleErrorResponse(err);

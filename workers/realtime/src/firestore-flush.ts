@@ -137,17 +137,20 @@ export async function flushBattleArchiveToFirestore(
   payload: ArchiveFlushPayload,
   fetchImpl: typeof fetch = fetch,
 ): Promise<ArchiveFlushResult> {
-  if (!env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
+  const projectId = env.FIREBASE_PROJECT_ID?.trim() ?? '';
+  const clientEmail = env.FIREBASE_CLIENT_EMAIL?.trim() ?? '';
+  const privateKey = env.FIREBASE_PRIVATE_KEY?.trim() ?? '';
+  if (!projectId || !clientEmail || !privateKey) {
     return { flushed: false, skipped: true, reason: 'missing_credentials', writesCount: 0 };
   }
 
   const accessToken = await mintGoogleAccessToken(
-    env.FIREBASE_CLIENT_EMAIL,
-    env.FIREBASE_PRIVATE_KEY,
+    clientEmail,
+    privateKey,
     fetchImpl,
   );
-  const writes = buildFirestoreArchiveWrites(env.FIREBASE_PROJECT_ID, payload);
-  const commitUrl = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents:commit`;
+  const writes = buildFirestoreArchiveWrites(projectId, payload);
+  const commitUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents:commit`;
   const res = await fetchImpl(commitUrl, {
     method: 'POST',
     headers: {

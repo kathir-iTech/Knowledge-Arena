@@ -14,6 +14,7 @@ import {
   findQuestionDocByIndex,
 } from '@/lib/battle-server';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
+import { dispatchRealtimeSync, syncRoomEnd } from '@/lib/realtime-sync';
 
 export const runtime = 'nodejs';
 
@@ -79,6 +80,7 @@ export async function POST(req: NextRequest) {
       }
       await evaluateQuestionForAll(quizId, question.id, auth.uid, 'gladiator');
       await finishBattle(quizId, auth.uid, 'gladiator', { reason: 'auto_end_final_question' });
+      dispatchRealtimeSync(syncRoomEnd(quizId, { reason: 'auto_end_final_question' }));
       return NextResponse.json({ ok: true });
     }
 
@@ -86,6 +88,7 @@ export async function POST(req: NextRequest) {
       throw new Error('Only the Commander can end this battle');
     }
     await finishBattle(quizId, auth.uid, 'commander');
+    dispatchRealtimeSync(syncRoomEnd(quizId, { actorUid: auth.uid, actorRole: 'commander' }));
     return NextResponse.json({ ok: true });
   } catch (err: unknown) {
     return battleErrorResponse(err);

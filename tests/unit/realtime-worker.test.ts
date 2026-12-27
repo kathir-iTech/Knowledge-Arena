@@ -45,11 +45,26 @@ function createFakeDoState(): {
     exec(query: string, ...bindings: unknown[]): SqlCursor {
       const q = query.replace(/\s+/g, ' ').trim();
       if (q.startsWith('CREATE TABLE')) return makeFakeCursor([]);
+      if (q === 'PRAGMA table_info(room_meta)') {
+        return makeFakeCursor([
+          'id', 'battle_id', 'title', 'creator_uid', 'status', 'current_question_index',
+          'question_start_at_ms', 'paused_at_ms', 'questions_json', 'scoring_json',
+          'allowed_domains_json', 'target_uid', 'blocked_uids_json', 'allow_late_join',
+          'max_participants', 'leaderboard_dirty', 'flush_pending', 'flush_attempts',
+          'next_flush_at_ms', 'archived', 'finished_at_ms',
+        ].map((name) => ({ name })));
+      }
+      if (q.startsWith('ALTER TABLE room_meta ADD COLUMN')) return makeFakeCursor([]);
       if (q === 'SELECT * FROM room_meta WHERE id = 1') {
         return makeFakeCursor(roomMeta ? [{ ...roomMeta }] : []);
       }
       if (q.startsWith('INSERT INTO room_meta')) {
-        const [battle_id, title, creator_uid, status, current_question_index, question_start_at_ms, questions_json, scoring_json] = bindings;
+        const [
+          battle_id, title, creator_uid, status, current_question_index,
+          question_start_at_ms, paused_at_ms, questions_json, scoring_json,
+          allowed_domains_json, target_uid, blocked_uids_json, allow_late_join,
+          max_participants,
+        ] = bindings;
         if (!roomMeta) {
           roomMeta = {
             id: 1,
@@ -59,19 +74,38 @@ function createFakeDoState(): {
             status,
             current_question_index,
             question_start_at_ms,
+            paused_at_ms,
             questions_json,
             scoring_json,
+            allowed_domains_json,
+            target_uid,
+            blocked_uids_json,
+            allow_late_join,
+            max_participants,
             leaderboard_dirty: 0,
             flush_pending: 0,
             flush_attempts: 0,
+            next_flush_at_ms: null,
             archived: 0,
             finished_at_ms: null,
           };
         } else {
-          roomMeta.title = title;
-          roomMeta.status = status;
-          roomMeta.questions_json = questions_json;
-          roomMeta.scoring_json = scoring_json;
+          Object.assign(roomMeta, {
+            battle_id,
+            title,
+            creator_uid,
+            status,
+            current_question_index,
+            question_start_at_ms,
+            paused_at_ms,
+            questions_json,
+            scoring_json,
+            allowed_domains_json,
+            target_uid,
+            blocked_uids_json,
+            allow_late_join,
+            max_participants,
+          });
         }
         return makeFakeCursor([]);
       }
@@ -83,34 +117,53 @@ function createFakeDoState(): {
         if (roomMeta) roomMeta.leaderboard_dirty = 0;
         return makeFakeCursor([]);
       }
-      if (q.startsWith('UPDATE room_meta SET status = ?, current_question_index = ?, question_start_at_ms = ?')) {
+      if (q.startsWith('UPDATE room_meta SET status = ?, current_question_index = ?, question_start_at_ms = ?, paused_at_ms = ?')) {
         if (roomMeta) {
           roomMeta.status = bindings[0];
           roomMeta.current_question_index = bindings[1];
           roomMeta.question_start_at_ms = bindings[2];
+          roomMeta.paused_at_ms = bindings[3];
         }
         return makeFakeCursor([]);
       }
-      if (q.startsWith('UPDATE room_meta SET status = ?, finished_at_ms = ?, flush_pending = 1')) {
+      if (q.startsWith('UPDATE room_meta SET status = ?, finished_at_ms = ?, paused_at_ms = NULL, flush_pending = 1')) {
         if (roomMeta) {
           roomMeta.status = bindings[0];
           roomMeta.finished_at_ms = bindings[1];
+          roomMeta.paused_at_ms = null;
           roomMeta.flush_pending = 1;
         }
         return makeFakeCursor([]);
       }
-      if (q.startsWith('UPDATE room_meta SET flush_pending = 0, archived = ?, flush_attempts = ?')) {
+      if (q.startsWith('UPDATE room_meta SET flush_pending = 0, archived = 1, flush_attempts = ?, next_flush_at_ms = NULL')) {
         if (roomMeta) {
           roomMeta.flush_pending = 0;
-          roomMeta.archived = bindings[0];
-          roomMeta.flush_attempts = bindings[1];
+          roomMeta.archived = 1;
+          roomMeta.flush_attempts = bindings[0];
+          roomMeta.next_flush_at_ms = null;
         }
         return makeFakeCursor([]);
       }
-      if (q.startsWith('UPDATE room_meta SET flush_pending = ?, flush_attempts = ?')) {
+      if (q.startsWith('UPDATE room_meta SET flush_pending = 0, archived = 0, next_flush_at_ms = NULL')) {
+        if (roomMeta) {
+          roomMeta.flush_pending = 0;
+          roomMeta.archived = 0;
+          roomMeta.next_flush_at_ms = null;
+        }
+        return makeFakeCursor([]);
+      }
+      if (q.startsWith('UPDATE room_meta SET flush_pending = ?, flush_attempts = ?, next_flush_at_ms = ?')) {
         if (roomMeta) {
           roomMeta.flush_pending = bindings[0];
           roomMeta.flush_attempts = bindings[1];
+          roomMeta.next_flush_at_ms = bindings[2];
+        }
+        return makeFakeCursor([]);
+      }
+      if (q.startsWith('UPDATE room_meta SET flush_pending = 0, next_flush_at_ms = NULL')) {
+        if (roomMeta) {
+          roomMeta.flush_pending = 0;
+          roomMeta.next_flush_at_ms = null;
         }
         return makeFakeCursor([]);
       }
@@ -147,19 +200,18 @@ function createFakeDoState(): {
         }
         return makeFakeCursor([]);
       }
-      if (q.startsWith('SELECT COUNT(*) AS cnt FROM participants WHERE role != ?')) {
-        const excluded = String(bindings[0]);
-        let cnt = 0;
-        for (const p of participants.values()) if (p.role !== excluded) cnt++;
-        return makeFakeCursor([{ cnt }]);
-      }
-      if (q.startsWith('SELECT uid, name, score, streak FROM participants WHERE role != ?')) {
-        const excluded = String(bindings[0]);
-        const lim = Number(bindings[1]);
+      if (q.startsWith('SELECT uid, name, score, streak FROM participants WHERE role != ? AND role != ? AND uid != ?')) {
+        const excluded1 = String(bindings[0]);
+        const excluded2 = String(bindings[1]);
+        const creatorUid = String(bindings[2]);
         const rows = [...participants.values()]
-          .filter((p) => p.role !== excluded)
-          .sort((a, b) => Number(b.score) - Number(a.score) || Number(a.joined_at_ms) - Number(b.joined_at_ms))
-          .slice(0, lim)
+          .filter((p) => p.role !== excluded1 && p.role !== excluded2 && String(p.uid) !== creatorUid)
+          .sort(
+            (a, b) =>
+              Number(b.score) - Number(a.score) ||
+              Number(a.joined_at_ms) - Number(b.joined_at_ms) ||
+              String(a.uid).localeCompare(String(b.uid)),
+          )
           .map((p) => ({ uid: p.uid, name: p.name, score: p.score, streak: p.streak }));
         return makeFakeCursor(rows);
       }

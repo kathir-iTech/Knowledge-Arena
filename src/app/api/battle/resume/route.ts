@@ -15,6 +15,7 @@ import {
   findQuestionDocByIndex,
 } from '@/lib/battle-server';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
+import { dispatchRealtimeSync, syncRoomResume } from '@/lib/realtime-sync';
 
 export const runtime = 'nodejs';
 
@@ -45,6 +46,7 @@ export async function POST(req: NextRequest) {
 
     let pausedMs = 0;
     let didResume = false;
+    let resumedStartAtMs: number | undefined;
     await db.runTransaction(async (tx) => {
       const snap = await tx.get(quizRef);
       if (!snap.exists) throw new Error('Arena not found');
@@ -108,7 +110,8 @@ export async function POST(req: NextRequest) {
         commander_absent_since: null,
       };
       if (quiz.question_start_at) {
-        update.question_start_at = getMs(quiz.question_start_at) + pausedMs;
+        resumedStartAtMs = getMs(quiz.question_start_at) + pausedMs;
+        update.question_start_at = resumedStartAtMs;
       }
       tx.update(quizRef, update);
       if (activeQuestionUpdate) {
@@ -127,6 +130,12 @@ export async function POST(req: NextRequest) {
         actorRole: 'commander',
         metadata: { pausedMs },
       });
+      dispatchRealtimeSync(syncRoomResume(quizId, {
+        pausedMs,
+        ...(resumedStartAtMs !== undefined ? { questionStartAtMs: resumedStartAtMs } : {}),
+        actorUid: auth.uid,
+        actorRole: 'commander',
+      }));
     }
     return NextResponse.json({ ok: true, pausedMs, alreadyResumed: !didResume });
   } catch (err: unknown) {

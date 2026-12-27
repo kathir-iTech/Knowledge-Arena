@@ -7,6 +7,7 @@ import { COLLECTIONS, QUIZ_PAUSED } from '@/lib/constants';
 import { assertQuizTransition } from '@/lib/battle-machine';
 import { writeBattleLog, isCreator, battleErrorResponse, sweepStaleLiveArena } from '@/lib/battle-server';
 import { assertTrustedOrigin } from '@/lib/origin-guard';
+import { dispatchRealtimeSync, syncRoomPause } from '@/lib/realtime-sync';
 
 export const runtime = 'nodejs';
 
@@ -36,6 +37,7 @@ export async function POST(req: NextRequest) {
     }
 
     let didPause = false;
+    let pausedAtMs: number | undefined;
     await db.runTransaction(async (tx) => {
       const snap = await tx.get(quizRef);
       if (!snap.exists) throw new Error('Arena not found');
@@ -48,15 +50,17 @@ export async function POST(req: NextRequest) {
       assertQuizTransition(status, QUIZ_PAUSED);
 
       didPause = true;
+      pausedAtMs = Date.now();
       tx.update(quizRef, {
         status: QUIZ_PAUSED,
-        paused_at: Date.now(),
+        paused_at: pausedAtMs,
         commander_absent_since: null,
       });
     });
 
     if (didPause) {
       await writeBattleLog({ quizId, event: 'battle_paused', actor: auth.uid, actorRole: 'commander' });
+      dispatchRealtimeSync(syncRoomPause(quizId, { pausedAtMs, actorUid: auth.uid, actorRole: 'commander' }));
     }
     return NextResponse.json({ ok: true, alreadyPaused: !didPause });
   } catch (err: unknown) {
